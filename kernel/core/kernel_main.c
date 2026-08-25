@@ -61,6 +61,22 @@ volatile struct limine_memmap_request memmap_request = {
 };
 
 /*
+ * HHDM (higher-half direct map) request — new for the v0.3 Stage F fix.
+ * Supplies the offset that turns a PMM-returned physical frame into a
+ * dereferenceable pointer. Without it, PMM-backed thread stacks fault:
+ * raw physical addresses are unmapped under Limine base revision 2. Read
+ * once in kernel_main() and handed to the PMM via pmm_set_hhdm_offset()
+ * before any thread_create(). See kernel/include/limine.h and the Stage F
+ * page-fault post-mortem (CR2=0x6cf68).
+ */
+__attribute__((used, section(".limine_requests")))
+volatile struct limine_hhdm_request hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST,
+    .revision = 0,
+    .response = NULL
+};
+
+/*
  * v0.2 runtime PMM acceptance check — not forensic debugging. Proves the
  * allocator behaves correctly against the REAL Limine memmap this boot
  * actually received, complementing (not replacing) the synthetic-memmap
@@ -134,8 +150,12 @@ static void pmm_runtime_smoke_test(void)
  * Deliberately uses PMM-backed stacks (thread_create()), unlike this
  * project's host tests which use static host arrays — those are only
  * valid on the host; a real kernel thread needs real allocated kernel
- * memory. See ADR-0009/ADR-0006 for why a PMM-returned address is
- * directly usable here (identity-mapped).
+ * memory. thread_create() maps each PMM frame through the HHDM so it's
+ * actually dereferenceable — a raw physical address is NOT usable
+ * directly under Limine base revision 2 (only the HHDM window and kernel
+ * image are mapped). That mistaken "identity-mapped" assumption, once
+ * stated right here, is what caused the Stage F page fault at
+ * CR2=0x6cf68; see thread_create() and the Stage F post-mortem.
  *
  * Each thread runs a tight, NEVER-cooperatively-yielding busy loop:
  * write its own id character to serial, spin, repeat forever. This is
@@ -229,6 +249,30 @@ void kernel_main(void)
      * "must remain observable during development."
      */
     memory_init(memmap_request.response);
+
+    /*
+     * v0.3 Stage F fix: obtain the higher-half direct map (HHDM) offset
+     * and hand it to the PMM, so PMM-backed kernel stacks can be addressed
+     * through the direct map instead of via their raw (unmapped) physical
+     * address. MUST run before any thread_create().
+     *
+     * If Limine did not honor the HHDM request (response == NULL), halt
+     * loudly rather than silently defaulting to offset 0: a 0 offset would
+     * put us right back to dereferencing raw physical addresses — i.e.
+     * re-introduce the exact Stage F page fault this change fixes. A NULL
+     * response would most likely mean the request id is wrong, so failing
+     * visibly here is far better than faulting obscurely inside the first
+     * thread_create() later.
+     */
+    if (hhdm_request.response == NULL) {
+        serial_write("[hhdm] FATAL: Limine returned no HHDM response — "
+                     "cannot safely map kernel stacks. Halting.\n");
+        arch_halt_forever();
+    }
+    serial_write("[hhdm] higher-half direct map offset = ");
+    serial_write_hex64(hhdm_request.response->offset);
+    serial_write("\n");
+    pmm_set_hhdm_offset(hhdm_request.response->offset);
 
     /*
      * Runtime PMM acceptance check: proves the allocator works against

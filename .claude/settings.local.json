@@ -11,7 +11,21 @@
       "Bash(git -C '/c/My projects/Buddy-OS' config user.email dev@buddy-os.local)",
       "Bash(git -C '/c/My projects/Buddy-OS' config user.name 'Buddy OS Dev')",
       "Bash(git -C '/c/My projects/Buddy-OS' config core.autocrlf false)",
-      "Bash(git -C '/c/My projects/Buddy-OS' add -A)"
+      "Bash(git -C '/c/My projects/Buddy-OS' add -A)",
+      "Bash(wsl.exe -e bash -lc 'echo \"gcc:   $\\(gcc --version | head -1\\)\"; echo \"ld:    $\\(ld --version | head -1\\)\"; echo \"nasm:  $\\(nasm -v\\)\"; echo \"qemu:  $\\(qemu-system-x86_64 --version | head -1\\)\"; echo \"xorriso: $\\(xorriso --version 2>&1 | grep -i xorriso | head -1\\)\"; echo \"mtools: $\\(mformat --version 2>&1 | head -1\\)\"; echo \"gdb:   $\\(gdb --version | head -1\\)\"')",
+      "Bash(wsl.exe -e bash -c 'for t in gcc ld nasm make qemu-system-x86_64 xorriso mformat mcopy gdb objdump addr2line; do p=$\\(command -v \"$t\"\\); printf \"%-22s %s\\\\n\" \"$t\" \"${p:-MISSING}\"; done; echo \"---versions---\"; gcc -dumpversion 2>&1; nasm -v 2>&1; qemu-system-x86_64 --version 2>&1 | head -1')",
+      "Bash(wsl.exe -e bash -c ' *)",
+      "WebFetch(domain:github.com)",
+      "WebSearch",
+      "Bash(wsl bash *)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Read(//mnt/c/My projects/**)",
+      "Bash(make CC=gcc LD=gcc test)",
+      "Bash(git status *)",
+      "Bash(git config *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git tag *)"
     ]
   }
 }

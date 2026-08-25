@@ -40,10 +40,16 @@
  * fields respectively, relative to the frame pointer it passes in —
  * exactly the sequential 8-byte-field layout below. sp/ss follow the
  * same pattern (offsets 24, 32), matching the standard IA-32e interrupt
- * stack frame push order (RIP, CS, RFLAGS, RSP, SS — the last two only
- * meaningful if a privilege change occurred, which never happens in
- * v0.3's ring-0-only design, but the fields exist in the frame
- * regardless).
+ * stack frame push order (RIP, CS, RFLAGS, RSP, SS). In LONG MODE the
+ * CPU pushes all five UNCONDITIONALLY and they are ALWAYS meaningful —
+ * RSP/SS carry the real interrupted stack pointer and segment even with
+ * no privilege change (unlike legacy protected mode, where they'd be
+ * pushed only on a ring transition). That's precisely why the fault
+ * dump below prints frame->sp: in the Stage F double-fault post-mortem
+ * the interrupted RSP was the smoking gun (a garbage stack from an
+ * unset synthetic-frame rsp — see thread.c / preempt.h). GCC's
+ * generated iretq correctly pops all five, matching what the CPU
+ * pushed, so the exception path round-trips regardless.
  */
 struct interrupt_frame {
     uint64_t ip;

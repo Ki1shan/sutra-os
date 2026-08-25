@@ -154,4 +154,45 @@ struct limine_memmap_request {
     LIMINE_PTR(struct limine_memmap_response *) response;
 };
 
+/*
+ * HHDM (higher-half direct map) request — added for the v0.3 Stage F fix.
+ *
+ * Why it's needed: physical_page_alloc() (kernel/mm/pmm.c) returns a raw
+ * PHYSICAL address, but under Limine base revision 2 that address is NOT
+ * mapped into the address space the kernel actually runs in — only the
+ * HHDM window (every byte of physical RAM, aliased at physical + a fixed
+ * offset) and the kernel image are. Code that DEREFERENCES a freshly
+ * allocated frame (writing a new thread's initial stack frame) therefore
+ * has to go through the frame's HHDM alias. Not doing so is precisely
+ * what produced the Stage F page fault — a supervisor write (error_code
+ * 0x2) to the unmapped physical address CR2=0x6cf68. The kernel reads
+ * `response->offset` and hands it to pmm_set_hhdm_offset().
+ *
+ * ID suffix (0x48dcf1cb8ad2b852, 0x63984e959a98244b): the standard Limine
+ * HHDM feature request id. Same status caveat as the framebuffer/memmap
+ * ids above — the numeric value doesn't affect whether this sandbox
+ * compiles, only whether it's protocol-correct at runtime. Here it is
+ * VERIFIED AT RUNTIME, and strongly, by this kernel itself:
+ * kernel_main() halts loudly if the response comes back NULL (a wrong id
+ * yields a NULL response), and otherwise prints the returned offset,
+ * which must equal 0xffff800000000000 — the value independently derived
+ * from THIS SAME boot's framebuffer HHDM alias and kernel_main's own
+ * (higher-half) stack pointer. LIMINE_COMMON_MAGIC is itself already
+ * runtime-proven correct in this kernel: the framebuffer and memmap
+ * responses, which use it, are honored on every boot.
+ */
+#define LIMINE_HHDM_REQUEST \
+    { LIMINE_COMMON_MAGIC, 0x48dcf1cb8ad2b852ULL, 0x63984e959a98244bULL }
+
+struct limine_hhdm_response {
+    uint64_t revision;
+    uint64_t offset;
+};
+
+struct limine_hhdm_request {
+    uint64_t id[4];
+    uint64_t revision;
+    LIMINE_PTR(struct limine_hhdm_response *) response;
+};
+
 #endif /* BUDDY_LIMINE_H */

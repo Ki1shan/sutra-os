@@ -21,7 +21,8 @@
 ; tests/kernel/context_switch_host_verify.S). What IS verified, real,
 ; and executed: the exact frame layout and alignment arithmetic this
 ; file depends on (kernel/arch/x86_64/cpu/preempt.h,
-; tests/kernel/test_preempt_frame.c — 8/8 passing), and the C decision
+; tests/kernel/test_preempt_frame.c — 11/11 passing, now including the
+; long-mode five-word iretq frame's rsp/ss fields), and the C decision
 ; logic this file calls into (tests/kernel/test_timer_preempt.c). The
 ; assembly mechanics below are correctness-reviewed as carefully as
 ; static review allows, but genuinely require a real QEMU/VirtualBox
@@ -35,15 +36,19 @@
 ;   push rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13,
 ;   r14, r15
 ; After all 15 pushes, RSP points at the r15 slot — the lowest address
-; of the full frame, with RIP/CS/RFLAGS (pushed by the CPU itself, on
-; interrupt entry, BEFORE this code even begins running) sitting just
-; above it at higher addresses. This whole region, from RSP through
-; RFLAGS, is exactly what "resume this exact point via iretq" needs —
+; of the full frame, with the CPU-pushed interrupt frame sitting just
+; above it at higher addresses. That CPU frame is FIVE words in long
+; mode — RIP, CS, RFLAGS, RSP, SS (low to high) — NOT three: long mode
+; pushes SS:RSP on every interrupt, even this same-privilege
+; ring0->ring0 one with no privilege change (unlike 32-bit protected
+; mode, which would push only three here). This whole region, from RSP
+; through SS, is exactly what "resume this exact point via iretq" needs —
 ; and it's also exactly the shape
 ; thread_prepare_preemptive_entry() (thread.c) synthesizes for a
-; thread's first-ever preemptive entry, so this same pop+iretq sequence
-; correctly handles both a genuinely-interrupted thread and a
-; brand-new one, with no special-casing.
+; thread's first-ever preemptive entry (all five CPU words included), so
+; this same pop+iretq sequence correctly handles both a
+; genuinely-interrupted thread and a brand-new one, with no
+; special-casing.
 
 bits 64
 
@@ -75,9 +80,10 @@ timer_isr_entry:
     push r15
 
     ; rdi = first SysV argument = current rsp (pointer to the full
-    ; frame we just built, with RIP/CS/RFLAGS from the CPU sitting
-    ; right above it). Captured BEFORE the alignment adjustment below,
-    ; since it must point at the REAL frame, not a rounded-down address.
+    ; frame we just built, with the CPU's five-word interrupt frame
+    ; RIP/CS/RFLAGS/RSP/SS sitting right above it). Captured BEFORE the
+    ; alignment adjustment below, since it must point at the REAL frame,
+    ; not a rounded-down address.
     mov rdi, rsp
 
     ; Defensive stack alignment before the C call. Re-derived carefully
@@ -86,10 +92,13 @@ timer_isr_entry:
     ;
     ; Per the architecture, for a same-privilege (ring0->ring0)
     ; interrupt with NO error code (true for the timer/IRQ0), the CPU
-    ; takes the interrupted RSP, rounds it DOWN to a 16-byte boundary,
-    ; then pushes RFLAGS, CS, RIP from there. Working through the
+    ; aligns RSP DOWN to a 16-byte boundary, then pushes the interrupt
+    ; frame. In LONG MODE that frame is FIVE words — SS, RSP, RFLAGS, CS,
+    ; RIP (40 bytes) — because long mode pushes SS:RSP unconditionally,
+    ; even with no privilege change (this is THE fact the Stage F
+    ; double-fault fix turned on; see preempt.h). Working through the
     ; arithmetic: starting from that 16-aligned point and subtracting
-    ; 24 bytes (3 pushed words) lands RSP — at the exact moment this
+    ; 40 bytes (5 pushed words) lands RSP — at the exact moment this
     ; ISR begins, pointing at RIP — at 8-mod-16, NOT 16-aligned. This
     ; ISR then does 15 more pushes (120 bytes); 120 mod 16 is 8, so
     ; subtracting that from 8-mod-16 lands back at 0-mod-16 — i.e.
@@ -126,7 +135,8 @@ timer_isr_entry:
     pop rbx
     pop rax
 
-    iretq  ; pops RIP, CS, RFLAGS from whatever rsp now points to —
-           ; resuming either the originally-interrupted thread exactly
-           ; where it left off, or a different thread at its own
-           ; previously-saved (or synthetic first-entry) point.
+    iretq  ; pops RIP, CS, RFLAGS, RSP, SS (all five — long-mode iretq
+           ; ALWAYS pops RSP:SS, even ring0->ring0) from whatever rsp now
+           ; points to — resuming either the originally-interrupted
+           ; thread exactly where it left off, or a different thread at
+           ; its own previously-saved (or synthetic first-entry) point.

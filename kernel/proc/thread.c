@@ -58,10 +58,25 @@ void thread_exit(struct thread *t)
 
 int thread_create(struct thread *t, struct process *owner)
 {
-    void *stack = physical_page_alloc();
-    if (stack == NULL) {
+    void *phys = physical_page_alloc();
+    if (phys == NULL) {
         return 0; /* PMM exhausted — caller must not enqueue this thread */
     }
+
+    /*
+     * physical_page_alloc() returns a raw PHYSICAL address. Under Limine
+     * base revision 2 that address is NOT mapped in the running kernel's
+     * address space (only the HHDM window and the kernel image are), so
+     * using it directly as a stack — which later code WRITES through:
+     * thread_prepare_preemptive_entry() below, the thread body itself,
+     * and the timer ISR on preemption — page-faults. Translate to the
+     * frame's HHDM alias (pmm_phys_to_virt, kernel/mm/pmm.h) so the stack
+     * is actually dereferenceable. On the host the HHDM offset is 0, so
+     * this is the identity and the Stage B tests (test_thread_pmm.c) still
+     * observe the exact raw address they assert on. This was the Stage F
+     * page fault's root cause — a write to unmapped physical CR2=0x6cf68.
+     */
+    void *stack = pmm_phys_to_virt((uint64_t)(uintptr_t)phys);
 
     thread_init(t, owner, stack, PMM_PAGE_SIZE);
     return 1;
@@ -74,7 +89,15 @@ void thread_destroy(struct thread *t)
     }
 
     if (t->stack_base != NULL) {
-        physical_page_free(t->stack_base);
+        /*
+         * stack_base is the HHDM virtual alias set in thread_create(); the
+         * PMM bookkeeps frames by PHYSICAL address, so translate back
+         * before freeing (pmm_virt_to_phys, the exact inverse of the
+         * pmm_phys_to_virt() done at creation). On the host the offset is
+         * 0, so this is the identity and test_thread_pmm.c's +1 free-count
+         * assertion holds exactly as before.
+         */
+        physical_page_free((void *)(uintptr_t)pmm_virt_to_phys(t->stack_base));
         t->stack_base = NULL;
         t->stack_size = 0;
     }
@@ -106,26 +129,21 @@ void thread_prepare_entry(struct thread *t, void (*entry)(void))
 
 void thread_prepare_preemptive_entry(struct thread *t, void (*entry)(void))
 {
-    uint64_t raw_top = (uint64_t)(uintptr_t)t->stack_base + t->stack_size;
-    raw_top &= ~(uint64_t)0xF; /* 16-byte align, matching thread_init()'s convention */
+    uint64_t stack_top = (uint64_t)(uintptr_t)t->stack_base + t->stack_size;
+    stack_top &= ~(uint64_t)0xF; /* 16-byte align down, matching thread_init()'s convention */
 
     /*
-     * sizeof(struct preempt_frame) is 144 bytes — a multiple of 16
-     * (verified via a real offsetof/sizeof compile, not assumed).
-     * Popping a 16-aligned-sized frame from a 16-aligned boundary would
-     * leave the resumed thread's RSP 16-aligned, which is WRONG: per
-     * the ABI, RSP must be 8-mod-16 at a function's entry (matching
-     * what a real `call` leaves behind — see thread_prepare_entry()'s
-     * comment for the cooperative-path version of this exact same
-     * requirement). Subtracting 8 here, before placing the frame,
-     * makes the frame's high boundary 8-mod-16, so that after
-     * timer_isr.asm's pop sequence fully unwinds this frame, the
-     * resulting RSP a freshly-entered `entry()` sees is correct.
+     * Synthesize the exact stack image that timer_isr.asm's
+     * `mov rsp,preempt_rsp; pop x15; iretq` sequence consumes to enter
+     * this thread for the very first time. The frame sits at the top of
+     * the thread's own stack; preempt_rsp must point at its LOWEST field
+     * (r15), because that's where the ISR sets RSP before its 15 pops.
+     * The whole frame (160 bytes / 20 words now — see preempt.h) lands
+     * within the thread's stack page: for a 4 KiB PMM-backed stack it
+     * occupies the top 160 bytes, comfortably inside the page.
      */
-    uint64_t frame_top = raw_top - 8;
-
     struct preempt_frame *frame =
-        (struct preempt_frame *)(uintptr_t)(frame_top - sizeof(struct preempt_frame));
+        (struct preempt_frame *)(uintptr_t)(stack_top - sizeof(struct preempt_frame));
 
     frame->r15 = 0;
     frame->r14 = 0;
@@ -145,6 +163,32 @@ void thread_prepare_preemptive_entry(struct thread *t, void (*entry)(void))
     frame->rip = (uint64_t)(uintptr_t)entry;
     frame->cs  = arch_read_current_cs(); /* real runtime value — see preempt.h's comment for why this must never be hardcoded, and why it's the SAME function idt.c uses for its gate selectors */
     frame->rflags = 0x202; /* bit 1 (always set, reserved) + bit 9 (IF, interrupts enabled) */
+
+    /*
+     * *** The Stage F double-fault fix. ***
+     * In x86-64 LONG MODE, iretq ALWAYS pops RSP and SS as well — even for
+     * this same-privilege ring0->ring0 return with no privilege change
+     * (unlike legacy protected mode, where they're popped only on a
+     * privilege-level change). So a synthetic first-entry frame MUST set
+     * both, or iretq loads a garbage stack pointer and null stack segment
+     * from uninitialized memory — the brand-new thread's first push/call
+     * then faults, cascading #PF -> #DF (post-mortem fault frame:
+     * SS=0x0000, RSP=0xffffffffffffffe8). See preempt.h's struct comment.
+     *
+     * frame->rsp: the stack pointer entry() runs with. 8-mod-16, per the
+     * System V ABI's function-entry convention — as if a `call` had just
+     * pushed an 8-byte return address onto a 16-aligned stack (the same
+     * requirement thread_prepare_entry() satisfies for the cooperative
+     * path). iretq fully consumes this synthetic frame before entry()'s
+     * first instruction runs, so entry() safely reuses that space as
+     * ordinary stack going downward.
+     *
+     * frame->ss: the CPU's real current stack segment, read at runtime —
+     * never hardcoded, exactly like frame->cs (arch_read_current_ss(),
+     * preempt.h).
+     */
+    frame->rsp = stack_top - 8;
+    frame->ss  = arch_read_current_ss();
 
     t->preempt_rsp = (uint64_t)(uintptr_t)frame;
 }

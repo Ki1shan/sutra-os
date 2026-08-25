@@ -12,9 +12,11 @@
  * rbp, r8, r9, r10, r11, r12, r13, r14, r15 in that chronological
  * order, meaning r15 (pushed last) ends up at the LOWEST address —
  * this struct lists fields from low address to high, so it starts with
- * r15 and ends with rax, followed by the CPU-pushed rip/cs/rflags. If
- * timer_isr.asm's push order ever changes, this struct must change
- * with it — nothing enforces that automatically.
+ * r15 and ends with rax, followed by the five CPU-pushed words
+ * rip/cs/rflags/rsp/ss (in long mode the CPU pushes SS:RSP too, even
+ * ring0->ring0 — see the struct's inline comment). If timer_isr.asm's
+ * push order ever changes, this struct must change with it — nothing
+ * enforces that automatically.
  */
 
 #ifndef BUDDY_PREEMPT_H
@@ -38,16 +40,43 @@ struct preempt_frame {
     uint64_t rcx;
     uint64_t rbx;
     uint64_t rax;
-    /* Below this point: pushed by the CPU itself on interrupt entry
-     * (ring0->ring0, no privilege change — v0.3 has no ring 3 yet, so
-     * this is the only case that can occur), NOT by timer_isr.asm's own
-     * push sequence. Still part of this struct because it's part of
-     * the same contiguous stack region and thread_prepare_preemptive_entry()
-     * must synthesize these three fields too, for a thread's first-ever
-     * preemptive entry. */
+    /*
+     * Below this point: the interrupt frame the CPU itself pushes on
+     * interrupt entry (and pops on iretq), NOT by timer_isr.asm's own
+     * push sequence.
+     *
+     * *** CRITICAL x86-64 LONG-MODE FACT ***
+     * In long mode the CPU ALWAYS pushes all FIVE of these words — and
+     * iretq ALWAYS pops all five — EVEN for a same-privilege ring0->ring0
+     * interrupt with no privilege-level change. This is the key
+     * difference from legacy 32-bit protected mode, where SS:RSP are
+     * pushed/popped only when the privilege level actually changes. v0.3
+     * has no ring 3 yet, so every interrupt here is ring0->ring0 — but
+     * that does NOT reduce the frame to three words the way it would in
+     * protected mode. It is still five.
+     *
+     * Consequence for thread_prepare_preemptive_entry() (thread.c): a
+     * thread's first-ever preemptive entry is reached via iretq, so its
+     * synthetic frame MUST supply ALL FIVE of these fields — rip, cs,
+     * rflags, AND rsp, ss. An earlier revision synthesized only the first
+     * three; iretq then loaded rsp and ss from uninitialized stack
+     * memory, handing the brand-new thread a garbage stack pointer and
+     * null stack segment. Its first push/call faulted, and because that
+     * fault's own handler couldn't push its exception frame onto the
+     * garbage stack either, it cascaded #PF -> #DF (the Stage F
+     * double-fault post-mortem: fault frame showed SS=0x0000,
+     * RSP=0xffffffffffffffe8 — precisely the two fields that were left
+     * unset). A genuinely-interrupted thread never hit this because the
+     * CPU's real five-word frame physically exists on its stack; only the
+     * synthesized first-entry frame was short.
+     *
+     * Field order below is low-address -> high-address, matching how the
+     * CPU lays the frame out (rip lowest, ss highest). */
     uint64_t rip;
     uint64_t cs;
     uint64_t rflags;
+    uint64_t rsp;
+    uint64_t ss;
 };
 
 /*
@@ -76,6 +105,26 @@ static inline uint16_t arch_read_current_cs(void)
     uint16_t cs;
     __asm__ volatile ("mov %%cs, %0" : "=r"(cs));
     return cs;
+}
+
+/*
+ * Reads the CPU's ACTUAL current stack segment selector at runtime.
+ *
+ * The exact SS analogue of arch_read_current_cs() above, and it exists
+ * for the exact same reason: thread_prepare_preemptive_entry()'s
+ * synthetic frame needs a real SS value for the first-entry iretq to
+ * pop (long mode pops SS unconditionally — see struct preempt_frame's
+ * comment). Reading it at runtime, rather than hardcoding a "kernel data
+ * segment" constant, keeps this correct wherever the code runs and
+ * keeps a single source of truth for the current SS — the same
+ * discipline applied to CS. Under v0.3 (no ring transitions, no segment
+ * reloads) SS is invariant, so a runtime read is both cheap and stable.
+ */
+static inline uint16_t arch_read_current_ss(void)
+{
+    uint16_t ss;
+    __asm__ volatile ("mov %%ss, %0" : "=r"(ss));
+    return ss;
 }
 
 #endif /* BUDDY_PREEMPT_H */

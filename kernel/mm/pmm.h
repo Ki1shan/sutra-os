@@ -74,4 +74,38 @@ void physical_page_free(void *phys_addr);
 uint64_t pmm_total_usable_pages(void);
 uint64_t pmm_free_pages(void);
 
+/*
+ * v0.3 Stage F fix — physical<->virtual translation through Limine's
+ * higher-half direct map (HHDM).
+ *
+ * The PMM deals purely in PHYSICAL addresses (physical_page_alloc()
+ * returns one). Under Limine base revision 2, a raw physical address is
+ * NOT mapped into the address space the kernel runs in — only the HHDM
+ * window (physical + a fixed offset) and the kernel image are. So code
+ * that needs to DEREFERENCE a freshly allocated frame — e.g. writing a
+ * new thread's initial stack frame in kernel/proc/thread.c — must use the
+ * frame's HHDM alias, not the bare physical address. Skipping this is
+ * exactly what caused the Stage F page fault (CR2=0x6cf68); see that
+ * post-mortem / the Stage F ADR.
+ *
+ * The kernel provides the offset once at boot from Limine's HHDM response
+ * (pmm_set_hhdm_offset). It DEFAULTS TO 0, so on the host — where the unit
+ * tests never call the setter — phys == virt and every existing test
+ * (test_pmm.c, test_thread_pmm.c, ...) sees byte-for-byte identical
+ * behavior with no test or Makefile changes. These helpers are pure
+ * arithmetic and touch no hardware, so pmm.c stays as host-testable as it
+ * has always been (pmm.h's file comment).
+ *
+ * Home note: the offset is fundamentally a virtual-memory concept, so a
+ * future VMM milestone may well relocate it. It lives with the PMM in
+ * v0.3 because the PMM is the layer that hands out the physical frames
+ * these translate, and because keeping it here confines the fix to the
+ * one memory translation unit that every relevant unit test already
+ * links — no churn to tests or the build.
+ */
+void pmm_set_hhdm_offset(uint64_t offset);
+uint64_t pmm_hhdm_offset(void);
+void *pmm_phys_to_virt(uint64_t phys_addr);
+uint64_t pmm_virt_to_phys(const void *virt_addr);
+
 #endif /* BUDDY_PMM_H */

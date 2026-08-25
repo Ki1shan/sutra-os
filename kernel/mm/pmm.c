@@ -29,6 +29,14 @@ static uint8_t usable_bitmap[PMM_BITMAP_BYTES];
 static uint64_t total_usable_frames = 0;
 static uint64_t free_frame_count = 0;
 
+/*
+ * HHDM offset for physical<->virtual translation (see pmm.h). 0 until the
+ * kernel calls pmm_set_hhdm_offset() with Limine's real value — identity
+ * on the host, so the unit tests, which never call the setter, are wholly
+ * unaffected.
+ */
+static uint64_t hhdm_offset = 0;
+
 static inline void bitmap_set(uint8_t *map, uint64_t frame)
 {
     map[frame / 8] |= (uint8_t)(1u << (frame % 8));
@@ -171,4 +179,24 @@ uint64_t pmm_total_usable_pages(void)
 uint64_t pmm_free_pages(void)
 {
     return free_frame_count;
+}
+
+void pmm_set_hhdm_offset(uint64_t offset)
+{
+    hhdm_offset = offset;
+}
+
+uint64_t pmm_hhdm_offset(void)
+{
+    return hhdm_offset;
+}
+
+void *pmm_phys_to_virt(uint64_t phys_addr)
+{
+    return (void *)(uintptr_t)(phys_addr + hhdm_offset);
+}
+
+uint64_t pmm_virt_to_phys(const void *virt_addr)
+{
+    return (uint64_t)(uintptr_t)virt_addr - hhdm_offset;
 }

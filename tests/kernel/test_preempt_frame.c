@@ -67,6 +67,14 @@ static void test_preempt_frame_size_and_fields(void)
     CHECK(frame->cs == arch_read_current_cs(), "frame->cs matches the real, actual current CS (arch_read_current_cs()) — never a hardcoded assumption. On this host that's whatever Linux's own user-mode CS selector is, NOT 0x08 — that's correct, not a bug: the whole point of this fix was to stop hardcoding a kernel-specific value and read the real one instead, wherever this code runs.");
     CHECK(frame->rflags == 0x202, "frame->rflags has IF set (interrupts enabled) plus the always-set reserved bit");
     CHECK(frame->rax == 0 && frame->rbx == 0 && frame->r15 == 0, "general-purpose register fields are zeroed for a fresh thread");
+
+    /* The Stage F double-fault fix: long-mode iretq pops RSP and SS too,
+     * so the synthetic frame must set BOTH — leaving them as uninitialized
+     * stack garbage was the exact cause of the #PF->#DF cascade (fault
+     * frame: SS=0x0000, RSP=garbage). See thread.c / preempt.h. */
+    uint64_t aligned_top = ((uint64_t)(uintptr_t)test_stack + sizeof(test_stack)) & ~(uint64_t)0xF;
+    CHECK(frame->rsp == aligned_top - 8, "frame->rsp is the thread's own 16-aligned stack top minus 8 — the real, in-page stack pointer iretq will load for entry() (NOT left unset: unset rsp is what handed the thread a garbage stack and double-faulted)");
+    CHECK(frame->ss == arch_read_current_ss(), "frame->ss matches the real current SS (arch_read_current_ss()) — long-mode iretq pops SS unconditionally, so it must be a real value, read at runtime, never hardcoded and never left as garbage");
 }
 
 static void test_preempt_frame_post_iretq_alignment(void)
@@ -84,15 +92,31 @@ static void test_preempt_frame_post_iretq_alignment(void)
 
     thread_prepare_preemptive_entry(&t, dummy_entry);
 
-    /* After timer_isr.asm pops the full 144-byte frame (15 GPRs) and
-     * then `iretq` pops the remaining RIP/CS/RFLAGS, RSP ends up
-     * exactly preempt_rsp + sizeof(struct preempt_frame) — simulate
-     * that arithmetic here without executing any privileged
-     * instruction. */
-    uint64_t post_iretq_rsp = t.preempt_rsp + sizeof(struct preempt_frame);
+    struct preempt_frame *frame = (struct preempt_frame *)(uintptr_t)t.preempt_rsp;
 
-    CHECK(post_iretq_rsp % 16 == 8, "post-iretq RSP is 8-mod-16 — correct per the ABI's function-entry convention (matches what a real `call entry` would leave, exactly like thread_prepare_entry()'s cooperative bootstrap)");
-    CHECK(sizeof(struct preempt_frame) == 144, "frame size is exactly 144 bytes (15 GPRs + RIP + CS + RFLAGS, 18 x 8 bytes) — a precondition the alignment math above depends on");
+    /*
+     * In x86-64 LONG MODE, iretq pops FIVE words (RIP, CS, RFLAGS, RSP,
+     * SS), not three — so after timer_isr.asm's 15 pops and the iretq,
+     * the RSP the thread runs entry() with is exactly the value iretq
+     * loads from the frame's OWN rsp field (frame->rsp), NOT
+     * preempt_rsp + sizeof(frame).
+     *
+     * The previous revision of this test computed preempt_rsp + sizeof
+     * and asserted THAT was 8-mod-16. That encoded a legacy protected-mode
+     * "iretq pops only 3 words" model, which is architecturally wrong for
+     * long mode — and it was the literal root cause of the Stage F
+     * #PF->#DF cascade (iretq loaded rsp/ss from unset memory). Correcting
+     * the test to check the field iretq actually consumes is a fix to the
+     * model, NOT a weakening of the assertion: it now verifies the real
+     * post-iretq RSP, and additionally that it lands inside the thread's
+     * own stack (which preempt_rsp + sizeof never checked at all).
+     */
+    uint64_t post_iretq_rsp = frame->rsp;
+    uint64_t aligned_top = ((uint64_t)(uintptr_t)test_stack + sizeof(test_stack)) & ~(uint64_t)0xF;
+
+    CHECK(post_iretq_rsp % 16 == 8, "post-iretq RSP (the value iretq loads from frame->rsp) is 8-mod-16 — correct per the ABI's function-entry convention (matches what a real `call entry` would leave, exactly like thread_prepare_entry()'s cooperative bootstrap)");
+    CHECK(post_iretq_rsp == aligned_top - 8, "post-iretq RSP points at the thread's own 16-aligned stack top minus 8 — a real, in-page stack pointer, not the garbage an unset rsp field would have left");
+    CHECK(sizeof(struct preempt_frame) == 160, "frame size is exactly 160 bytes (15 GPRs + the five CPU-pushed words RIP+CS+RFLAGS+RSP+SS, 20 x 8 bytes) — long mode's iretq frame is five words, not three; a precondition the frame-placement math depends on");
 }
 
 static void test_preempt_frame_distinct_from_cooperative_context(void)
