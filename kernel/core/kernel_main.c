@@ -1,0 +1,265 @@
+/*
+ * kernel/core/kernel_main.c
+ *
+ * v0.3 kernel entry: init serial + framebuffer console, print the
+ * success message, initialize the physical memory manager (kernel/mm),
+ * run the runtime PMM acceptance check, load real interrupt
+ * infrastructure (Stage E), run the timer-driven preemptive scheduling
+ * demo (Stage F). Boot/console/serial sequence unchanged from v0.1/
+ * v0.2 — the v0.1 success path stays observable, so everything since
+ * runs strictly after it, purely additive.
+ */
+
+#include "kernel.h"
+#include "../include/limine.h"
+#include "../mm/memory.h"
+#include "../mm/pmm.h"
+#include "../drivers/serial.h"
+#include "../arch/x86_64/cpu/idt.h"
+#include "../arch/x86_64/cpu/pic.h"
+#include "../arch/x86_64/cpu/timer.h"
+#include "../arch/x86_64/cpu/timer_preempt.h"
+#include "../proc/process.h"
+#include "../proc/thread.h"
+#include "../proc/scheduler.h"
+
+/*
+ * Base revision tag: requests Limine base revision 2 — see ADR-0006 for
+ * the reasoning (kept from the original decision; unaffected by the
+ * console change from VGA text mode to framebuffer, since the
+ * framebuffer request is Limine's normal feature-request mechanism and
+ * works the same regardless of base revision 2 vs 3). Left un-sectioned
+ * is also fine per protocol (scanned anywhere 8-byte aligned), but it's
+ * placed in .limine_requests alongside framebuffer_request purely for
+ * developer discoverability — both are grep-able in one place.
+ */
+__attribute__((used, section(".limine_requests"), aligned(8)))
+static volatile uint64_t limine_base_revision[3] = LIMINE_BASE_REVISION(2);
+
+/*
+ * Framebuffer request: the actual fix for the VirtualBox display problem.
+ * Revision 0 (of the request itself, not the base revision) is all v0.1
+ * needs — we only read framebuffers[0], no video-mode negotiation.
+ */
+__attribute__((used, section(".limine_requests")))
+volatile struct limine_framebuffer_request framebuffer_request = {
+    .id = LIMINE_FRAMEBUFFER_REQUEST_ID,
+    .revision = 0,
+    .response = NULL
+};
+
+/*
+ * Memory map request: new in v0.2, feeds kernel/mm/pmm.c. See ADR-0008
+ * for why base revision 2 (unchanged from v0.1) is fine to keep using
+ * even now that a real memmap-consuming subsystem exists.
+ */
+__attribute__((used, section(".limine_requests")))
+volatile struct limine_memmap_request memmap_request = {
+    .id = LIMINE_MEMMAP_REQUEST,
+    .revision = 0,
+    .response = NULL
+};
+
+/*
+ * v0.2 runtime PMM acceptance check — not forensic debugging. Proves the
+ * allocator behaves correctly against the REAL Limine memmap this boot
+ * actually received, complementing (not replacing) the synthetic-memmap
+ * coverage in tests/kernel/test_pmm.c. Confirmed working against real
+ * hardware: a QEMU run against a real 14-entry memmap reported 65,069
+ * usable pages and this check passing with real, distinct, page-aligned
+ * addresses — see docs/development/v0.2-implementation-status.md.
+ *
+ * Lives here rather than in memory.c because it's inherently a
+ * kernel_main-level concern: it exercises memory_init()'s effects after
+ * the fact, not part of memory_init() itself.
+ *
+ * Deliberately does NOT touch the returned physical addresses' contents
+ * (no read/write through them) — v0.2 has no virtual-memory mapping
+ * guarantees beyond what Limine's base-revision-2 identity map already
+ * provides (ADR-0006), and dereferencing isn't needed to prove the
+ * allocator's bookkeeping is correct. This stays a bookkeeping check,
+ * not a memory-access test.
+ */
+static void pmm_runtime_smoke_test(void)
+{
+    serial_write("[pmm-smoke] starting runtime smoke test against real Limine memmap\n");
+
+    uint64_t free_before = pmm_free_pages();
+
+    void *p1 = physical_page_alloc();
+    void *p2 = physical_page_alloc();
+
+    if (p1 == NULL || p2 == NULL) {
+        serial_write("[pmm-smoke] FAIL: allocation returned NULL with usable memory reported available\n");
+        return;
+    }
+
+    if (p1 == p2) {
+        serial_write("[pmm-smoke] FAIL: two allocations returned the same address\n");
+        return;
+    }
+
+    if ((uint64_t)(uintptr_t)p1 % PMM_PAGE_SIZE != 0 ||
+        (uint64_t)(uintptr_t)p2 % PMM_PAGE_SIZE != 0) {
+        serial_write("[pmm-smoke] FAIL: an allocated address was not page-aligned\n");
+        return;
+    }
+
+    uint64_t free_after_alloc = pmm_free_pages();
+    if (free_after_alloc != free_before - 2) {
+        serial_write("[pmm-smoke] FAIL: free_pages did not decrement by exactly 2 after 2 allocations\n");
+        return;
+    }
+
+    physical_page_free(p1);
+    physical_page_free(p2);
+
+    uint64_t free_after_free = pmm_free_pages();
+    if (free_after_free != free_before) {
+        serial_write("[pmm-smoke] FAIL: free_pages did not return to its pre-allocation value after freeing both\n");
+        return;
+    }
+
+    serial_write("[pmm-smoke] PASS: alloc distinct+aligned, free-count accounting correct, frames released cleanly\n");
+    serial_write("[pmm-smoke]   allocated addr 1: ");
+    serial_write_hex64((uint64_t)(uintptr_t)p1);
+    serial_write("\n[pmm-smoke]   allocated addr 2: ");
+    serial_write_hex64((uint64_t)(uintptr_t)p2);
+    serial_write("\n");
+}
+
+/*
+ * v0.3 Stage F: real timer-driven preemptive scheduling demo.
+ *
+ * Deliberately uses PMM-backed stacks (thread_create()), unlike this
+ * project's host tests which use static host arrays — those are only
+ * valid on the host; a real kernel thread needs real allocated kernel
+ * memory. See ADR-0009/ADR-0006 for why a PMM-returned address is
+ * directly usable here (identity-mapped).
+ *
+ * Each thread runs a tight, NEVER-cooperatively-yielding busy loop:
+ * write its own id character to serial, spin, repeat forever. This is
+ * a deliberate design choice, not an oversight — since these threads
+ * never call scheduler_yield() or anything cooperative, the ONLY way
+ * execution ever moves between them is a real timer interrupt forcibly
+ * preempting mid-loop. If the resulting serial log shows the three
+ * ids strictly sequentially (e.g. "111...222...333...") that would
+ * mean no real preemption occurred (each thread just spins forever
+ * uninterrupted). If it shows genuine interleaving (e.g.
+ * "1213213123..."), that's unambiguous, unfakeable evidence the timer
+ * is really firing and really switching between otherwise-non-yielding
+ * threads — exactly the runtime proof this stage needs to demonstrate.
+ */
+
+static struct process preempt_proc;
+static struct scheduler preempt_sched;
+static struct thread preempt_t1, preempt_t2, preempt_t3;
+
+static void preempt_spin(void)
+{
+    for (volatile long i = 0; i < 2000000; i++) {
+        /* deliberately empty — just burning time so the timer has a
+         * real window to interrupt mid-loop, not measuring anything */
+    }
+}
+
+static void preempt_body_1(void) { for (;;) { serial_write("1"); preempt_spin(); } }
+static void preempt_body_2(void) { for (;;) { serial_write("2"); preempt_spin(); } }
+static void preempt_body_3(void) { for (;;) { serial_write("3"); preempt_spin(); } }
+
+static void run_preemption_demo(void)
+{
+    serial_write("[preempt] starting timer-driven preemption demo (3 threads, ids 1/2/3)\n");
+    serial_write("[preempt] watch for INTERLEAVED digits below as proof of real preemption:\n");
+
+    process_init(&preempt_proc, "preempt-demo");
+    scheduler_init(&preempt_sched);
+
+    if (!thread_create(&preempt_t1, &preempt_proc) ||
+        !thread_create(&preempt_t2, &preempt_proc) ||
+        !thread_create(&preempt_t3, &preempt_proc)) {
+        serial_write("[preempt] FAIL: thread_create() could not allocate a kernel stack (PMM exhausted?) — aborting demo\n");
+        return;
+    }
+
+    thread_prepare_preemptive_entry(&preempt_t1, preempt_body_1);
+    thread_prepare_preemptive_entry(&preempt_t2, preempt_body_2);
+    thread_prepare_preemptive_entry(&preempt_t3, preempt_body_3);
+
+    scheduler_enqueue(&preempt_sched, &preempt_t1);
+    scheduler_enqueue(&preempt_sched, &preempt_t2);
+    scheduler_enqueue(&preempt_sched, &preempt_t3);
+
+    timer_preempt_init(&preempt_sched);
+
+    /*
+     * From here on, kernel_main()'s own execution point is deliberately
+     * never resumed — the first timer tick abandons it in favor of the
+     * first real thread (timer_preempt_decide_core()'s documented
+     * NULL-current handling). This `sti` + halt loop is the last thing
+     * "kernel_main" as a distinct execution context ever does; control
+     * permanently transfers to the thread pool at the first tick.
+     */
+    __asm__ volatile ("sti");
+
+    for (;;) {
+        __asm__ volatile ("hlt");
+    }
+}
+
+void kernel_main(void)
+{
+    /*
+     * Serial first, deliberately (handoff doc's recommended cleanup):
+     * diagnostic output must be available even if framebuffer init
+     * fails outright, so we're not blind while debugging a display
+     * problem.
+     */
+    serial_init();
+    vga_console_init();
+
+    const char *message = "BUDDY KERNEL v0.3\nBoot successful.\n";
+
+    vga_console_write(message);
+    serial_write(message);
+
+    /*
+     * v0.1 success path is fully done above, unchanged, before anything
+     * v0.2-specific runs — per the v0.2 spec's own requirement that it
+     * "must remain observable during development."
+     */
+    memory_init(memmap_request.response);
+
+    /*
+     * Runtime PMM acceptance check: proves the allocator works against
+     * the REAL Limine memmap this specific boot received. Strictly
+     * after memory_init() (needs pmm_init() to have already run),
+     * strictly before halt.
+     */
+    pmm_runtime_smoke_test();
+
+    /*
+     * v0.3 Stage E: real interrupt infrastructure. idt_init() before
+     * pic_remap_and_mask() (need vector 32 to be a valid gate before
+     * PIC delivery could reach it), timer_init() after the remap
+     * (needs vector 32 mapped to IRQ0 first). No `sti` yet — Stage E
+     * only proves the infrastructure loads without crashing; Stage F
+     * (timer-driven preemption) is deliberately separate follow-up
+     * work, not part of this commit. See the v0.3 status doc for why.
+     */
+    idt_init();
+    pic_remap_and_mask();
+    timer_init(100);
+
+    /*
+     * v0.3 Stage F: real timer-driven preemptive scheduling. This call
+     * never returns (see run_preemption_demo()'s own comment) — the
+     * arch_halt_forever() below is a defensive backstop only, matching
+     * entry.asm's own established pattern of never falling through into
+     * undefined execution, for the case where PMM exhaustion prevents
+     * the demo from even starting.
+     */
+    run_preemption_demo();
+
+    arch_halt_forever();
+}

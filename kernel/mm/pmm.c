@@ -1,0 +1,174 @@
+/*
+ * kernel/mm/pmm.c
+ *
+ * Bitmap physical frame allocator. See pmm.h and ADR-0008/ADR-0009 for
+ * design rationale; this file is the implementation only.
+ */
+
+#include "pmm.h"
+#include "../include/limine.h"
+
+/*
+ * Two bitmaps, not one — this is the ADR-0009 fix.
+ *
+ * frame_bitmap: 1 = currently unavailable (allocated OR was never usable),
+ *               0 = currently free. Same convention as before.
+ * usable_bitmap: 1 = this frame was classified USABLE at pmm_init() time.
+ *                PERMANENT — set once during init, never changed again,
+ *                including by alloc/free. This is what free() consults
+ *                to reject a frame it never had any business touching,
+ *                instead of trusting frame_bitmap's single overloaded bit.
+ *
+ * 2 * (PMM_MAX_FRAMES / 8) = 256 KiB total .bss — doubling the original
+ * 128 KiB. Trivial for a kernel; not a concern at this scale.
+ */
+#define PMM_BITMAP_BYTES (PMM_MAX_FRAMES / 8)
+static uint8_t frame_bitmap[PMM_BITMAP_BYTES];
+static uint8_t usable_bitmap[PMM_BITMAP_BYTES];
+
+static uint64_t total_usable_frames = 0;
+static uint64_t free_frame_count = 0;
+
+static inline void bitmap_set(uint8_t *map, uint64_t frame)
+{
+    map[frame / 8] |= (uint8_t)(1u << (frame % 8));
+}
+
+static inline void bitmap_clear(uint8_t *map, uint64_t frame)
+{
+    map[frame / 8] &= (uint8_t)~(1u << (frame % 8));
+}
+
+static inline int bitmap_test(const uint8_t *map, uint64_t frame)
+{
+    return (map[frame / 8] >> (frame % 8)) & 1;
+}
+
+void pmm_init(struct limine_memmap_response *memmap)
+{
+    /* Pessimistic by default on both bitmaps: nothing is free, and
+     * nothing is usable, until an actual USABLE memmap entry proves it. */
+    for (uint64_t i = 0; i < PMM_BITMAP_BYTES; i++) {
+        frame_bitmap[i] = 0xFF;
+        usable_bitmap[i] = 0x00;
+    }
+
+    total_usable_frames = 0;
+    free_frame_count = 0;
+
+    if (memmap == NULL) {
+        return; /* everything stays unavailable/not-usable; alloc always fails, free always rejects */
+    }
+
+    for (uint64_t i = 0; i < memmap->entry_count; i++) {
+        struct limine_memmap_entry *entry = memmap->entries[i];
+
+        if (entry->type != LIMINE_MEMMAP_USABLE) {
+            continue;
+        }
+
+        uint64_t start = entry->base;
+        uint64_t end = entry->base + entry->length;
+
+        /* ADR-0009: overflow guard. Not reachable with any real Limine
+         * memmap (physical addresses never approach UINT64_MAX), but
+         * cheap enough that there's no reason not to have it. */
+        if (end < start) {
+            continue;
+        }
+
+        if (start >= PMM_MAX_TRACKED_ADDR) {
+            continue;
+        }
+        if (end > PMM_MAX_TRACKED_ADDR) {
+            end = PMM_MAX_TRACKED_ADDR;
+        }
+
+        for (uint64_t addr = start; addr < end; addr += PMM_PAGE_SIZE) {
+            uint64_t frame = addr / PMM_PAGE_SIZE;
+
+            /* ADR-0009: guard against double-counting. Not reachable
+             * with a real (non-overlapping, per protocol) Limine memmap,
+             * but this makes the counters correct even if that guarantee
+             * were ever violated, for the cost of one bit test. */
+            if (!bitmap_test(usable_bitmap, frame)) {
+                bitmap_set(usable_bitmap, frame);
+                bitmap_clear(frame_bitmap, frame);
+                total_usable_frames++;
+                free_frame_count++;
+            }
+        }
+    }
+
+    /*
+     * Frame 0 / NULL-sentinel protection — excludes it from
+     * usable_bitmap, not just frame_bitmap. This is the ADR-0009 fix:
+     * previously, physical_page_free((void*)0) could re-clear
+     * frame_bitmap's bit 0 because frame_bitmap alone couldn't tell
+     * "protected" apart from "currently allocated." Now, frame 0 is
+     * permanently absent from usable_bitmap, so physical_page_free()
+     * rejects it outright regardless of frame_bitmap's state. See
+     * ADR-0009 and tests/kernel/test_pmm.c for the regression tests.
+     */
+    if (bitmap_test(usable_bitmap, 0)) {
+        bitmap_clear(usable_bitmap, 0);
+        bitmap_set(frame_bitmap, 0);
+        total_usable_frames--;
+        free_frame_count--;
+    }
+}
+
+void *physical_page_alloc(void)
+{
+    for (uint64_t frame = 0; frame < PMM_MAX_FRAMES; frame++) {
+        if (!bitmap_test(frame_bitmap, frame)) {
+            bitmap_set(frame_bitmap, frame);
+            free_frame_count--;
+            return (void *)(uintptr_t)(frame * PMM_PAGE_SIZE);
+        }
+    }
+    return NULL;
+}
+
+void physical_page_free(void *phys_addr)
+{
+    uint64_t addr = (uint64_t)(uintptr_t)phys_addr;
+
+    if (addr % PMM_PAGE_SIZE != 0) {
+        return; /* misaligned: not a page we could have handed out */
+    }
+
+    uint64_t frame = addr / PMM_PAGE_SIZE;
+
+    if (frame >= PMM_MAX_FRAMES) {
+        return; /* outside tracked range */
+    }
+
+    /*
+     * ADR-0009 fix: reject any frame that was never classified USABLE at
+     * pmm_init() time, BEFORE looking at frame_bitmap at all. A reserved
+     * frame and an allocated frame both read as "1" there; usable_bitmap
+     * is permanent and untouched by alloc/free, so it's an independent,
+     * trustworthy answer to "was this ever ours to free?"
+     */
+    if (!bitmap_test(usable_bitmap, frame)) {
+        return; /* never USABLE memory — reserved, kernel image, frame 0, etc: reject, don't corrupt */
+    }
+
+    if (!bitmap_test(frame_bitmap, frame)) {
+        return; /* already free: double-free (or freeing a never-allocated-but-usable frame) is a no-op */
+    }
+
+    bitmap_clear(frame_bitmap, frame);
+    free_frame_count++;
+}
+
+uint64_t pmm_total_usable_pages(void)
+{
+    return total_usable_frames;
+}
+
+uint64_t pmm_free_pages(void)
+{
+    return free_frame_count;
+}

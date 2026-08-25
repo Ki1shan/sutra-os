@@ -1,0 +1,88 @@
+/*
+ * kernel/drivers/serial.c
+ *
+ * Polling COM1 driver, standard 16550-compatible UART port layout
+ * (COM1 base 0x3F8). This is the textbook OSDev COM1 init sequence —
+ * disable interrupts, set baud divisor for 38400, 8N1, enable FIFO,
+ * enable RTS/DSR — deterministic and well-documented across every major
+ * hobby-OS reference, so this carries far less protocol-fidelity risk
+ * than the Limine-specific code in this project (no bootloader-version
+ * dependency at all: this is fixed x86 PC hardware behavior).
+ */
+
+#include "serial.h"
+#include <stdint.h>
+
+#define COM1_PORT 0x3F8
+
+static inline void outb(uint16_t port, uint8_t val)
+{
+    __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
+}
+
+static inline uint8_t inb(uint16_t port)
+{
+    uint8_t ret;
+    __asm__ volatile ("inb %1, %0" : "=a"(ret) : "Nd"(port));
+    return ret;
+}
+
+static int serial_transmit_empty(void)
+{
+    return inb(COM1_PORT + 5) & 0x20;
+}
+
+void serial_init(void)
+{
+    outb(COM1_PORT + 1, 0x00); /* disable all interrupts on this UART */
+    outb(COM1_PORT + 3, 0x80); /* enable DLAB to set baud divisor */
+    outb(COM1_PORT + 0, 0x03); /* divisor low byte: 38400 baud */
+    outb(COM1_PORT + 1, 0x00); /* divisor high byte */
+    outb(COM1_PORT + 3, 0x03); /* 8 bits, no parity, 1 stop bit; DLAB off */
+    outb(COM1_PORT + 2, 0xC7); /* enable FIFO, clear, 14-byte threshold */
+    outb(COM1_PORT + 4, 0x0B); /* IRQs disabled, RTS/DSR set */
+}
+
+void serial_write(const char *str)
+{
+    for (const char *c = str; *c != '\0'; c++) {
+        while (!serial_transmit_empty()) {
+            /* poll */
+        }
+        outb(COM1_PORT, (uint8_t)*c);
+    }
+}
+
+/*
+ * Moved here from vga_console.c in v0.2 — kernel/mm/memory.c needs the
+ * same "print a number with no printf" capability for memory diagnostics,
+ * and a second private copy would just be duplication for no reason.
+ */
+void serial_write_hex64(uint64_t value)
+{
+    char buf[19]; /* "0x" + 16 hex digits + NUL */
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 0; i < 16; i++) {
+        uint8_t nibble = (uint8_t)((value >> ((15 - i) * 4)) & 0xF);
+        buf[2 + i] = (char)(nibble < 10 ? ('0' + nibble) : ('a' + (nibble - 10)));
+    }
+    buf[18] = '\0';
+    serial_write(buf);
+}
+
+void serial_write_dec64(uint64_t value)
+{
+    char buf[21]; /* max uint64 digits (20) + NUL */
+    int pos = 20;
+    buf[pos] = '\0';
+    if (value == 0) {
+        buf[--pos] = '0';
+    } else {
+        while (value > 0) {
+            buf[--pos] = (char)('0' + (value % 10));
+            value /= 10;
+        }
+    }
+    serial_write(&buf[pos]);
+}

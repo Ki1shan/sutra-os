@@ -1,0 +1,295 @@
+/*
+ * kernel/arch/x86_64/cpu/idt.c
+ *
+ * See idt.h. Table construction and all 33 handlers (32 exceptions +
+ * timer). Uses GCC's __attribute__((interrupt)) rather than
+ * hand-written assembly stubs — verified, via a real compile checked
+ * into this project's own history, that it generates correct iretq-
+ * based entry/exit code (including automatically discarding the pushed
+ * error code for the vectors that have one) under this exact kernel's
+ * compiler flags. `lidt` itself (one instruction) is the only
+ * remaining assembly, done via inline asm rather than a separate .asm
+ * file, for the same reason.
+ *
+ * Gate descriptor layout is the standard x86_64 16-byte IDT entry per
+ * the Intel SDM.
+ *
+ * v0.3 real-QEMU finding: this file previously shared ONE handler
+ * function across all no-error-code vectors and ONE across all
+ * error-code vectors, and discarded the frame entirely. That satisfied
+ * Stage E's original "one fixed line, then halt" scope — but it made
+ * genuine diagnosis of a real reported fault (unhandled exception with
+ * error code, immediately after the Stage F preemption demo starts)
+ * impossible: there was no way to know WHICH of ~10 error-code vectors
+ * had actually fired. Fixed by giving every vector its own named
+ * handler (macro-generated, not hand-duplicated 32 times) that reports
+ * its own identity, plus the full frame (RIP/CS/RFLAGS/RSP) and, for a
+ * Page Fault specifically, CR2 — the actual faulting address.
+ */
+
+#include "idt.h"
+#include "preempt.h"
+#include "../../../drivers/serial.h"
+#include "../../../include/kernel.h"
+#include <stdint.h>
+
+/*
+ * GCC's __attribute__((interrupt)) frame layout, verified via a real
+ * compile + disassembly (not assumed): reading frame->ip/cs/flags in a
+ * test function showed GCC generating offsets 0, 8, 16 for those three
+ * fields respectively, relative to the frame pointer it passes in —
+ * exactly the sequential 8-byte-field layout below. sp/ss follow the
+ * same pattern (offsets 24, 32), matching the standard IA-32e interrupt
+ * stack frame push order (RIP, CS, RFLAGS, RSP, SS — the last two only
+ * meaningful if a privilege change occurred, which never happens in
+ * v0.3's ring-0-only design, but the fields exist in the frame
+ * regardless).
+ */
+struct interrupt_frame {
+    uint64_t ip;
+    uint64_t cs;
+    uint64_t flags;
+    uint64_t sp;
+    uint64_t ss;
+};
+
+struct idt_entry {
+    uint16_t offset_low;
+    uint16_t selector;
+    uint8_t  ist;
+    uint8_t  type_attr;
+    uint16_t offset_mid;
+    uint32_t offset_high;
+    uint32_t reserved;
+} __attribute__((packed));
+
+struct idtr {
+    uint16_t limit;
+    uint64_t base;
+} __attribute__((packed));
+
+#define IDT_ENTRIES 256
+#define IDT_GATE_INTERRUPT_64 0x8E /* present=1, DPL=0, type=64-bit interrupt gate */
+
+static struct idt_entry idt[IDT_ENTRIES];
+
+/*
+ * Vector name table — purely for readable diagnostics, matches
+ * exception_vector_has_error_code()'s classification below. Index by
+ * vector number, 0-31.
+ */
+static const char *const exception_names[32] = {
+    "Divide Error",                    /* 0 */
+    "Debug",                           /* 1 */
+    "NMI",                             /* 2 */
+    "Breakpoint",                      /* 3 */
+    "Overflow",                        /* 4 */
+    "BOUND Range Exceeded",            /* 5 */
+    "Invalid Opcode",                  /* 6 */
+    "Device Not Available",            /* 7 */
+    "Double Fault",                    /* 8 */
+    "Coprocessor Segment Overrun",     /* 9 */
+    "Invalid TSS",                     /* 10 */
+    "Segment Not Present",             /* 11 */
+    "Stack-Segment Fault",             /* 12 */
+    "General Protection Fault",        /* 13 */
+    "Page Fault",                      /* 14 */
+    "Reserved",                        /* 15 */
+    "x87 FPU Error",                   /* 16 */
+    "Alignment Check",                 /* 17 */
+    "Machine Check",                   /* 18 */
+    "SIMD FP Exception",               /* 19 */
+    "Virtualization Exception",        /* 20 */
+    "Control Protection Exception",    /* 21 */
+    "Reserved",                        /* 22 */
+    "Reserved",                        /* 23 */
+    "Reserved",                        /* 24 */
+    "Reserved",                        /* 25 */
+    "Reserved",                        /* 26 */
+    "Reserved",                        /* 27 */
+    "Hypervisor Injection Exception",  /* 28 */
+    "VMM Communication Exception",     /* 29 */
+    "Security Exception",              /* 30 */
+    "Reserved",                        /* 31 */
+};
+
+/*
+ * Shared reporting core — the actual diagnostic logic lives in exactly
+ * one place, called from 32 tiny vector-specific wrappers below (so we
+ * know WHICH vector fired, which the wrappers alone provide — this
+ * function does not and cannot infer that from the frame itself).
+ */
+static void report_fault_and_halt(int vector, struct interrupt_frame *frame,
+                                   int has_error_code, uint64_t error_code)
+{
+    serial_write("\n[FAULT] ===== unhandled CPU exception =====\n");
+    serial_write("[FAULT] vector      = ");
+    serial_write_dec64((uint64_t)vector);
+    serial_write(" (");
+    serial_write(exception_names[vector]);
+    serial_write(")\n");
+
+    serial_write("[FAULT] error_code  = ");
+    if (has_error_code) {
+        serial_write_hex64(error_code);
+        serial_write("\n");
+    } else {
+        serial_write("(vector has no error code)\n");
+    }
+
+    serial_write("[FAULT] RIP         = ");
+    serial_write_hex64(frame->ip);
+    serial_write("\n[FAULT] CS          = ");
+    serial_write_hex64(frame->cs);
+    serial_write("\n[FAULT] RFLAGS      = ");
+    serial_write_hex64(frame->flags);
+    serial_write("\n[FAULT] RSP(interrupted) = ");
+    serial_write_hex64(frame->sp);
+    serial_write("\n");
+
+    if (vector == 14) { /* Page Fault: CR2 holds the actual faulting address */
+        uint64_t cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        serial_write("[FAULT] CR2 (faulting address) = ");
+        serial_write_hex64(cr2);
+        serial_write("\n");
+    }
+
+    serial_write("[FAULT] ===================================\n");
+    serial_write("[FAULT] halting — no recovery attempted, see ADR-0011 for why\n");
+
+    arch_halt_forever();
+}
+
+/*
+ * Macro-generated, vector-specific handlers — NOT 32 hand-duplicated
+ * copies to keep in sync by hand. Each one's only job is supplying its
+ * own vector number to the shared reporter above.
+ *
+ * Which macro (NOERR vs ERR) each vector uses is the single source of
+ * truth for "does this vector push an error code," per the Intel SDM:
+ * vectors 8, 10, 11, 12, 13, 14, 17, 21, 29, 30 do; everything else
+ * doesn't. This list previously also existed as a separate
+ * exception_vector_has_error_code() function — removed once it became
+ * clear that having both a function AND this invocation list was
+ * exactly the kind of "two sources of truth that can silently drift
+ * apart" this project fixed elsewhere (see preempt.h's CS comment for
+ * the other instance of that same class of bug). This list alone is
+ * authoritative now.
+ */
+#define DEFINE_EXC_HANDLER_NOERR(N) \
+    __attribute__((interrupt)) \
+    static void exception_handler_##N(struct interrupt_frame *frame) \
+    { \
+        report_fault_and_halt(N, frame, 0, 0); \
+    }
+
+#define DEFINE_EXC_HANDLER_ERR(N) \
+    __attribute__((interrupt)) \
+    static void exception_handler_##N(struct interrupt_frame *frame, uint64_t error_code) \
+    { \
+        report_fault_and_halt(N, frame, 1, error_code); \
+    }
+
+DEFINE_EXC_HANDLER_NOERR(0)
+DEFINE_EXC_HANDLER_NOERR(1)
+DEFINE_EXC_HANDLER_NOERR(2)
+DEFINE_EXC_HANDLER_NOERR(3)
+DEFINE_EXC_HANDLER_NOERR(4)
+DEFINE_EXC_HANDLER_NOERR(5)
+DEFINE_EXC_HANDLER_NOERR(6)
+DEFINE_EXC_HANDLER_NOERR(7)
+DEFINE_EXC_HANDLER_ERR(8)
+DEFINE_EXC_HANDLER_NOERR(9)
+DEFINE_EXC_HANDLER_ERR(10)
+DEFINE_EXC_HANDLER_ERR(11)
+DEFINE_EXC_HANDLER_ERR(12)
+DEFINE_EXC_HANDLER_ERR(13)
+DEFINE_EXC_HANDLER_ERR(14)
+DEFINE_EXC_HANDLER_NOERR(15)
+DEFINE_EXC_HANDLER_NOERR(16)
+DEFINE_EXC_HANDLER_ERR(17)
+DEFINE_EXC_HANDLER_NOERR(18)
+DEFINE_EXC_HANDLER_NOERR(19)
+DEFINE_EXC_HANDLER_NOERR(20)
+DEFINE_EXC_HANDLER_ERR(21)
+DEFINE_EXC_HANDLER_NOERR(22)
+DEFINE_EXC_HANDLER_NOERR(23)
+DEFINE_EXC_HANDLER_NOERR(24)
+DEFINE_EXC_HANDLER_NOERR(25)
+DEFINE_EXC_HANDLER_NOERR(26)
+DEFINE_EXC_HANDLER_NOERR(27)
+DEFINE_EXC_HANDLER_NOERR(28)
+DEFINE_EXC_HANDLER_ERR(29)
+DEFINE_EXC_HANDLER_ERR(30)
+DEFINE_EXC_HANDLER_NOERR(31)
+
+static void *const exception_handlers[32] = {
+    (void *)exception_handler_0,  (void *)exception_handler_1,  (void *)exception_handler_2,  (void *)exception_handler_3,
+    (void *)exception_handler_4,  (void *)exception_handler_5,  (void *)exception_handler_6,  (void *)exception_handler_7,
+    (void *)exception_handler_8,  (void *)exception_handler_9,  (void *)exception_handler_10, (void *)exception_handler_11,
+    (void *)exception_handler_12, (void *)exception_handler_13, (void *)exception_handler_14, (void *)exception_handler_15,
+    (void *)exception_handler_16, (void *)exception_handler_17, (void *)exception_handler_18, (void *)exception_handler_19,
+    (void *)exception_handler_20, (void *)exception_handler_21, (void *)exception_handler_22, (void *)exception_handler_23,
+    (void *)exception_handler_24, (void *)exception_handler_25, (void *)exception_handler_26, (void *)exception_handler_27,
+    (void *)exception_handler_28, (void *)exception_handler_29, (void *)exception_handler_30, (void *)exception_handler_31,
+};
+
+/*
+ * v0.3 Stage E scope note: this file previously had an inert
+ * `timer_handler` here. Stage F replaces vector 32's target with
+ * kernel/arch/x86_64/cpu/timer_isr.asm — hand-written assembly, not the
+ * interrupt attribute, since real preemption needs the ability to
+ * resume a DIFFERENT thread's saved state, which the compiler-generated
+ * epilogue cannot do.
+ */
+extern void timer_isr_entry(void); /* kernel/arch/x86_64/cpu/timer_isr.asm */
+
+static void set_gate(int vector, void *handler, uint16_t selector)
+{
+    uint64_t addr = (uint64_t)(uintptr_t)handler;
+
+    idt[vector].offset_low  = (uint16_t)(addr & 0xFFFF);
+    idt[vector].selector    = selector;
+    idt[vector].ist         = 0;
+    idt[vector].type_attr   = IDT_GATE_INTERRUPT_64;
+    idt[vector].offset_mid  = (uint16_t)((addr >> 16) & 0xFFFF);
+    idt[vector].offset_high = (uint32_t)((addr >> 32) & 0xFFFFFFFF);
+    idt[vector].reserved    = 0;
+}
+
+void idt_init(void)
+{
+    /*
+     * Read the REAL current CS at runtime — via arch_read_current_cs()
+     * (preempt.h), the SAME function kernel/proc/thread.c's
+     * thread_prepare_preemptive_entry() uses for its synthetic frame's
+     * CS field. Never hardcoded — see preempt.h's comment for the real,
+     * confirmed bug this fixed (two independent hardcoded 0x08 guesses
+     * that only worked by coincidence if 0x08 happened to be right).
+     */
+    uint16_t current_cs = arch_read_current_cs();
+
+    serial_write("[idt] runtime CS selector: ");
+    serial_write_hex64(current_cs);
+    serial_write("\n");
+
+    for (int vector = 0; vector < 32; vector++) {
+        set_gate(vector, exception_handlers[vector], current_cs);
+    }
+
+    set_gate(32, (void *)timer_isr_entry, current_cs); /* IRQ0 after pic_remap_and_mask()'s remap — Stage F preemptive entry point */
+
+    /* Vectors 33-255 stay zeroed (idt[] is static, zero-initialized by
+     * default) — an interrupt there raises #GP against the IDT itself.
+     * v0.3 never unmasks any IRQ besides the timer (pic.c), so no other
+     * vector should ever legitimately fire. */
+
+    struct idtr desc;
+    desc.limit = (uint16_t)(sizeof(idt) - 1);
+    desc.base  = (uint64_t)(uintptr_t)&idt[0];
+
+    __asm__ volatile ("lidt %0" : : "m"(desc));
+
+    serial_write("[idt] interrupt table loaded (32 exception vectors + timer IRQ)\n");
+}

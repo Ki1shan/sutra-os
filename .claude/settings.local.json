@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(echo \"=== ZIP FILE ===\" && ls -la \"C:/Users/kisha/Downloads/Buddy-OS-v0.3-fault-diag.zip\" 2>&1 *)",
+      "Bash(wsl.exe --status)",
+      "Bash(unzip -l \"C:/Users/kisha/Downloads/Buddy-OS-v0.3-fault-diag.zip\")",
+      "Bash(wsl.exe -e bash -lc 'cat /etc/os-release 2>/dev/null | head -4; echo \"---ARCH---\"; uname -m; echo \"---WHOAMI---\"; whoami; echo \"---HOME---\"; echo $HOME')",
+      "Bash(wsl.exe -e bash -lc 'for t in gcc clang ld nasm as make cmake python3 qemu-system-x86_64 xorriso grub-mkrescue grub-file mtools mformat objdump gdb ld.lld lld git dd; do p=$\\(command -v $t 2>/dev/null\\); if [ -n \"$p\" ]; then echo \"FOUND   $t -> $p\"; else echo \"MISSING $t\"; fi; done')",
+      "Bash(wsl.exe -e bash -lc 'export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y build-essential nasm qemu-system-x86 xorriso mtools rsync gdb 2>&1 | tail -40; echo \"APT_EXIT=$?\"')",
+      "Bash(git -C '/c/My projects/Buddy-OS' init -q)",
+      "Bash(git -C '/c/My projects/Buddy-OS' config user.email dev@buddy-os.local)",
+      "Bash(git -C '/c/My projects/Buddy-OS' config user.name 'Buddy OS Dev')",
+      "Bash(git -C '/c/My projects/Buddy-OS' config core.autocrlf false)",
+      "Bash(git -C '/c/My projects/Buddy-OS' add -A)"
+    ]
+  }
+}
