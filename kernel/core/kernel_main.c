@@ -15,6 +15,7 @@
 #include "../mm/memory.h"
 #include "../mm/pmm.h"
 #include "../drivers/serial.h"
+#include "../arch/x86_64/cpu/gdt.h"
 #include "../arch/x86_64/cpu/idt.h"
 #include "../arch/x86_64/cpu/pic.h"
 #include "../arch/x86_64/cpu/timer.h"
@@ -281,6 +282,19 @@ void kernel_main(void)
      * strictly before halt.
      */
     pmm_runtime_smoke_test();
+
+    /*
+     * v0.4 F-A: install the kernel-owned GDT + TSS BEFORE any interrupt
+     * infrastructure. This must precede idt_init(): the IDT gates and every
+     * synthetic thread frame encode the current CS/SS, and after gdt_init()
+     * those become our kernel selectors (0x08/0x10) instead of the ones
+     * Limine happened to leave in place (0x28). Doing it first keeps the
+     * IDT, the preemption frames, and arch_read_current_cs/ss() all
+     * mutually consistent. gdt_init() has no memory-manager dependency, but
+     * it is placed here (rather than at the very top) so the v0.1 success
+     * path and the PMM checks above stay observable exactly as before.
+     */
+    gdt_init();
 
     /*
      * v0.3 Stage E: real interrupt infrastructure. idt_init() before

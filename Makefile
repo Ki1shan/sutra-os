@@ -32,6 +32,7 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/drivers/serial.c \
              kernel/mm/pmm.c \
              kernel/mm/memory.c \
+             kernel/arch/x86_64/cpu/gdt.c \
              kernel/arch/x86_64/cpu/idt.c \
              kernel/arch/x86_64/cpu/pic.c \
              kernel/arch/x86_64/cpu/timer.c \
@@ -42,6 +43,7 @@ C_SOURCES := kernel/core/kernel_main.c \
 
 ASM_SOURCES := kernel/arch/x86_64/boot/entry.asm \
                kernel/arch/x86_64/cpu/halt.asm \
+               kernel/arch/x86_64/cpu/gdt_flush.asm \
                kernel/arch/x86_64/cpu/context_switch.asm \
                kernel/arch/x86_64/cpu/timer_isr.asm
 
@@ -142,6 +144,9 @@ test:
 		kernel/proc/scheduler.c tests/kernel/context_switch_host_verify.S \
 		kernel/arch/x86_64/cpu/timer_preempt.c
 	$(BUILD_DIR)/test_timer_preempt
+	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_gdt \
+		tests/kernel/test_gdt.c
+	$(BUILD_DIR)/test_gdt
 
 clean:
 	rm -rf $(BUILD_DIR)
