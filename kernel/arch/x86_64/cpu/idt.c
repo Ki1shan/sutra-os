@@ -31,6 +31,7 @@
 #include "preempt.h"
 #include "../../../drivers/serial.h"
 #include "../../../include/kernel.h"
+#include "../mm/vmm.h"
 #include <stdint.h>
 
 /*
@@ -211,7 +212,42 @@ DEFINE_EXC_HANDLER_ERR(10)
 DEFINE_EXC_HANDLER_ERR(11)
 DEFINE_EXC_HANDLER_ERR(12)
 DEFINE_EXC_HANDLER_ERR(13)
-DEFINE_EXC_HANDLER_ERR(14)
+
+/*
+ * Vector 14 (#PF) is the one exception v0.4 can RESOLVE rather than merely
+ * report. It reads the faulting address from CR2 (the only place the CPU
+ * records it) and asks the VMM to service it. If the VMM installs a mapping,
+ * we return — the CPU re-executes the faulting instruction against the now-
+ * valid page (iretq restores the pre-fault RIP). If the VMM declines, we
+ * fall through to the exact same report_fault_and_halt() path every other
+ * vector uses, so an unexpected page fault stays every bit as loud and fatal
+ * as it was in v0.3.
+ *
+ * This is a root-cause evolution, not a weakening of the v0.3 behavior:
+ * recovery is opt-in and entirely VMM-gated (vmm_service_page_fault() returns
+ * 1 only for an address it has been explicitly armed to satisfy; every other
+ * fault returns 0). Hand-written rather than macro-generated (unlike the
+ * other 31 vectors) precisely because it is the only vector with real
+ * dispatch logic — keeping it in the DEFINE_EXC_HANDLER_ERR list would hide
+ * that. The signature matches what that macro would have produced, so
+ * exception_handler_14 still slots into exception_handlers[] unchanged.
+ */
+__attribute__((interrupt))
+static void exception_handler_14(struct interrupt_frame *frame, uint64_t error_code)
+{
+    uint64_t cr2;
+    __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+
+    if (vmm_service_page_fault(cr2, error_code)) {
+        serial_write("[#PF] serviced on demand, CR2=");
+        serial_write_hex64(cr2);
+        serial_write(" — retrying faulting instruction\n");
+        return; /* iretq: re-run the faulting instruction against the new mapping */
+    }
+
+    report_fault_and_halt(14, frame, 1, error_code);
+}
+
 DEFINE_EXC_HANDLER_NOERR(15)
 DEFINE_EXC_HANDLER_NOERR(16)
 DEFINE_EXC_HANDLER_ERR(17)

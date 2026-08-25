@@ -16,6 +16,7 @@
 #include "../mm/pmm.h"
 #include "../drivers/serial.h"
 #include "../arch/x86_64/cpu/gdt.h"
+#include "../arch/x86_64/mm/vmm.h"
 #include "../arch/x86_64/cpu/idt.h"
 #include "../arch/x86_64/cpu/pic.h"
 #include "../arch/x86_64/cpu/timer.h"
@@ -308,6 +309,21 @@ void kernel_main(void)
     idt_init();
     pic_remap_and_mask();
     timer_init(100);
+
+    /*
+     * v0.4 F-B: bring up the kernel-authored virtual memory manager and run
+     * its runtime acceptance self-test. Placed AFTER idt_init() on purpose:
+     * the self-test's phase 2 deliberately triggers a real page fault, and
+     * that #PF must be caught by the vector-14 dispatcher installed by
+     * idt_init() — so the IDT has to be live first. Interrupts are still
+     * masked here (the demo's `sti` comes later), so the timer cannot fire
+     * mid-self-test; the only interrupt that occurs is the intended #PF,
+     * which is an exception and fires regardless of IF. vmm_init() adopts the
+     * active CR3 address space; vmm_selftest() proves map/translate/unmap and
+     * on-demand #PF recovery against it, emitting serial evidence.
+     */
+    vmm_init();
+    vmm_selftest();
 
     /*
      * v0.3 Stage F: real timer-driven preemptive scheduling. This call

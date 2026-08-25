@@ -33,6 +33,7 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/mm/pmm.c \
              kernel/mm/memory.c \
              kernel/arch/x86_64/cpu/gdt.c \
+             kernel/arch/x86_64/mm/vmm.c \
              kernel/arch/x86_64/cpu/idt.c \
              kernel/arch/x86_64/cpu/pic.c \
              kernel/arch/x86_64/cpu/timer.c \
@@ -147,6 +148,9 @@ test:
 	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_gdt \
 		tests/kernel/test_gdt.c
 	$(BUILD_DIR)/test_gdt
+	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_vmm \
+		tests/kernel/test_vmm.c
+	$(BUILD_DIR)/test_vmm
 
 clean:
 	rm -rf $(BUILD_DIR)
