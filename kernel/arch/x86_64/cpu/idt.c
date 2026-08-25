@@ -32,6 +32,7 @@
 #include "../../../drivers/serial.h"
 #include "../../../include/kernel.h"
 #include "../mm/vmm.h"
+#include "usermode.h"
 #include <stdint.h>
 
 /*
@@ -77,6 +78,11 @@ struct idtr {
 
 #define IDT_ENTRIES 256
 #define IDT_GATE_INTERRUPT_64 0x8E /* present=1, DPL=0, type=64-bit interrupt gate */
+#define IDT_GATE_INTERRUPT_64_DPL3 0xEE /* present=1, DPL=3, type=64-bit interrupt gate:
+                                         * a DPL-3 gate is the ONLY kind ring 3 may
+                                         * invoke with `int` without taking a #GP. Used
+                                         * for the F-C ring-3 return doorway (vector 0x80),
+                                         * which F-D generalizes into the syscall entry. */
 
 static struct idt_entry idt[IDT_ENTRIES];
 
@@ -287,14 +293,14 @@ static void *const exception_handlers[32] = {
  */
 extern void timer_isr_entry(void); /* kernel/arch/x86_64/cpu/timer_isr.asm */
 
-static void set_gate(int vector, void *handler, uint16_t selector)
+static void set_gate(int vector, void *handler, uint16_t selector, uint8_t type_attr)
 {
     uint64_t addr = (uint64_t)(uintptr_t)handler;
 
     idt[vector].offset_low  = (uint16_t)(addr & 0xFFFF);
     idt[vector].selector    = selector;
     idt[vector].ist         = 0;
-    idt[vector].type_attr   = IDT_GATE_INTERRUPT_64;
+    idt[vector].type_attr   = type_attr;
     idt[vector].offset_mid  = (uint16_t)((addr >> 16) & 0xFFFF);
     idt[vector].offset_high = (uint32_t)((addr >> 32) & 0xFFFFFFFF);
     idt[vector].reserved    = 0;
@@ -317,15 +323,29 @@ void idt_init(void)
     serial_write("\n");
 
     for (int vector = 0; vector < 32; vector++) {
-        set_gate(vector, exception_handlers[vector], current_cs);
+        set_gate(vector, exception_handlers[vector], current_cs, IDT_GATE_INTERRUPT_64);
     }
 
-    set_gate(32, (void *)timer_isr_entry, current_cs); /* IRQ0 after pic_remap_and_mask()'s remap — Stage F preemptive entry point */
+    set_gate(32, (void *)timer_isr_entry, current_cs, IDT_GATE_INTERRUPT_64); /* IRQ0 after pic_remap_and_mask()'s remap — Stage F preemptive entry point */
 
-    /* Vectors 33-255 stay zeroed (idt[] is static, zero-initialized by
-     * default) — an interrupt there raises #GP against the IDT itself.
-     * v0.3 never unmasks any IRQ besides the timer (pic.c), so no other
-     * vector should ever legitimately fire. */
+    /*
+     * v0.4 F-C: the ring 3 -> ring 0 return doorway (and, from F-D, the syscall
+     * entry point). It MUST be a DPL-3 gate — a ring-3 `int 0x80` against a
+     * DPL-0 gate takes a #GP instead of entering the handler. ring3_return is
+     * hand-written asm (kernel/arch/x86_64/cpu/ring3_switch.asm) because it
+     * longjmps back into ring3_enter rather than iretq-ing, which the compiler
+     * interrupt attribute cannot express. The gate's selector is the kernel CS,
+     * so the handler runs at CPL 0. Only ring3_selftest() ever triggers it in
+     * F-C, and only while other interrupts are masked.
+     */
+    set_gate(RING3_DOORWAY_VECTOR, (void *)ring3_return, current_cs, IDT_GATE_INTERRUPT_64_DPL3);
+
+    /* Vectors 33-255 stay zeroed EXCEPT 0x80 (the F-C doorway, set just
+     * above) — idt[] is static, zero-initialized by default, so an interrupt
+     * on any still-zero vector raises #GP against the IDT itself. v0.4 never
+     * unmasks any hardware IRQ besides the timer (pic.c), and the only
+     * software interrupt issued is the deliberate `int 0x80` from ring 3, so
+     * no other vector should ever legitimately fire. */
 
     struct idtr desc;
     desc.limit = (uint16_t)(sizeof(idt) - 1);

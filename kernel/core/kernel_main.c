@@ -17,6 +17,7 @@
 #include "../drivers/serial.h"
 #include "../arch/x86_64/cpu/gdt.h"
 #include "../arch/x86_64/mm/vmm.h"
+#include "../arch/x86_64/cpu/usermode.h"
 #include "../arch/x86_64/cpu/idt.h"
 #include "../arch/x86_64/cpu/pic.h"
 #include "../arch/x86_64/cpu/timer.h"
@@ -324,6 +325,20 @@ void kernel_main(void)
      */
     vmm_init();
     vmm_selftest();
+
+    /*
+     * v0.4 F-C: the first controlled transition to ring 3 and back. Runs after
+     * vmm_selftest() because it depends on the VMM to author USER page mappings
+     * (F-B) and on the DPL-3 int 0x80 doorway gate installed by idt_init()
+     * above. Still inside the interrupts-masked window (no `sti` yet), so the
+     * excursion is deterministic: the only interrupt that fires is the stub's
+     * own `int 0x80`. Enters CPL 3, runs a user stub on a USER stack, and
+     * returns to ring 0 cleanly; emits serial evidence of the CPU-observed
+     * ring-3 CS/SS/RSP. If anything is misconfigured the ring-3 code faults
+     * loudly through the unchanged report_and_halt path rather than failing
+     * silently.
+     */
+    ring3_selftest();
 
     /*
      * v0.3 Stage F: real timer-driven preemptive scheduling. This call

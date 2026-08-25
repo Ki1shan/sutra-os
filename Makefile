@@ -35,6 +35,7 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/arch/x86_64/cpu/gdt.c \
              kernel/arch/x86_64/mm/vmm.c \
              kernel/arch/x86_64/cpu/idt.c \
+             kernel/arch/x86_64/cpu/usermode.c \
              kernel/arch/x86_64/cpu/pic.c \
              kernel/arch/x86_64/cpu/timer.c \
              kernel/arch/x86_64/cpu/timer_preempt.c \
@@ -45,6 +46,7 @@ C_SOURCES := kernel/core/kernel_main.c \
 ASM_SOURCES := kernel/arch/x86_64/boot/entry.asm \
                kernel/arch/x86_64/cpu/halt.asm \
                kernel/arch/x86_64/cpu/gdt_flush.asm \
+               kernel/arch/x86_64/cpu/ring3_switch.asm \
                kernel/arch/x86_64/cpu/context_switch.asm \
                kernel/arch/x86_64/cpu/timer_isr.asm
 
