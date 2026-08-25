@@ -175,6 +175,44 @@ uint64_t vmm_translate(uint64_t virt)
     return vmm_entry_phys(entry) + vmm_page_offset(virt);
 }
 
+/*
+ * Return the leaf PT entry for va (raw, flags included), or 0 if any level is
+ * absent or a huge page. Same non-creating walk as vmm_translate(), but hands
+ * back the entry itself rather than just the physical address — the caller
+ * needs the flag bits (PRESENT/USER), not only the frame. 0 is an
+ * unambiguous "no usable leaf": a real present entry always has bit 0 set.
+ */
+static uint64_t leaf_entry(uint64_t va)
+{
+    uint64_t *pdpt = next_table(g_pml4_virt, vmm_pml4_index(va), 0, 0);
+    if (pdpt == NULL) return 0;
+    uint64_t *pd = next_table(pdpt, vmm_pdpt_index(va), 0, 0);
+    if (pd == NULL) return 0;
+    uint64_t *pt = next_table(pd, vmm_pd_index(va), 0, 0);
+    if (pt == NULL) return 0;
+    return pt[vmm_pt_index(va)];
+}
+
+int vmm_range_user_accessible(uint64_t va, uint64_t len)
+{
+    uint64_t first, last;
+    int r = user_range_pages(va, len, &first, &last);
+    if (r == 0) return 1; /* empty range: vacuously accessible (checks nothing) */
+    if (r < 0)  return 0; /* address-space wrap: never wholly valid */
+
+    for (uint64_t page = first; ; page += VMM_PAGE_SIZE) {
+        uint64_t e = leaf_entry(page);
+        /* Must be BOTH present and user. A present-but-supervisor page (the
+         * kernel image, HHDM, Limine identity map) fails here — that is the
+         * whole point: a ring-3 pointer may only name ring-3 memory. */
+        if (!((e & VMM_PRESENT) && (e & VMM_USER))) {
+            return 0;
+        }
+        if (page == last) break;
+    }
+    return 1;
+}
+
 int vmm_service_page_fault(uint64_t fault_addr, uint64_t error_code)
 {
     (void)error_code;

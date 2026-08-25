@@ -64,6 +64,38 @@ static inline uint64_t vmm_make_entry(uint64_t phys, uint64_t flags)
     return (phys & VMM_ADDR_MASK) | (flags & 0xFFFULL);
 }
 
+/*
+ * v0.4 F-D: pure page-span math for validating a ring-3-supplied buffer
+ * [va, va+len). Splitting this out from the table walk (below) keeps the
+ * arithmetic — the part with the off-by-one and overflow traps — host-testable
+ * in isolation (tests/kernel/test_vmm.c), exactly like the index helpers above.
+ *
+ * Returns:
+ *    1  and sets *first_page / *last_page to the inclusive 4 KiB page range the
+ *       buffer touches (both floored to a page boundary), when there is at
+ *       least one byte to check;
+ *    0  when len == 0 (an empty buffer touches no pages — trivially valid, and
+ *       the caller must NOT then dereference anything);
+ *   -1  when va + len overflows the 64-bit address space (a wrapped range can
+ *       never be wholly valid, so the caller must reject it outright).
+ *
+ * last_page is computed from (va + len - 1), so a range ending exactly on a
+ * page boundary does not spuriously include the next page.
+ */
+static inline int user_range_pages(uint64_t va, uint64_t len,
+                                   uint64_t *first_page, uint64_t *last_page)
+{
+    if (len == 0) {
+        return 0;
+    }
+    if (va + len < va) { /* unsigned wraparound: end address overflowed */
+        return -1;
+    }
+    *first_page = va & ~0xFFFULL;
+    *last_page  = (va + len - 1) & ~0xFFFULL;
+    return 1;
+}
+
 /* ---- hardware-touching API (QEMU-proven) ------------------------------- */
 
 /* Adopt the currently-active PML4 (from CR3), resolved through the HHDM. */
@@ -83,6 +115,18 @@ uint64_t vmm_translate(uint64_t virt);
  * services exactly one armed self-test address on demand; every other fault
  * returns 0 and stays fatal. */
 int vmm_service_page_fault(uint64_t fault_addr, uint64_t error_code);
+
+/*
+ * v0.4 F-D: is every byte of [va, va+len) in a PRESENT *and* USER 4 KiB page?
+ * This is the kernel's guard on a ring-3-supplied syscall pointer: a page that
+ * is present but supervisor-only (USER bit clear — e.g. the kernel image, the
+ * HHDM, or Limine's low identity map) is REJECTED, so a user pointer can never
+ * trick the kernel into reading kernel memory. Returns 1 if the whole range is
+ * user-accessible (and vacuously for len==0), 0 otherwise — an address-space
+ * wrap, or any unmapped / huge / supervisor page in the span. Read-only intent
+ * for F-D; a write-permission (VMM_WRITE) variant is deferred until a syscall
+ * needs to write user memory. */
+int vmm_range_user_accessible(uint64_t va, uint64_t len);
 
 /* Runtime acceptance check: exercises map/write/read/translate/unmap and a
  * real on-demand #PF recovery, emitting serial evidence. Runs once at boot,

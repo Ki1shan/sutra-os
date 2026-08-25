@@ -36,6 +36,7 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/arch/x86_64/mm/vmm.c \
              kernel/arch/x86_64/cpu/idt.c \
              kernel/arch/x86_64/cpu/usermode.c \
+             kernel/arch/x86_64/cpu/syscall.c \
              kernel/arch/x86_64/cpu/pic.c \
              kernel/arch/x86_64/cpu/timer.c \
              kernel/arch/x86_64/cpu/timer_preempt.c \

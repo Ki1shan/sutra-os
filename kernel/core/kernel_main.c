@@ -327,18 +327,20 @@ void kernel_main(void)
     vmm_selftest();
 
     /*
-     * v0.4 F-C: the first controlled transition to ring 3 and back. Runs after
+     * v0.4 F-D: the ring-3 excursion that exercises the syscall ABI. Runs after
      * vmm_selftest() because it depends on the VMM to author USER page mappings
-     * (F-B) and on the DPL-3 int 0x80 doorway gate installed by idt_init()
-     * above. Still inside the interrupts-masked window (no `sti` yet), so the
-     * excursion is deterministic: the only interrupt that fires is the stub's
-     * own `int 0x80`. Enters CPL 3, runs a user stub on a USER stack, and
-     * returns to ring 0 cleanly; emits serial evidence of the CPU-observed
-     * ring-3 CS/SS/RSP. If anything is misconfigured the ring-3 code faults
-     * loudly through the unchanged report_and_halt path rather than failing
-     * silently.
+     * (F-B), to validate a ring-3-supplied buffer (vmm_range_user_accessible),
+     * and on the DPL-3 int 0x80 syscall gate installed by idt_init() above.
+     * Still inside the interrupts-masked window (no `sti` yet), so the excursion
+     * is deterministic: the only interrupts that fire are the program's own two
+     * `int 0x80` syscalls. Enters CPL 3, runs a user program that does
+     * sys_write (its message appears on serial) then sys_exit, and returns to
+     * ring 0 cleanly; emits serial evidence that the write happened and its
+     * return value round-tripped back through ring 3. If anything is
+     * misconfigured the ring-3 code faults loudly through the unchanged
+     * report_and_halt path rather than failing silently.
      */
-    ring3_selftest();
+    usermode_selftest();
 
     /*
      * v0.3 Stage F: real timer-driven preemptive scheduling. This call

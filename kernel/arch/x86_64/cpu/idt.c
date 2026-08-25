@@ -32,7 +32,7 @@
 #include "../../../drivers/serial.h"
 #include "../../../include/kernel.h"
 #include "../mm/vmm.h"
-#include "usermode.h"
+#include "syscall.h"
 #include <stdint.h>
 
 /*
@@ -81,8 +81,9 @@ struct idtr {
 #define IDT_GATE_INTERRUPT_64_DPL3 0xEE /* present=1, DPL=3, type=64-bit interrupt gate:
                                          * a DPL-3 gate is the ONLY kind ring 3 may
                                          * invoke with `int` without taking a #GP. Used
-                                         * for the F-C ring-3 return doorway (vector 0x80),
-                                         * which F-D generalizes into the syscall entry. */
+                                         * for the syscall entry gate (vector 0x80),
+                                         * introduced as F-C's ring-3 return doorway and
+                                         * generalized into the F-D syscall dispatcher. */
 
 static struct idt_entry idt[IDT_ENTRIES];
 
@@ -329,18 +330,19 @@ void idt_init(void)
     set_gate(32, (void *)timer_isr_entry, current_cs, IDT_GATE_INTERRUPT_64); /* IRQ0 after pic_remap_and_mask()'s remap — Stage F preemptive entry point */
 
     /*
-     * v0.4 F-C: the ring 3 -> ring 0 return doorway (and, from F-D, the syscall
-     * entry point). It MUST be a DPL-3 gate — a ring-3 `int 0x80` against a
-     * DPL-0 gate takes a #GP instead of entering the handler. ring3_return is
+     * v0.4 F-D: the syscall entry point, behind the same DPL-3 int 0x80 gate
+     * F-C introduced. It MUST be a DPL-3 gate — a ring-3 `int 0x80` against a
+     * DPL-0 gate takes a #GP instead of entering the handler. syscall_entry is
      * hand-written asm (kernel/arch/x86_64/cpu/ring3_switch.asm) because it
-     * longjmps back into ring3_enter rather than iretq-ing, which the compiler
-     * interrupt attribute cannot express. The gate's selector is the kernel CS,
-     * so the handler runs at CPL 0. Only ring3_selftest() ever triggers it in
-     * F-C, and only while other interrupts are masked.
+     * builds a trap frame and then either iretqs back to ring 3 or longjmps
+     * into ring3_enter's caller, neither of which the compiler interrupt
+     * attribute can express. The gate's selector is the kernel CS, so the
+     * handler runs at CPL 0. Only usermode_selftest() ever triggers it in F-D,
+     * and only while other interrupts are masked.
      */
-    set_gate(RING3_DOORWAY_VECTOR, (void *)ring3_return, current_cs, IDT_GATE_INTERRUPT_64_DPL3);
+    set_gate(SYSCALL_VECTOR, (void *)syscall_entry, current_cs, IDT_GATE_INTERRUPT_64_DPL3);
 
-    /* Vectors 33-255 stay zeroed EXCEPT 0x80 (the F-C doorway, set just
+    /* Vectors 33-255 stay zeroed EXCEPT 0x80 (the syscall gate, set just
      * above) — idt[] is static, zero-initialized by default, so an interrupt
      * on any still-zero vector raises #GP against the IDT itself. v0.4 never
      * unmasks any hardware IRQ besides the timer (pic.c), and the only

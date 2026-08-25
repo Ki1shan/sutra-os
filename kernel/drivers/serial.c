@@ -43,13 +43,34 @@ void serial_init(void)
     outb(COM1_PORT + 4, 0x0B); /* IRQs disabled, RTS/DSR set */
 }
 
+static void serial_put_byte(uint8_t b)
+{
+    while (!serial_transmit_empty()) {
+        /* poll */
+    }
+    outb(COM1_PORT, b);
+}
+
 void serial_write(const char *str)
 {
     for (const char *c = str; *c != '\0'; c++) {
-        while (!serial_transmit_empty()) {
-            /* poll */
-        }
-        outb(COM1_PORT, (uint8_t)*c);
+        serial_put_byte((uint8_t)*c);
+    }
+}
+
+/*
+ * Counted write (v0.4 F-D). The bytes are emitted exactly as given, NUL or
+ * not — see serial.h. Reads `buf` through a volatile pointer: the buffer is
+ * typically a ring-3 page the kernel has just validated, and the volatile
+ * qualifier also keeps -O2 from lowering the copy-to-UART loop into a library
+ * call this freestanding kernel does not link (same discipline as the VMM's
+ * zero-fill).
+ */
+void serial_write_len(const char *buf, uint64_t len)
+{
+    const volatile uint8_t *p = (const volatile uint8_t *)buf;
+    for (uint64_t i = 0; i < len; i++) {
+        serial_put_byte(p[i]);
     }
 }
 

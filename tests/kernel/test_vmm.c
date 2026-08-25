@@ -21,6 +21,13 @@
  *      still round-trips (the helper's [51:12] mask must be full-width even
  *      though the PMM itself tracks < 4 GiB).
  *   3. Flag bit constants sit where the CPU expects them.
+ *   4. (v0.4 F-D) user_range_pages(): the ring-3 buffer page-span arithmetic
+ *      that guards every syscall pointer — the off-by-one (a range ending
+ *      exactly on a page boundary must not spill into the next page) and the
+ *      64-bit overflow trap (a wrapped range must be rejected outright). This
+ *      is the pure half of vmm_range_user_accessible(); the table walk it feeds
+ *      is QEMU-only, but this arithmetic is exactly the part worth pinning down
+ *      here, which is why F-D adds a REAL host test rather than a vacuous one.
  */
 
 #include <stdio.h>
@@ -115,6 +122,65 @@ int main(void)
     CHECK(VMM_ADDR_MASK == 0x000FFFFFFFFFF000ULL, "VMM_ADDR_MASK == bits [51:12]");
     CHECK(VMM_NOT_MAPPED == 0xFFFFFFFFFFFFFFFFULL, "VMM_NOT_MAPPED == ~0");
     CHECK(VMM_PAGE_SIZE == 4096ULL, "VMM_PAGE_SIZE == 4096");
+
+    /* --- 4. user_range_pages: ring-3 buffer page-span math (F-D) --------- */
+    /* The pure arithmetic half of the syscall pointer check — the part with the
+     * off-by-one and overflow traps — split out of vmm.c's table walk precisely
+     * so it can be pinned down here (the walk itself is QEMU-only). */
+    uint64_t fp, lp;
+
+    /* len == 0: empty buffer touches no page; returns 0 and writes NEITHER out
+     * param, so the caller then dereferences nothing. */
+    fp = 0xdeadULL; lp = 0xbeefULL;
+    CHECK(user_range_pages(0x1000ULL, 0, &fp, &lp) == 0, "len==0 -> 0 (empty range)");
+    CHECK(fp == 0xdeadULL && lp == 0xbeefULL, "len==0 leaves out-params untouched");
+
+    /* Single byte mid-page -> that one page, first == last. */
+    fp = lp = 0;
+    CHECK(user_range_pages(0x1234ULL, 1, &fp, &lp) == 1, "1 byte -> 1 (valid)");
+    CHECK(fp == 0x1000ULL && lp == 0x1000ULL, "1 byte at 0x1234 -> page 0x1000 only");
+
+    /* Aligned start, length EXACTLY one page: must NOT spill into the next page
+     * (last is computed from va+len-1, not va+len). This is the off-by-one. */
+    fp = lp = 0;
+    CHECK(user_range_pages(0x1000ULL, 0x1000ULL, &fp, &lp) == 1, "exact page -> 1");
+    CHECK(fp == 0x1000ULL && lp == 0x1000ULL, "aligned 4096-byte range stays in ONE page");
+
+    /* One byte past that boundary: now spans two pages. */
+    fp = lp = 0;
+    CHECK(user_range_pages(0x1000ULL, 0x1001ULL, &fp, &lp) == 1, "page+1 -> 1");
+    CHECK(fp == 0x1000ULL && lp == 0x2000ULL, "4097-byte range spans exactly two pages");
+
+    /* Unaligned start straddling a boundary with a tiny length. */
+    fp = lp = 0;
+    CHECK(user_range_pages(0x1FFFULL, 2, &fp, &lp) == 1, "straddling 2 bytes -> 1");
+    CHECK(fp == 0x1000ULL && lp == 0x2000ULL, "2 bytes across 0x2000 -> pages 0x1000..0x2000");
+
+    /* Page zero is a normal, representable range (whether it is *mapped* is the
+     * VMM walk's concern, not this arithmetic's). */
+    fp = lp = 0xdeadULL;
+    CHECK(user_range_pages(0, 1, &fp, &lp) == 1, "va=0 len=1 -> 1");
+    CHECK(fp == 0 && lp == 0, "va=0 -> page 0");
+
+    /* Overflow: va + len wraps past 2^64. Must return -1 and leave out-params
+     * untouched, so a wrapped range can never be walked. */
+    fp = 0xdeadULL; lp = 0xbeefULL;
+    CHECK(user_range_pages(0xFFFFFFFFFFFFFFFFULL, 2, &fp, &lp) == -1, "va=~0 len=2 -> -1 (wrap)");
+    CHECK(fp == 0xdeadULL && lp == 0xbeefULL, "overflow leaves out-params untouched");
+
+    /* A range ending EXACTLY at 2^64 (last byte 0xFFFF...FFFF) wraps va+len to
+     * 0; treated as overflow. A conservative, safe false-negative — no ring-3
+     * buffer lives at the very top of the 64-bit address space. */
+    fp = 0xdeadULL; lp = 0xbeefULL;
+    CHECK(user_range_pages(0xFFFFFFFFFFFFF000ULL, 0x1000ULL, &fp, &lp) == -1,
+          "range ending at 2^64 -> -1 (conservative)");
+
+    /* Just below that: an aligned top page whose end does NOT wrap. */
+    fp = lp = 0;
+    CHECK(user_range_pages(0xFFFFFFFFFFFFE000ULL, 0x1000ULL, &fp, &lp) == 1,
+          "top non-wrapping page range -> 1");
+    CHECK(fp == 0xFFFFFFFFFFFFE000ULL && lp == 0xFFFFFFFFFFFFE000ULL,
+          "aligned page just below the top stays in one page");
 
     printf("test_vmm: %d checks, %d failure(s)\n", checks, failures);
     return failures == 0 ? 0 : 1;
