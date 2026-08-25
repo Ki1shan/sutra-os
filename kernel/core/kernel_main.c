@@ -25,6 +25,7 @@
 #include "../proc/process.h"
 #include "../proc/thread.h"
 #include "../proc/scheduler.h"
+#include "../ipc/channel.h"
 
 /*
  * Base revision tag: requests Limine base revision 2 — see ADR-0006 for
@@ -341,6 +342,23 @@ void kernel_main(void)
      * report_and_halt path rather than failing silently.
      */
     usermode_selftest();
+
+    /*
+     * v0.4 F-E: blocking cross-process IPC. Runs here — after usermode_selftest()
+     * and still BEFORE run_preemption_demo()'s `sti` — on purpose: it uses the
+     * COOPERATIVE context_switch mechanism with interrupts masked, so it must
+     * complete its whole two-thread excursion before any timer tick can occur.
+     * Mixing the cooperative and preemptive switch mechanisms on the same thread
+     * is explicitly deferred (see thread.h / the Stage F ADR), so F-E stays
+     * strictly inside the masked window and never touches the preemptive path.
+     * It boots a sender thread in one process and a receiver thread in a
+     * DIFFERENT process; the receiver blocks on an empty channel, the sender
+     * delivers a message and wakes it, and the received bytes are verified —
+     * emitting serial evidence that a message crossed a real process boundary.
+     * This is also the first time context_switch.asm actually runs in the live
+     * kernel (the preemption demo below exercises only the preemptive path).
+     */
+    ipc_selftest();
 
     /*
      * v0.3 Stage F: real timer-driven preemptive scheduling. This call

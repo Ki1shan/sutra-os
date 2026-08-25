@@ -109,4 +109,33 @@ void scheduler_yield(struct scheduler *s);
  */
 void scheduler_thread_exit(struct scheduler *s);
 
+/*
+ * v0.4 F-E: block the currently-running thread. Marks s->current
+ * THREAD_BLOCKED and context-switches to the next ready thread; the blocked
+ * thread is NOT re-enqueued (that is scheduler_unblock()'s job), so it will not
+ * run again until something explicitly wakes it. Returns to its caller only
+ * once the thread has been unblocked and rescheduled — so a caller waiting on a
+ * condition (e.g. ipc_recv() on an empty channel) blocks here and re-checks the
+ * condition on return.
+ *
+ * This is the missing counterpart to scheduler_yield(): yield keeps the
+ * outgoing thread runnable (THREAD_READY), block does not. It is what makes a
+ * real blocking primitive — the first user is kernel/ipc/channel.c.
+ *
+ * Same context_switch() dependency as scheduler_yield(): the real kernel links
+ * context_switch.asm, host tests the twin. If no other thread is ready this is
+ * a defensive no-op (a genuine deadlock in a correct program), documented in
+ * scheduler.c.
+ */
+void scheduler_block(struct scheduler *s);
+
+/*
+ * v0.4 F-E: make a previously-blocked thread runnable again. Marks `t`
+ * THREAD_READY and appends it to the ready queue. Does NOT switch to it — the
+ * caller (typically a thread that just satisfied `t`'s wait condition) keeps
+ * running until it next reaches the scheduler. Precondition: `t` was blocked
+ * (via scheduler_block()) and is not already on the ready queue.
+ */
+void scheduler_unblock(struct scheduler *s, struct thread *t);
+
 #endif /* BUDDY_SCHEDULER_H */
