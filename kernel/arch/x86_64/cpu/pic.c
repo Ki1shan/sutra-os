@@ -9,6 +9,7 @@
  */
 
 #include "pic.h"
+#include "io.h"
 #include <stdint.h>
 
 #define PIC1_COMMAND 0x20
@@ -24,27 +25,6 @@
 
 #define PIC1_VECTOR_OFFSET 0x20 /* IRQ0-7  -> vectors 32-39 */
 #define PIC2_VECTOR_OFFSET 0x28 /* IRQ8-15 -> vectors 40-47 */
-
-static inline void outb(uint16_t port, uint8_t val)
-{
-    __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
-}
-
-static inline uint8_t inb(uint16_t port)
-{
-    uint8_t ret;
-    __asm__ volatile ("inb %1, %0" : "=a"(ret) : "Nd"(port));
-    return ret;
-}
-
-static inline void io_wait(void)
-{
-    /* Standard PC "write to an unused port" trick to give the PIC time
-     * to process each ICW before the next one — port 0x80 is
-     * conventionally unused/safe for this on real PC hardware and in
-     * both QEMU and VirtualBox. */
-    outb(0x80, 0);
-}
 
 void pic_remap_and_mask(void)
 {
@@ -86,4 +66,62 @@ void pic_send_eoi(int irq)
         outb(PIC2_COMMAND, PIC_EOI);
     }
     outb(PIC1_COMMAND, PIC_EOI);
+}
+
+/*
+ * v0.5 G-A: per-line control of the 8259 interrupt-mask register (IMR), plus a
+ * read-back accessor. v0.3 only ever wrote the whole IMR once (in
+ * pic_remap_and_mask, leaving IRQ0 unmasked and everything else masked); real
+ * device drivers need to enable their own line when they install a handler.
+ *
+ * STANDING SAFETY RULE (see pic.h): never unmask an IRQ that has no installed
+ * IDT handler — an unmasked line with a zero gate faults on delivery. Callers
+ * unmask only after installing their handler (G-B keyboard onward); G-A's
+ * self-test unmasks+remasks purely to read the register back while interrupts
+ * are still globally masked (IF=0), so nothing is actually delivered.
+ *
+ * The slave PIC (IRQ8-15) reaches the CPU only through the master's IRQ2
+ * cascade, so unmasking any slave line must also clear the master's IRQ2 mask.
+ */
+void pic_unmask_irq(uint8_t irq)
+{
+    uint16_t port;
+    uint8_t  bit;
+
+    if (irq < 8) {
+        port = PIC1_DATA;
+        bit  = irq;
+    } else {
+        port = PIC2_DATA;
+        bit  = (uint8_t)(irq - 8);
+
+        uint8_t master = inb(PIC1_DATA);
+        outb(PIC1_DATA, (uint8_t)(master & ~(1u << 2))); /* unmask cascade IRQ2 */
+    }
+
+    uint8_t mask = inb(port);
+    outb(port, (uint8_t)(mask & ~(1u << bit)));
+}
+
+void pic_mask_irq(uint8_t irq)
+{
+    uint16_t port;
+    uint8_t  bit;
+
+    if (irq < 8) {
+        port = PIC1_DATA;
+        bit  = irq;
+    } else {
+        port = PIC2_DATA;
+        bit  = (uint8_t)(irq - 8);
+    }
+
+    uint8_t mask = inb(port);
+    outb(port, (uint8_t)(mask | (1u << bit)));
+}
+
+uint16_t pic_get_mask(void)
+{
+    /* Master = low byte (IRQ0-7), slave = high byte (IRQ8-15). */
+    return (uint16_t)((uint16_t)inb(PIC1_DATA) | ((uint16_t)inb(PIC2_DATA) << 8));
 }

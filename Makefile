@@ -30,6 +30,7 @@ LDFLAGS := -nostdlib -nostartfiles -static -no-pie \
 C_SOURCES := kernel/core/kernel_main.c \
              kernel/drivers/vga_console.c \
              kernel/drivers/serial.c \
+             kernel/drivers/rtc.c \
              kernel/mm/pmm.c \
              kernel/mm/memory.c \
              kernel/arch/x86_64/cpu/gdt.c \
@@ -163,6 +164,9 @@ test:
 		kernel/ipc/channel.c kernel/proc/scheduler.c kernel/proc/thread.c \
 		kernel/proc/process.c kernel/mm/pmm.c
 	$(BUILD_DIR)/test_ipc
+	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_devices \
+		tests/kernel/test_devices.c
+	$(BUILD_DIR)/test_devices
 
 clean:
 	rm -rf $(BUILD_DIR)

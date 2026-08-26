@@ -15,6 +15,7 @@
 #include "../mm/memory.h"
 #include "../mm/pmm.h"
 #include "../drivers/serial.h"
+#include "../drivers/rtc.h"
 #include "../arch/x86_64/cpu/gdt.h"
 #include "../arch/x86_64/mm/vmm.h"
 #include "../arch/x86_64/cpu/usermode.h"
@@ -146,6 +147,74 @@ static void pmm_runtime_smoke_test(void)
     serial_write("\n[pmm-smoke]   allocated addr 2: ");
     serial_write_hex64((uint64_t)(uintptr_t)p2);
     serial_write("\n");
+}
+
+/*
+ * v0.5 G-A device-foundation acceptance check. Proves, with interrupts still
+ * globally masked (so nothing can be misdelivered), the three foundation pieces
+ * this stage adds:
+ *   - the new per-line PIC unmask/mask API round-trips against the real 8259
+ *     interrupt-mask register (read back via pic_get_mask()) and is restored
+ *     exactly — IRQ1 is left masked, honoring "no line unmasked without a
+ *     handler" (pic.h);
+ *   - the CMOS RTC returns a sane wall-clock (polled, no IRQ);
+ *   - the monotonic-uptime API is wired to the PIT — its value is ~0 here
+ *     (pre-sti), honestly labelled; liveness is the preemption demo below.
+ * Emits PASS/FAIL serial evidence. Lives here, like pmm_runtime_smoke_test(),
+ * because it is a kernel_main-level acceptance check over already-initialized
+ * subsystems, not part of any single driver's init.
+ */
+static void device_selftest(void)
+{
+    serial_write("[dev] ===== G-A device-foundation self-test =====\n");
+
+    /* PIC per-line mask round-trip on IRQ1 (the line G-B's keyboard will use). */
+    uint16_t mask_before   = pic_get_mask();
+    pic_unmask_irq(1);
+    uint16_t mask_unmasked = pic_get_mask();
+    pic_mask_irq(1);
+    uint16_t mask_after    = pic_get_mask();
+
+    int pic_ok = ((mask_before   & (1u << 1)) != 0) &&  /* IRQ1 started masked    */
+                 ((mask_unmasked & (1u << 1)) == 0) &&  /* unmask cleared its bit */
+                 (mask_after == mask_before);           /* mask restored exactly  */
+
+    serial_write("[dev] PIC IMR: before=");
+    serial_write_hex64(mask_before);
+    serial_write(" unmasked(IRQ1)=");
+    serial_write_hex64(mask_unmasked);
+    serial_write(" remasked=");
+    serial_write_hex64(mask_after);
+    serial_write(pic_ok ? "  => PASS\n" : "  => FAIL\n");
+
+    /* CMOS RTC wall-clock (polled). */
+    struct rtc_time t;
+    int rtc_rc = rtc_read(&t);
+    int rtc_ok = (rtc_rc == 0) &&
+                 (t.month >= 1 && t.month <= 12) &&
+                 (t.day   >= 1 && t.day   <= 31) &&
+                 (t.hour <= 23) && (t.minute <= 59) && (t.second <= 59) &&
+                 (t.year >= 2000 && t.year <= 2099);
+
+    serial_write("[dev] RTC wall-clock = ");
+    serial_write_dec64(t.year);   serial_write("-");
+    serial_write_dec64(t.month);  serial_write("-");
+    serial_write_dec64(t.day);    serial_write(" ");
+    serial_write_dec64(t.hour);   serial_write(":");
+    serial_write_dec64(t.minute); serial_write(":");
+    serial_write_dec64(t.second);
+    serial_write(rtc_ok ? "  => PASS\n" : "  => FAIL (out of range or read timeout)\n");
+
+    /* Uptime API wired to the PIT tick counter (advances once IF=1). */
+    serial_write("[dev] timer frequency = ");
+    serial_write_dec64(timer_get_frequency());
+    serial_write(" Hz; uptime now = ");
+    serial_write_dec64(timer_uptime_ms());
+    serial_write(" ms (pre-sti, ~0 expected)\n");
+
+    serial_write(pic_ok && rtc_ok
+        ? "[dev] G-A device-foundation self-test: PASS\n"
+        : "[dev] G-A device-foundation self-test: FAIL\n");
 }
 
 /*
@@ -311,6 +380,16 @@ void kernel_main(void)
     idt_init();
     pic_remap_and_mask();
     timer_init(100);
+
+    /*
+     * v0.5 G-A: device-foundation acceptance check. Runs here — after the PIC
+     * remap and PIT program, still inside the interrupts-masked window (before
+     * run_preemption_demo()'s sti) — so it can exercise the new per-line PIC
+     * unmask/mask API and poll the CMOS RTC with zero risk of an unhandled IRQ
+     * being delivered. Purely additive; leaves the PIC mask exactly as it found
+     * it (only IRQ0 unmasked).
+     */
+    device_selftest();
 
     /*
      * v0.4 F-B: bring up the kernel-authored virtual memory manager and run
