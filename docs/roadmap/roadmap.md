@@ -40,16 +40,40 @@ and a Makefile build-system collision) is in
 `docs/development/v0.2-implementation-status.md` and ADR-0008 through
 ADR-0011.
 
-**v0.3 IN PROGRESS — Stages A through F implemented, extensively
-host-verified (126/126 tests, real execution), NOT YET verified on real
-hardware.** Process/thread model, cooperative round-robin scheduler
-(real `context_switch()`, verified via a real-executed host twin),
-permanent interrupt infrastructure (IDT/PIC/PIT), and timer-driven
-preemptive scheduling are all implemented. A real, reproduced
-architectural bug (shared intrusive-list field between the process's
-thread list and the scheduler's ready queue, silently corrupting one
-when the other churned) was found via integration testing and fixed at
-the root, not worked around. See
-`docs/development/v0.3-implementation-status.md` and ADR-0012 for the
-complete picture, what's proven, and what only a real QEMU/VirtualBox
-boot can still confirm.
+**v0.3 COMPLETE — QEMU-PROVEN (2026-08-25).** Process/thread model,
+cooperative round-robin scheduler (real `context_switch()`, verified via
+a real-executed host twin), permanent interrupt infrastructure
+(IDT/PIC/PIT), and timer-driven preemptive scheduling are all implemented
+and verified in real QEMU (interleaved 1/2/3 preemption output, zero
+faults — see ADR-0012). A real, reproduced architectural bug (shared
+intrusive-list field between the process's thread list and the
+scheduler's ready queue, silently corrupting one when the other churned)
+was found via integration testing and fixed at the root, not worked
+around. Tagged `v0.3-stage-f-complete`. See
+`docs/development/v0.3-implementation-status.md` and ADR-0012.
+
+**v0.4 CLOSED / FROZEN — QEMU-PROVEN (2026-08-26).** System calls, IPC,
+and kernel/userspace separation, built as sub-stages F-A…F-F and each
+gated on real QEMU evidence (no stage declared complete on host tests
+alone):
+- **F-A** kernel-owned GDT+TSS; **F-B** kernel-authored VMM (map/translate/
+  unmap + demand-fault recovery); **F-C** first ring-3 entry; **F-D**
+  `int 0x80` syscalls (`sys_write`/`sys_exit`, validated user pointers);
+  **F-E** blocking bounded cross-process IPC; **F-F** separation as a real
+  security boundary — a bad ring-3 program is *terminated*, not allowed to
+  halt the kernel (fault-driven ring-3 termination + W^X + NX; four
+  illegal accesses each caught, classified by CR2/#PF-error-code, and
+  contained; kernel survived and resumed IPC + preemption).
+- Host suite **254/254, 0 failures** across 10 suites; clean freestanding
+  build; `nm` shows no implicit `memcpy`/`memset`. Tagged `v0.4-complete`.
+  Full history and per-stage QEMU evidence in
+  `docs/development/v0.4-implementation-status.md`; design decisions in
+  ADR-0012 (preemption baseline) and **ADR-0013** (F-F termination/W^X/NX).
+- **Standing verification boundary (unchanged since v0.3):** all of v0.3
+  and v0.4 are proven under **QEMU/TCG only**. **VirtualBox, bare-metal,
+  KVM acceleration, and long-duration runs remain UNVERIFIED** — not
+  silently upgraded. (v0.2 remains the last milestone independently
+  validated on real hardware incl. VirtualBox.)
+
+**Next: v0.5** — storage, filesystem, devices, keyboard, timer,
+networking. Not started.
