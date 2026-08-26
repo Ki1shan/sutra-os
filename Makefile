@@ -33,6 +33,7 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/drivers/rtc.c \
              kernel/drivers/keyboard.c \
              kernel/drivers/keyboard_decode.c \
+             kernel/drivers/ata.c \
              kernel/mm/pmm.c \
              kernel/mm/memory.c \
              kernel/arch/x86_64/cpu/gdt.c \
@@ -172,6 +173,9 @@ test:
 	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_keyboard \
 		tests/kernel/test_keyboard.c kernel/drivers/keyboard_decode.c
 	$(BUILD_DIR)/test_keyboard
+	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_ata \
+		tests/kernel/test_ata.c
+	$(BUILD_DIR)/test_ata
 
 clean:
 	rm -rf $(BUILD_DIR)

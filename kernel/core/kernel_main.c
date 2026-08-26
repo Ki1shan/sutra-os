@@ -17,6 +17,7 @@
 #include "../drivers/serial.h"
 #include "../drivers/rtc.h"
 #include "../drivers/keyboard.h"
+#include "../drivers/ata.h"
 #include "../arch/x86_64/cpu/gdt.h"
 #include "../arch/x86_64/mm/vmm.h"
 #include "../arch/x86_64/cpu/usermode.h"
@@ -216,6 +217,125 @@ static void device_selftest(void)
     serial_write(pic_ok && rtc_ok
         ? "[dev] G-A device-foundation self-test: PASS\n"
         : "[dev] G-A device-foundation self-test: FAIL\n");
+}
+
+/*
+ * v0.5 G-C ATA PIO block-driver acceptance check. Polled — no IRQ line — so it
+ * runs safely here in the interrupts-masked boot window alongside
+ * device_selftest(), the same way pmm_runtime_smoke_test() and device_selftest()
+ * are kernel_main-level acceptance checks over already-initialized subsystems
+ * rather than part of any driver's init.
+ *
+ * Two behaviors, both honest:
+ *   - No disk attached (every plain `make run`, and every prior QEMU regression
+ *     that attaches only a CD): IDENTIFY finds a floating bus, we print SKIP and
+ *     return. Nothing is faked; the R/W gate simply cannot run without a disk.
+ *   - A raw disk attached via `-drive if=ide,index=0`: print the IDENTIFY model +
+ *     sector count, then WRITE a known 512-byte pattern to a scratch LBA, READ it
+ *     back into a poisoned buffer, and verify byte-for-byte. The integration
+ *     harness (tests/integration/ata_pio_test.py) additionally inspects the raw
+ *     image FILE afterwards to confirm the bytes reached the backing store — so
+ *     this is a real round trip through the emulated controller, not a RAM echo.
+ *
+ * The scratch LBA is printed so the harness locates the pattern without a magic
+ * constant that could drift. Buffers are static (not on the boot stack) and are
+ * filled through a `volatile` byte pointer with a COMPUTED per-index pattern, so
+ * -O2 cannot lower the fill to an implicit memset (nm-clean discipline; the write
+ * buffer's leading "BUDDYATA" magic is likewise distinct, host-locatable bytes).
+ */
+static uint16_t ata_write_buf[256]; /* 512 bytes, 2-byte aligned for PIO words */
+static uint16_t ata_read_buf[256];
+
+#define ATA_SCRATCH_LBA 8u /* well clear of LBA 0; the attached disk is scratch */
+
+static void ata_selftest(void)
+{
+    serial_write("\n[ata] ===== G-C ATA PIO block-driver self-test =====\n");
+
+    struct ata_device dev;
+    if (ata_identify(&dev) != 0 || !dev.present) {
+        serial_write("[ata] no ATA device on the primary master (floating bus / non-ATA) — "
+                     "SKIP\n");
+        serial_write("[ata] (attach a raw disk with `-drive if=ide,index=0,format=raw` "
+                     "to run the write/read-back gate)\n");
+        serial_write("[ata] ===== end G-C self-test (skipped, no disk) =====\n");
+        return;
+    }
+
+    serial_write("[ata] primary master IDENTIFY: model=\"");
+    serial_write(dev.model);
+    serial_write("\" sectors=");
+    serial_write_dec64(dev.total_sectors);
+    serial_write(" (");
+    serial_write_dec64((uint64_t)dev.total_sectors / 2048u); /* 512B sectors -> MiB */
+    serial_write(" MiB)\n");
+
+    if (!ata_lba28_valid(ATA_SCRATCH_LBA, 1, dev.total_sectors)) {
+        serial_write("[ata] FAIL: scratch LBA out of range for this device\n");
+        serial_write("[ata] ===== end G-C self-test (FAIL) =====\n");
+        return;
+    }
+
+    serial_write("[ata] scratch LBA = ");
+    serial_write_dec64(ATA_SCRATCH_LBA);
+    serial_write(" (file offset ");
+    serial_write_dec64((uint64_t)ATA_SCRATCH_LBA * 512u);
+    serial_write(")\n");
+
+    /* Build the 512-byte write pattern: a computed per-byte value, with a
+     * recognizable magic in the first 8 bytes for the host-side check. */
+    volatile uint8_t *wb = (volatile uint8_t *)ata_write_buf;
+    for (int i = 0; i < 512; i++) {
+        wb[i] = (uint8_t)((i * 7 + 0x5A) & 0xFF);
+    }
+    static const char magic[8] = { 'B', 'U', 'D', 'D', 'Y', 'A', 'T', 'A' };
+    for (int i = 0; i < 8; i++) {
+        wb[i] = (uint8_t)magic[i];
+    }
+
+    /* Poison the read buffer with a DISTINCT computed sentinel so a passing
+     * compare cannot be an artifact of stale/zero memory. */
+    volatile uint8_t *rb = (volatile uint8_t *)ata_read_buf;
+    for (int i = 0; i < 512; i++) {
+        rb[i] = (uint8_t)(i ^ 0xFF);
+    }
+
+    int wrc = ata_write_sectors(ATA_SCRATCH_LBA, 1, ata_write_buf);
+    int rrc = ata_read_sectors(ATA_SCRATCH_LBA, 1, ata_read_buf);
+
+    serial_write("[ata] write result: ");
+    serial_write(wrc == 0 ? "ok" : "ERROR");
+    serial_write(", read result: ");
+    serial_write(rrc == 0 ? "ok" : "ERROR");
+    serial_write("\n");
+
+    int match = (wrc == 0) && (rrc == 0);
+    int first_bad = -1;
+    if (match) {
+        for (int i = 0; i < 512; i++) {
+            if (wb[i] != rb[i]) {
+                match = 0;
+                first_bad = i;
+                break;
+            }
+        }
+    }
+
+    if (match) {
+        serial_write("[ata] write-then-read-back at scratch LBA: 512/512 bytes match => PASS\n");
+    } else {
+        serial_write("[ata] write-then-read-back: MISMATCH");
+        if (first_bad >= 0) {
+            serial_write(" at byte ");
+            serial_write_dec64((uint64_t)first_bad);
+        }
+        serial_write(" => FAIL\n");
+    }
+
+    serial_write(match
+        ? "[ata] G-C ATA PIO block-driver self-test: PASS\n"
+        : "[ata] G-C ATA PIO block-driver self-test: FAIL\n");
+    serial_write("[ata] ===== end G-C self-test =====\n");
 }
 
 /*
@@ -469,6 +589,17 @@ void kernel_main(void)
      * it (only IRQ0 unmasked).
      */
     device_selftest();
+
+    /*
+     * v0.5 G-C: ATA PIO block-driver acceptance check. Runs here, still inside
+     * the interrupts-masked window (before run_preemption_demo()'s sti), because
+     * the driver is fully polled — no IRQ14 — so it needs no interrupts and can
+     * run with zero risk of an unhandled IRQ. On a diskless boot it prints SKIP
+     * and returns (the floating-bus fast path); with a raw disk attached via
+     * `-drive if=ide,index=0` it proves IDENTIFY + a byte-for-byte write/read-back
+     * on a scratch LBA. Purely additive; touches no interrupt or scheduler state.
+     */
+    ata_selftest();
 
     /*
      * v0.4 F-B: bring up the kernel-authored virtual memory manager and run
