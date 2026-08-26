@@ -69,6 +69,36 @@ void *physical_page_alloc(void);
  */
 void physical_page_free(void *phys_addr);
 
+/*
+ * v0.5 G-F — allocate `count` PHYSICALLY CONTIGUOUS free pages, returning
+ * the physical address of the FIRST page (all `count` frames are marked
+ * allocated), or NULL if no run of `count` consecutive free frames exists.
+ *
+ * physical_page_alloc() gives one frame with no adjacency guarantee, which
+ * is fine for page tables and stacks. A bus-mastering device, however, sees
+ * ONE linear physical region: the rtl8139 RX ring (kernel/drivers/rtl8139.c)
+ * is programmed with a single base address and DMAs across the whole buffer,
+ * so its backing store must be physically contiguous. This is the root-cause
+ * primitive for that (rule 7), not a workaround.
+ *
+ * count==0 returns NULL. The returned block is < 4GiB (the PMM only tracks
+ * memory below PMM_MAX_TRACKED_ADDR, so it satisfies a 32-bit DMA base like
+ * the rtl8139's RBSTART with no extra check). Frame 0 is never free, so a
+ * successful return is never NULL-valued for a real run. Pure bitmap logic,
+ * host-tested in tests/kernel/test_pmm.c.
+ */
+void *physical_pages_alloc_contiguous(size_t count);
+
+/*
+ * Free a block previously returned by physical_pages_alloc_contiguous(count)
+ * — frees exactly the `count` frames starting at `phys_addr`. Same tolerant
+ * contract as physical_page_free() applied per frame (a misaligned/out-of-
+ * range/never-usable/already-free frame is skipped, not a crash). count==0
+ * is a no-op. Provided for symmetry and tested on the host; the boot-time DMA
+ * buffers themselves live for the life of the kernel and are never freed.
+ */
+void physical_pages_free_contiguous(void *phys_addr, size_t count);
+
 /* Diagnostics — reflect real runtime state, per the v0.2 spec's explicit
  * "do not hardcode fake memory values" requirement. */
 uint64_t pmm_total_usable_pages(void);

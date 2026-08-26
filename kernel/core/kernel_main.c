@@ -18,6 +18,8 @@
 #include "../drivers/rtc.h"
 #include "../drivers/keyboard.h"
 #include "../drivers/ata.h"
+#include "../drivers/rtl8139.h"
+#include "../net/net.h"
 #include "../fs/block.h"
 #include "../fs/fat.h"
 #include "../fs/vfs.h"
@@ -755,6 +757,117 @@ static void storage_selftest(void)
     }
 }
 
+/* One MTU-sized scratch buffer, reused for the ARP request (TX) and then the
+ * received reply (RX) — transmit copies into the card's DMA slot synchronously
+ * before returning, so the buffer is free to be overwritten by the RX poll. */
+static uint8_t net_frame_buf[1600];
+
+/* Two lowercase hex nibbles for one byte (no printf in this freestanding kernel;
+ * serial.h offers hex64/dec64 but not a byte, and a MAC reads best byte-by-byte). */
+static void serial_write_hex8(uint8_t v)
+{
+    static const char hexdigits[] = "0123456789abcdef";
+    char b[2];
+    b[0] = hexdigits[(v >> 4) & 0x0F];
+    b[1] = hexdigits[v & 0x0F];
+    serial_write_len(b, 2);
+}
+
+/* Print a 6-byte MAC as aa:bb:cc:dd:ee:ff. */
+static void net_print_mac(const uint8_t mac[6])
+{
+    for (unsigned i = 0; i < 6; i++) {
+        if (i != 0) {
+            serial_write(":");
+        }
+        serial_write_hex8(mac[i]);
+    }
+}
+
+/*
+ * v0.5 G-F networking self-test (Ethernet + ARP — Part A).
+ *
+ * Runs in the same interrupts-masked boot window as storage_selftest() and for
+ * the same reason: the RTL8139 driver is fully polled (rule 5, mirroring the ATA
+ * driver), so it takes no IRQ and cannot add a CPU fault to the boot profile. On
+ * a boot with no RTL8139 attached — which includes the storage integration
+ * tests, where QEMU's default NIC is an e1000, not a 10EC:8139 — rtl8139_init()
+ * returns -1 and this prints SKIP and returns, leaving the established
+ * 5x#PF / 2xsyscall / 0-other fault profile untouched.
+ *
+ * With `-netdev user -device rtl8139` attached it proves the NIC can transmit and
+ * receive against QEMU's SLIRP gateway: read the card's MAC, broadcast an ARP
+ * "who-has 10.0.2.2" from 10.0.2.15, then poll the RX ring (bounded) for the
+ * gateway's reply and parse it. The gateway MAC is LEARNED from the reply, never
+ * hardcoded. An independent pcap of the virtual wire (tests/integration/
+ * net_test.py) cross-checks that a real ARP request left the guest and a real
+ * reply came back — evidence the kernel cannot fake.
+ */
+static void net_selftest(void)
+{
+    serial_write("\n[net] ===== v0.5 G-F networking self-test (Ethernet + ARP) =====\n");
+
+    int rc = rtl8139_init();
+    if (rc == -1) {
+        serial_write("[net] no RTL8139 (10EC:8139) on the PCI bus — SKIP\n");
+        serial_write("[net] (attach `-netdev user,id=n0 -device rtl8139,netdev=n0` to run "
+                     "the ARP round-trip gate)\n");
+        serial_write("[net] ===== end G-F self-test (skipped, no NIC) =====\n");
+        return;
+    }
+    if (rc != 0) {
+        serial_write(rc == -2
+            ? "[net] FAIL: could not allocate contiguous DMA buffers for the RX/TX rings\n"
+            : rc == -3
+                ? "[net] FAIL: RTL8139 software reset never completed\n"
+                : "[net] FAIL: rtl8139_init() returned an unexpected error\n");
+        serial_write("[net] ===== end G-F self-test (init failure) =====\n");
+        return;
+    }
+
+    uint8_t mac[6];
+    rtl8139_get_mac(mac);
+    serial_write("[net] RTL8139 up: MAC=");
+    net_print_mac(mac);
+    serial_write("\n");
+
+    /* Broadcast "who-has 10.0.2.2, tell 10.0.2.15/us". */
+    uint32_t arp_len = net_build_arp_request(net_frame_buf, mac, NET_IP_GUEST, NET_IP_GATEWAY);
+    serial_write("[net] TX ARP request: who-has 10.0.2.2 tell 10.0.2.15 (");
+    serial_write_dec64(arp_len);
+    serial_write(" bytes)\n");
+    if (rtl8139_transmit(net_frame_buf, (uint16_t)arp_len) != 0) {
+        serial_write("[net] FAIL: ARP request transmit did not complete (TOK timeout)\n");
+        serial_write("[net] ===== end G-F self-test (TX failed) =====\n");
+        return;
+    }
+
+    /* Poll (bounded) for the gateway's ARP reply and parse it. Non-ARP or
+     * malformed frames are consumed and skipped; the loop ends on the first
+     * well-formed reply whose sender-IP is 10.0.2.2, or when the budget runs out. */
+    uint8_t gw_mac[6];
+    int got_reply = 0;
+    for (uint32_t attempt = 0; attempt < 2000000u && !got_reply; attempt++) {
+        uint16_t rx_len = 0;
+        int prc = rtl8139_poll_receive(net_frame_buf, (uint16_t)sizeof(net_frame_buf), &rx_len);
+        if (prc == 1 && net_parse_arp_reply(net_frame_buf, rx_len, NET_IP_GATEWAY, gw_mac)) {
+            got_reply = 1;
+        }
+    }
+
+    if (!got_reply) {
+        serial_write("[net] FAIL: no ARP reply from 10.0.2.2 within the poll budget\n");
+        serial_write("[net] ===== end G-F self-test (no ARP reply) =====\n");
+        return;
+    }
+
+    serial_write("[net] RX ARP reply: 10.0.2.2 is-at ");
+    net_print_mac(gw_mac);
+    serial_write("\n");
+    serial_write("[net] v0.5 G-F networking self-test: PASS\n");
+    serial_write("[net] ===== end G-F networking self-test =====\n");
+}
+
 /*
  * v0.3 Stage F: real timer-driven preemptive scheduling demo.
  *
@@ -1018,6 +1131,19 @@ void kernel_main(void)
      * on a scratch LBA. Purely additive; touches no interrupt or scheduler state.
      */
     storage_selftest();
+
+    /*
+     * v0.5 G-F: networking acceptance check (Ethernet + ARP). Runs here, still
+     * inside the interrupts-masked window, for the same reason as the storage
+     * check above: the RTL8139 driver is fully polled (no IRQ11), so it needs no
+     * interrupts and adds no CPU fault. On a boot with no RTL8139 it prints SKIP
+     * and returns (protecting the storage tests' fault profile, since those boots
+     * carry QEMU's default e1000, not a 10EC:8139). With
+     * `-netdev user -device rtl8139` attached it ARPs the SLIRP gateway 10.0.2.2
+     * and parses the reply. Purely additive; touches no interrupt or scheduler
+     * state and leaves the PIC mask as it found it.
+     */
+    net_selftest();
 
     /*
      * v0.4 F-B: bring up the kernel-authored virtual memory manager and run

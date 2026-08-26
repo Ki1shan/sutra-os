@@ -274,6 +274,69 @@ static void test_invalid_free_never_allocated_usable_frame(void)
     CHECK(free_after == free_before, "freeing a never-allocated but USABLE frame does not change free_pages");
 }
 
+static void test_contiguous_alloc(void)
+{
+    printf("\n-- frame allocator: contiguous multi-page alloc (v0.5 G-F, NIC DMA) --\n");
+
+    /* 6 usable pages above frame 0: 0x1000..0x6FFF. */
+    struct limine_memmap_entry entries[] = {
+        { .base = 0x1000, .length = 0x6000, .type = LIMINE_MEMMAP_USABLE },
+    };
+    pmm_init(build_memmap(entries, 1));
+
+    /* count==0 is a defined no-op returning NULL, allocating nothing. */
+    CHECK(physical_pages_alloc_contiguous(0) == NULL, "count==0 returns NULL");
+    CHECK(pmm_free_pages() == 6, "count==0 allocates nothing");
+
+    /* A run of 3 must be physically contiguous and consume exactly 3 frames. */
+    void *blk = physical_pages_alloc_contiguous(3);
+    CHECK(blk != NULL, "a run of 3 contiguous frames is found when 6 are free");
+    CHECK((uintptr_t)blk == 0x1000, "the run starts at the lowest free frame (0x1000)");
+    CHECK((uintptr_t)blk % PMM_PAGE_SIZE == 0, "the contiguous block base is page-aligned");
+    CHECK(pmm_free_pages() == 3, "exactly 3 frames were consumed");
+
+    /* The 3 frames must actually be marked allocated: single-page allocs now
+     * return the frames ABOVE the block, proving the block was reserved. */
+    void *a = physical_page_alloc();
+    void *b = physical_page_alloc();
+    void *c = physical_page_alloc();
+    CHECK((uintptr_t)a == 0x4000 && (uintptr_t)b == 0x5000 && (uintptr_t)c == 0x6000,
+          "the three frames of the block are reserved (next single allocs start above it)");
+    CHECK(pmm_free_pages() == 0, "the region is now exhausted");
+
+    /* Freeing the block returns exactly 3 frames, contiguously reusable. */
+    physical_pages_free_contiguous(blk, 3);
+    CHECK(pmm_free_pages() == 3, "freeing the block returns exactly 3 frames");
+    void *again = physical_pages_alloc_contiguous(3);
+    CHECK(again == blk, "the freed contiguous block is reusable as a whole");
+}
+
+static void test_contiguous_alloc_fragmentation(void)
+{
+    printf("\n-- frame allocator: contiguous alloc respects fragmentation --\n");
+
+    /* Two 2-page usable islands separated by a reserved gap: 0x1000..0x2FFF
+     * and 0x5000..0x6FFF are usable; 0x3000..0x4FFF is reserved. The largest
+     * contiguous free run is therefore 2, never 3 or 4. */
+    struct limine_memmap_entry entries[] = {
+        { .base = 0x1000, .length = 0x2000, .type = LIMINE_MEMMAP_USABLE },
+        { .base = 0x3000, .length = 0x2000, .type = LIMINE_MEMMAP_RESERVED },
+        { .base = 0x5000, .length = 0x2000, .type = LIMINE_MEMMAP_USABLE },
+    };
+    pmm_init(build_memmap(entries, 3));
+    CHECK(pmm_free_pages() == 4, "4 usable pages across two islands");
+
+    CHECK(physical_pages_alloc_contiguous(3) == NULL,
+          "no run of 3 exists across the reserved gap (fragmentation respected)");
+    CHECK(pmm_free_pages() == 4, "a failed contiguous alloc consumes nothing");
+
+    void *first = physical_pages_alloc_contiguous(2);
+    CHECK((uintptr_t)first == 0x1000, "the first 2-page island is allocated contiguously");
+    void *second = physical_pages_alloc_contiguous(2);
+    CHECK((uintptr_t)second == 0x5000, "the second 2-page island is the next contiguous run");
+    CHECK(physical_pages_alloc_contiguous(1) == NULL, "both islands consumed — no frame left");
+}
+
 int main(void)
 {
     test_memmap_parsing();
@@ -285,6 +348,8 @@ int main(void)
     test_invalid_free_reserved_frame();
     test_invalid_free_frame_zero();
     test_invalid_free_never_allocated_usable_frame();
+    test_contiguous_alloc();
+    test_contiguous_alloc_fragmentation();
 
     printf("\n=== %d/%d tests passed ===\n", tests_run - tests_failed, tests_run);
     return tests_failed == 0 ? 0 : 1;

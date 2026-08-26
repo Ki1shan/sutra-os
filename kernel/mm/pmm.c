@@ -171,6 +171,49 @@ void physical_page_free(void *phys_addr)
     free_frame_count++;
 }
 
+void *physical_pages_alloc_contiguous(size_t count)
+{
+    if (count == 0) {
+        return NULL;
+    }
+
+    /* Scan for the first run of `count` consecutive free frames. free ==
+     * bit clear in frame_bitmap. Frame 0 is permanently set (never free), so
+     * a run never starts at frame 0 and the returned address is never NULL.
+     * O(PMM_MAX_FRAMES) worst case — a boot-time cost paid a handful of times
+     * for the NIC's DMA buffers, so a plain linear scan (rule 5) is right. */
+    uint64_t run_start = 0;
+    uint64_t run_len = 0;
+
+    for (uint64_t frame = 0; frame < PMM_MAX_FRAMES; frame++) {
+        if (!bitmap_test(frame_bitmap, frame)) {
+            if (run_len == 0) {
+                run_start = frame;
+            }
+            run_len++;
+            if (run_len == count) {
+                for (uint64_t f = run_start; f < run_start + count; f++) {
+                    bitmap_set(frame_bitmap, f);
+                    free_frame_count--;
+                }
+                return (void *)(uintptr_t)(run_start * PMM_PAGE_SIZE);
+            }
+        } else {
+            run_len = 0;   /* a used frame breaks the run */
+        }
+    }
+    return NULL;   /* no contiguous run of `count` free frames */
+}
+
+void physical_pages_free_contiguous(void *phys_addr, size_t count)
+{
+    uint64_t base = (uint64_t)(uintptr_t)phys_addr;
+    for (size_t i = 0; i < count; i++) {
+        /* Reuse the single-frame free's full tolerant contract per frame. */
+        physical_page_free((void *)(uintptr_t)(base + (uint64_t)i * PMM_PAGE_SIZE));
+    }
+}
+
 uint64_t pmm_total_usable_pages(void)
 {
     return total_usable_frames;

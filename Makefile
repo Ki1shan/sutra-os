@@ -34,6 +34,8 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/drivers/keyboard.c \
              kernel/drivers/keyboard_decode.c \
              kernel/drivers/ata.c \
+             kernel/drivers/pci.c \
+             kernel/drivers/rtl8139.c \
              kernel/fs/fat.c \
              kernel/fs/vfs.c \
              kernel/mm/pmm.c \
@@ -195,6 +197,15 @@ test:
 	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_vfs \
 		tests/kernel/test_vfs.c
 	$(BUILD_DIR)/test_vfs $(BUILD_DIR)/fat16_fixture.img
+	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_pci \
+		tests/kernel/test_pci.c
+	$(BUILD_DIR)/test_pci
+	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_rtl8139 \
+		tests/kernel/test_rtl8139.c
+	$(BUILD_DIR)/test_rtl8139
+	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_net \
+		tests/kernel/test_net.c
+	$(BUILD_DIR)/test_net
 
 clean:
 	rm -rf $(BUILD_DIR)
