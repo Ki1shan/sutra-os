@@ -188,6 +188,9 @@ test:
 	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_fat \
 		tests/kernel/test_fat.c
 	$(BUILD_DIR)/test_fat $(BUILD_DIR)/fat16_fixture.img
+	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_fat_write \
+		tests/kernel/test_fat_write.c
+	$(BUILD_DIR)/test_fat_write $(BUILD_DIR)/fat16_fixture.img
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -322,16 +322,19 @@ static void ata_scratch_write_readback(uint32_t total_sectors)
 }
 
 /*
- * v0.5 G-D: FAT16 read-only reader self-test. Runs ONLY when LBA 0 parses as a
- * FAT16 boot sector, so it never writes to a real filesystem (the write test is
- * for a blank scratch disk only). Every access is a READ through the block layer
- * (kernel/fs/block.h) — polled PIO, masked window, no new CPU fault.
+ * v0.5 FAT16 self-tests. storage_selftest() mounts the volume and dispatches on
+ * an on-disk authorization marker (see below):
+ *   - no SCRATCH.TAG  -> fat_read_selftest(): G-D read-only reader (never writes),
+ *   - SCRATCH.TAG present -> fat_write_selftest(): G-E create/write.
+ * Every access is polled PIO through the block layer (kernel/fs/block.h) in the
+ * interrupts-masked window, so neither path can add a CPU fault.
  *
- * Non-vacuous (rule 1): the kernel prints what it read off disk — the root
- * listing, HELLO.TXT's literal bytes, and a djb2 digest over BIG.DAT's 10000
- * bytes — WITHOUT knowing the expected values. tests/integration/fat_read_test.py
- * authored the image with mtools and recomputes those independently; a match is
- * unfakeable proof the whole block->FAT->cluster-chain path reassembled the files.
+ * Non-vacuous (rule 1): the kernel prints what it read/reassembled off disk — the
+ * root listing, literal bytes, and djb2 digests — WITHOUT knowing the expected
+ * values. The integration harnesses (fat_read_test.py / fat_write_test.py)
+ * authored the images with mtools and recompute those independently; the write
+ * harness additionally mounts the resulting image with mtools AFTER the run and
+ * confirms the kernel-created files are real FAT the canonical tool can read.
  */
 static uint8_t g_fat_filebuf[10240]; /* holds BIG.DAT (10000 bytes) with headroom */
 
@@ -345,28 +348,19 @@ static void fat_list_cb(void *ctx, const char *name, uint32_t size)
     serial_write("\n");
 }
 
-static void fat_selftest(struct block_device *bd)
+static void fat_read_selftest(struct fat_fs *fs)
 {
     serial_write("[fat] LBA 0 is a FAT boot sector — running v0.5 G-D read-only reader self-test\n");
-
-    struct fat_fs fs;
-    int rc = fat_mount(&fs, bd);
-    if (rc != 0) {
-        serial_write("[fat] mount FAILED rc=-");
-        serial_write_dec64((uint64_t)(-rc));
-        serial_write("\n[fat] ===== end G-D self-test (FAIL) =====\n");
-        return;
-    }
     serial_write("[fat] mount ok: FAT16 bytes/sec=");
-    serial_write_dec64(fs.bpb.bytes_per_sector);
+    serial_write_dec64(fs->bpb.bytes_per_sector);
     serial_write(" sec/clus=");
-    serial_write_dec64(fs.bpb.sectors_per_cluster);
+    serial_write_dec64(fs->bpb.sectors_per_cluster);
     serial_write(" clusters=");
-    serial_write_dec64(fs.bpb.count_of_clusters);
+    serial_write_dec64(fs->bpb.count_of_clusters);
     serial_write("\n");
 
     /* 1. Enumerate the root directory. */
-    int visited = fat_list_root(&fs, fat_list_cb, 0);
+    int visited = fat_list_root(fs, fat_list_cb, 0);
     if (visited < 0) {
         serial_write("[fat] root listing FAILED (block read error)\n");
         serial_write("[fat] ===== end G-D self-test (FAIL) =====\n");
@@ -380,7 +374,7 @@ static void fat_selftest(struct block_device *bd)
 
     /* 2. HELLO.TXT: echo the literal bytes read from disk. */
     uint32_t hsize = 0;
-    int hrc = fat_read_file(&fs, "HELLO.TXT", g_fat_filebuf, sizeof(g_fat_filebuf), &hsize);
+    int hrc = fat_read_file(fs, "HELLO.TXT", g_fat_filebuf, sizeof(g_fat_filebuf), &hsize);
     if (hrc != 0) {
         serial_write("[fat] HELLO.TXT read FAILED rc=-");
         serial_write_dec64((uint64_t)(-hrc));
@@ -396,7 +390,7 @@ static void fat_selftest(struct block_device *bd)
     /* 3. BIG.DAT (multi-cluster): print a djb2 digest over the bytes read back. The
      * kernel does not know the expected digest; the harness recomputes it. */
     uint32_t bsize = 0;
-    int brc = fat_read_file(&fs, "BIG.DAT", g_fat_filebuf, sizeof(g_fat_filebuf), &bsize);
+    int brc = fat_read_file(fs, "BIG.DAT", g_fat_filebuf, sizeof(g_fat_filebuf), &bsize);
     if (brc != 0) {
         serial_write("[fat] BIG.DAT read FAILED rc=-");
         serial_write_dec64((uint64_t)(-brc));
@@ -421,6 +415,108 @@ static void fat_selftest(struct block_device *bd)
         ? "[fat] v0.5 G-D FAT16 reader self-test: PASS\n"
         : "[fat] v0.5 G-D FAT16 reader self-test: FAIL\n");
     serial_write("[fat] ===== end G-D self-test =====\n");
+}
+
+/*
+ * v0.5 G-E: FAT16 WRITE self-test. Runs ONLY on a volume that carries the
+ * SCRATCH.TAG authorization marker in its root directory (storage_selftest checks
+ * for it before calling this) — so the kernel never writes onto a filesystem that
+ * did not explicitly opt in. This is the anti-corruption invariant made concrete:
+ * an on-disk marker IS the authorization; nothing else grants write.
+ *
+ * It creates two files and proves them two independent ways (rule 1/3):
+ *   - WHELLO.TXT: a short line — echoed back in-boot, and mcopy'd out by the host,
+ *   - WROTE.DAT:  6000 bytes of a computed formula (multi-cluster at 1-sector
+ *     clusters) — re-read in-boot to a djb2 the harness matches against the
+ *     formula, and byte-compared by the host mtools after the run.
+ * The pre-existing KEEP.TXT must survive untouched (checked by the host), proving
+ * the writer allocated fresh clusters and a fresh dirent slot without clobbering.
+ */
+#define WROTE_LEN 6000u
+static void fat_write_selftest(struct fat_fs *fs)
+{
+    serial_write("[fat] SCRATCH.TAG present — running v0.5 G-E FAT16 WRITE self-test "
+                 "(authorized scratch disk)\n");
+    serial_write("[fat] mount ok: FAT16 bytes/sec=");
+    serial_write_dec64(fs->bpb.bytes_per_sector);
+    serial_write(" sec/clus=");
+    serial_write_dec64(fs->bpb.sectors_per_cluster);
+    serial_write(" clusters=");
+    serial_write_dec64(fs->bpb.count_of_clusters);
+    serial_write("\n");
+
+    int pass = 1;
+
+    /* 1. Create a short text file. fat_create_file reads `data` through the
+     *    volatile fat_copy, so the rodata string literal can be the source. */
+    static const char whello[] = "Buddy OS G-E wrote this file.\n";
+    uint32_t whello_len = (uint32_t)(sizeof(whello) - 1u);
+    int c1 = fat_create_file(fs, "WHELLO.TXT", whello, whello_len);
+    serial_write("[fat] create WHELLO.TXT (");
+    serial_write_dec64(whello_len);
+    serial_write(" bytes): rc=");
+    if (c1 < 0) { serial_write("-"); serial_write_dec64((uint64_t)(-c1)); } else { serial_write_dec64((uint64_t)c1); }
+    serial_write("\n");
+    if (c1 != 0) {
+        pass = 0;
+    } else {
+        uint32_t r1 = 0;
+        int rr1 = fat_read_file(fs, "WHELLO.TXT", g_fat_filebuf, sizeof(g_fat_filebuf), &r1);
+        if (rr1 != 0) {
+            serial_write("[fat] WHELLO.TXT read-back FAILED rc=-");
+            serial_write_dec64((uint64_t)(-rr1));
+            serial_write("\n");
+            pass = 0;
+        } else {
+            serial_write("[fat] WHELLO.TXT read-back (");
+            serial_write_dec64(r1);
+            serial_write(" bytes): ");
+            serial_write_len((const char *)g_fat_filebuf, r1); /* content ends in '\n' */
+        }
+    }
+
+    /* 2. Create a multi-cluster binary file from a computed formula, then re-read
+     *    it in-boot and print a djb2 the harness recomputes from the same formula. */
+    volatile uint8_t *w = (volatile uint8_t *)g_fat_filebuf;
+    for (uint32_t i = 0; i < WROTE_LEN; i++) {
+        w[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+    }
+    int c2 = fat_create_file(fs, "WROTE.DAT", g_fat_filebuf, WROTE_LEN);
+    serial_write("[fat] create WROTE.DAT (");
+    serial_write_dec64(WROTE_LEN);
+    serial_write(" bytes): rc=");
+    if (c2 < 0) { serial_write("-"); serial_write_dec64((uint64_t)(-c2)); } else { serial_write_dec64((uint64_t)c2); }
+    serial_write("\n");
+    if (c2 != 0) {
+        pass = 0;
+    } else {
+        uint32_t r2 = 0;
+        int rr2 = fat_read_file(fs, "WROTE.DAT", g_fat_filebuf, sizeof(g_fat_filebuf), &r2);
+        if (rr2 != 0) {
+            serial_write("[fat] WROTE.DAT read-back FAILED rc=-");
+            serial_write_dec64((uint64_t)(-rr2));
+            serial_write("\n");
+            pass = 0;
+        } else {
+            uint64_t djb2 = 5381u;
+            for (uint32_t i = 0; i < r2; i++) {
+                djb2 = ((djb2 << 5) + djb2) + (uint64_t)g_fat_filebuf[i];
+            }
+            serial_write("[fat] WROTE.DAT read-back (");
+            serial_write_dec64(r2);
+            serial_write(" bytes) djb2=");
+            serial_write_hex64(djb2);
+            serial_write("\n");
+            if (r2 != WROTE_LEN) {
+                pass = 0;
+            }
+        }
+    }
+
+    serial_write(pass
+        ? "[fat] v0.5 G-E FAT16 writer self-test: PASS\n"
+        : "[fat] v0.5 G-E FAT16 writer self-test: FAIL\n");
+    serial_write("[fat] ===== end G-E write self-test =====\n");
 }
 
 /*
@@ -478,7 +574,22 @@ static void storage_selftest(void)
             serial_write("[fat] FAIL: ata_block_device() returned NULL after IDENTIFY\n");
             return;
         }
-        fat_selftest(bd);
+        /* Mount once, then dispatch on the on-disk write-authorization marker:
+         * a volume carrying SCRATCH.TAG opted in to the G-E write test; any other
+         * FAT16 volume gets the G-D read-only test and is never written to. */
+        struct fat_fs fs;
+        int mrc = fat_mount(&fs, bd);
+        if (mrc != 0) {
+            serial_write("[fat] mount FAILED rc=-");
+            serial_write_dec64((uint64_t)(-mrc));
+            serial_write("\n[fat] ===== end storage self-test (mount fail) =====\n");
+            return;
+        }
+        if (fat_file_exists(&fs, "SCRATCH.TAG") == 1) {
+            fat_write_selftest(&fs);
+        } else {
+            fat_read_selftest(&fs);
+        }
     } else if (is_blank) {
         ata_scratch_write_readback(dev.total_sectors);
     } else {

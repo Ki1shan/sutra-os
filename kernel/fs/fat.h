@@ -14,10 +14,13 @@
  *     (kernel/fs/block.h) and drives these parsers over the real bytes. Proven
  *     only in QEMU (fat_selftest + tests/integration/fat_read_test.py).
  *
- * Scope (rule 5): FAT16 READ ONLY. FAT12 and FAT32 are DETECTED (the real
- * cluster-count algorithm) but REJECTED at mount with a clear reason — see
- * ADR-0015 for why FAT16 is the chosen variant. Long file names (LFN) are
- * skipped; only short 8.3 names are read. Writing is G-E.
+ * Scope (rule 5): FAT16. FAT12 and FAT32 are DETECTED (the real cluster-count
+ * algorithm) but REJECTED at mount with a clear reason — see ADR-0015 for why
+ * FAT16 is the chosen variant. Long file names (LFN) are skipped; only short 8.3
+ * names are read/written. G-D added reading; G-E (ADR-0016) adds CREATING a file
+ * in the root directory: allocate a cluster chain, write the data, keep all FAT
+ * copies in sync, and add the directory entry. Overwrite/append/delete and
+ * subdirectories remain later work.
  */
 #ifndef BUDDY_FS_FAT_H
 #define BUDDY_FS_FAT_H
@@ -33,6 +36,22 @@ static inline uint32_t fat_rd32(const uint8_t *p, uint32_t off)
 {
     return (uint32_t)p[off]            | ((uint32_t)p[off + 1] << 8) |
            ((uint32_t)p[off + 2] << 16) | ((uint32_t)p[off + 3] << 24);
+}
+
+/* ---- little-endian field writers (G-E) — symmetric to the readers above.
+ * Individual byte stores only, never a bulk copy, so nothing here can be lowered
+ * to a memset/memcpy the freestanding kernel does not link (nm-clean). ---- */
+static inline void fat_wr16(uint8_t *p, uint32_t off, uint16_t v)
+{
+    p[off]     = (uint8_t)(v & 0xFFu);
+    p[off + 1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+static inline void fat_wr32(uint8_t *p, uint32_t off, uint32_t v)
+{
+    p[off]     = (uint8_t)(v & 0xFFu);
+    p[off + 1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[off + 2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[off + 3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
 /* ---- FAT type, per the cluster-count thresholds in the MS FAT spec ---- */
@@ -56,6 +75,12 @@ enum fat_type { FAT_TYPE_FAT12 = 12, FAT_TYPE_FAT16 = 16, FAT_TYPE_FAT32 = 32 };
  * 0xFFF7 marks a bad cluster. Cluster numbers 0 and 1 are reserved. */
 #define FAT16_EOC_MIN 0xFFF8u
 #define FAT16_BAD     0xFFF7u
+/* Canonical value the WRITER stores to terminate a chain (G-E). Any value
+ * >= FAT16_EOC_MIN is a valid EOC; 0xFFFF is what mtools/DOS conventionally
+ * write, so our on-disk chains look exactly like theirs to the cross-check. */
+#define FAT16_EOC_WRITE 0xFFFFu
+/* Value of a FREE FAT entry. */
+#define FAT16_FREE 0x0000u
 
 /* Parsed boot-sector (BPB) fields + derived on-disk layout. All sector counts
  * are absolute LBAs from the start of the volume (which is LBA 0 of the block
@@ -183,6 +208,27 @@ static inline uint16_t fat16_entry_in_sector(const struct fat_bpb_info *b,
     return fat_rd16(fat_sector, (cluster * 2u) % b->bytes_per_sector);
 }
 
+/* ---- write-side counterparts (G-E) ----
+ * A FAT volume keeps num_fats identical copies of the FAT. When the writer
+ * changes an entry it must update EVERY copy or a checker (chkdsk / mtools)
+ * would see them diverge. fat16_entry_sector_in_copy gives the LBA of the
+ * sector holding `cluster`'s entry within FAT copy `copy` (copy 0 is the same
+ * sector fat16_entry_sector returns). fat16_put_entry_in_sector stores the
+ * 16-bit entry into an already-loaded FAT sector (endian-correct, no bulk
+ * copy) — the read-modify-write of the surrounding entries is the caller's. */
+static inline uint32_t fat16_entry_sector_in_copy(const struct fat_bpb_info *b,
+                                                  uint8_t copy, uint32_t cluster)
+{
+    return b->fat_start_lba + (uint32_t)copy * b->fat_size_sectors
+           + (cluster * 2u) / b->bytes_per_sector;
+}
+static inline void fat16_put_entry_in_sector(const struct fat_bpb_info *b,
+                                             uint8_t *fat_sector, uint32_t cluster,
+                                             uint16_t value)
+{
+    fat_wr16(fat_sector, (cluster * 2u) % b->bytes_per_sector, value);
+}
+
 /* ---- directory-entry (32-byte) accessors ---- */
 static inline uint8_t  fat_dirent_attr(const uint8_t *e)      { return e[11]; }
 static inline uint16_t fat_dirent_first_cluster(const uint8_t *e)
@@ -304,6 +350,48 @@ static inline int fat_dirent_name_eq(const uint8_t *e, const uint8_t packed[11])
     return 1;
 }
 
+/* ---- write-side directory-entry helpers (G-E) ----
+ * A fixed, valid timestamp stamped onto created entries. FAT packs the date as
+ * ((year-1980) << 9) | (month << 5) | day and the time as
+ * (hour << 11) | (min << 5) | (sec/2). 0x5C21 == 2026-01-01, time 0 == 00:00:00.
+ * A real, in-range date keeps pedantic checkers (and `mdir`) happy; the kernel
+ * has no wall clock in the masked boot window, so a constant is the honest
+ * choice (marked as such — this is not a real modification time). */
+#define FAT_FIXED_DATE 0x5C21u
+#define FAT_FIXED_TIME 0x0000u
+
+/* Is this 32-byte directory slot free to receive a new entry? 0x00 = never-used
+ * (and end-of-directory), 0xE5 = deleted. Both may be overwritten. */
+static inline int fat_dirent_is_free_slot(const uint8_t *e)
+{
+    return e[0] == FAT_DIRENT_END || e[0] == FAT_DIRENT_FREE;
+}
+
+/*
+ * Fill bytes 11..31 of a 32-byte directory entry `e` (attributes, the fixed
+ * timestamps, the first-cluster fields, and the size). The 11-byte 8.3 name
+ * (bytes 0..10) is written separately by the caller (in the kernel, through the
+ * volatile fat_copy so -O2 cannot synthesize a memcpy). Together those two steps
+ * initialise all 32 bytes — no memset is needed. FstClusHI (offset 20) is always
+ * 0 on FAT16. Every store here is a single byte or an fat_wr16/fat_wr32, so this
+ * is nm-clean and host-testable by round-tripping through the read accessors.
+ */
+static inline void fat_dirent_set_fields(uint8_t *e, uint8_t attr,
+                                         uint16_t first_cluster, uint32_t size)
+{
+    e[11] = attr;                       /* attributes                        */
+    e[12] = 0;                          /* NTRes                             */
+    e[13] = 0;                          /* CrtTimeTenth                      */
+    fat_wr16(e, 14, FAT_FIXED_TIME);    /* CrtTime                           */
+    fat_wr16(e, 16, FAT_FIXED_DATE);    /* CrtDate                           */
+    fat_wr16(e, 18, FAT_FIXED_DATE);    /* LstAccDate                        */
+    fat_wr16(e, 20, 0);                 /* FstClusHI (0 on FAT12/16)         */
+    fat_wr16(e, 22, FAT_FIXED_TIME);    /* WrtTime                           */
+    fat_wr16(e, 24, FAT_FIXED_DATE);    /* WrtDate                           */
+    fat_wr16(e, 26, first_cluster);     /* FstClusLO                         */
+    fat_wr32(e, 28, size);              /* FileSize                          */
+}
+
 /* ======================================================================== *
  *  Mechanism API — implemented in fat.c, proven only in QEMU.
  *
@@ -338,5 +426,33 @@ int fat_read_file(struct fat_fs *fs, const char *name83, void *buf,
 int fat_list_root(struct fat_fs *fs,
                   void (*cb)(void *ctx, const char *name, uint32_t size),
                   void *ctx);
+
+/* Does a regular file named `name83` exist in the root directory? Returns 1 if
+ * present, 0 if absent, -4 on a block read error. (A thin, side-effect-free peek
+ * used to detect the SCRATCH.TAG write-authorization marker.) */
+int fat_file_exists(struct fat_fs *fs, const char *name83);
+
+/* Largest file the G-E writer will create, in clusters. Bounds the on-stack/
+ * static cluster list and keeps the writer lightweight (rule 5); a create beyond
+ * this returns -33. At the usual 1-sector clusters that is 64 KiB, ample for the
+ * multi-cluster write proof. Larger/growable files are later work. */
+#define FAT_MAX_FILE_CLUSTERS 128u
+
+/*
+ * Create a NEW regular file `name83` in the root directory with `size` bytes from
+ * `data`, following the safe commit order: write the data clusters, then link all
+ * FAT copies, then write the directory entry last (the entry is the commit point,
+ * so an interruption leaves at worst an unreferenced cluster chain, never a
+ * dangling directory entry). The file must not already exist. Returns 0 on
+ * success; -1 name not 8.3; -4 a block read/write failed; -30 not enough free
+ * clusters; -31 a file of that name already exists; -32 the root directory is
+ * full; -33 the file needs more than FAT_MAX_FILE_CLUSTERS clusters.
+ *
+ * G-E scope: create-only (no overwrite/append), root directory only. Not
+ * re-entrant (shares fat.c's static sector buffers); the boot self-test is the
+ * only caller and runs single-threaded in the masked window.
+ */
+int fat_create_file(struct fat_fs *fs, const char *name83,
+                    const void *data, uint32_t size);
 
 #endif /* BUDDY_FS_FAT_H */
