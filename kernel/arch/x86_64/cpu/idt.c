@@ -381,3 +381,19 @@ void idt_init(void)
 
     serial_write("[idt] interrupt table loaded (32 exception vectors + timer IRQ)\n");
 }
+
+/*
+ * v0.5 G-B: driver-facing IRQ-gate install path. See idt.h. A hardware IRQ n
+ * lives at PIC-remapped vector 0x20 + n (the same mapping idt_init() uses for
+ * the timer: IRQ0 -> vector 32/0x20). Installed at the runtime kernel CS via
+ * the same arch_read_current_cs() idt_init() uses (never a hardcoded selector —
+ * see preempt.h) behind a DPL-0 interrupt gate. This is a generic mechanism
+ * only: no device knowledge lives here (rule 6). The caller (a driver) supplies
+ * its own __attribute__((interrupt)) handler and is responsible for the ordering
+ * in pic.h's safety rule — install the gate first, unmask the PIC line second,
+ * both with interrupts globally masked so no IRQ can hit a half-written gate.
+ */
+void idt_install_irq_handler(uint8_t irq, void *handler)
+{
+    set_gate(0x20 + irq, handler, arch_read_current_cs(), IDT_GATE_INTERRUPT_64);
+}

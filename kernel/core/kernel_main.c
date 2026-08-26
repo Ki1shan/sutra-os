@@ -16,6 +16,7 @@
 #include "../mm/pmm.h"
 #include "../drivers/serial.h"
 #include "../drivers/rtc.h"
+#include "../drivers/keyboard.h"
 #include "../arch/x86_64/cpu/gdt.h"
 #include "../arch/x86_64/mm/vmm.h"
 #include "../arch/x86_64/cpu/usermode.h"
@@ -300,6 +301,84 @@ static void run_preemption_demo(void)
     }
 }
 
+/*
+ * v0.5 G-B: bounded PS/2 keyboard echo phase. Runs AFTER ipc_selftest() and
+ * BEFORE run_preemption_demo() — this is the one window where enabling
+ * interrupts early is provably safe: timer_preempt_init() has NOT run yet, so
+ * timer_preempt_decide()'s g_sched==NULL guard makes every timer tick a
+ * harmless tick+EOI+resume (timer_preempt.c:57-65) with no scheduler deref. So
+ * `sti` here brings up IRQ0 (benign) and IRQ1 (the keyboard) without touching
+ * the preemption machinery the demo below sets up.
+ *
+ * The phase is strictly bounded: it ends on the first Enter, or after a ~20 s
+ * backstop if no Enter arrives, then re-masks IRQ1 and clears IF before
+ * returning — so the F-A…F-F + G-A regression that run_preemption_demo()
+ * embodies runs afterwards exactly as before (IRQ1 masked, gate still installed
+ * but idle). The acceptance test injects keystrokes via QEMU QMP `send-key`
+ * after seeing the READY marker; the decoded characters must appear, in order,
+ * on serial — with the CPU's own `-d int` v=21 entries as the unfakeable proof
+ * that real IRQ1 delivery (not a poked buffer) drove them.
+ */
+static void keyboard_demo(void)
+{
+    serial_write("\n[kbd] ===== G-B PS/2 keyboard echo phase =====\n");
+
+    /* IF is still 0 here (run_preemption_demo()'s sti hasn't run): install the
+     * gate and unmask IRQ1 with no window for an early keyboard interrupt. */
+    keyboard_init();
+    serial_write("[kbd] IRQ1 handler installed and line unmasked (IF still 0)\n");
+    serial_write("[kbd] READY: send keystrokes now — Enter ends the phase (or ~20s backstop)\n");
+
+    const uint64_t start_ticks   = timer_get_ticks();
+    const uint64_t timeout_ticks = 2000; /* ~20 s at 100 Hz — backstop only */
+    uint64_t echoed = 0;
+    int done = 0;
+
+    __asm__ volatile ("sti"); /* IRQ0 (benign tick) + IRQ1 (keyboard) now live */
+
+    while (!done) {
+        int ch;
+        while ((ch = keyboard_poll_char()) >= 0) {
+            if (ch == '\n' || ch == '\r') {
+                serial_write("\n[kbd] Enter received — ending echo phase\n");
+                done = 1;
+                break;
+            }
+            /* Echo the decoded character AND its numeric code: the character
+             * proves the decode table, the code makes the evidence exact
+             * (e.g. 'B' == 66 confirms the shift path, not just "some key"). */
+            char one[2] = { (char)ch, '\0' };
+            serial_write("[kbd] got '");
+            serial_write(one);
+            serial_write("' (code ");
+            serial_write_dec64((uint64_t)(unsigned)ch);
+            serial_write(")\n");
+            echoed++;
+        }
+
+        if (done) {
+            break;
+        }
+        if (timer_get_ticks() - start_ticks >= timeout_ticks) {
+            serial_write("\n[kbd] timeout — ending echo phase (no Enter received)\n");
+            break;
+        }
+
+        __asm__ volatile ("hlt"); /* sleep until the next IRQ (timer or key) */
+    }
+
+    /* Restore the pre-phase interrupt state so run_preemption_demo() starts from
+     * exactly where it did before G-B: interrupts masked, IRQ1 masked at the PIC
+     * (the gate stays installed but idle — nothing will fire it). */
+    __asm__ volatile ("cli");
+    pic_mask_irq(1);
+
+    serial_write("[kbd] echoed ");
+    serial_write_dec64(echoed);
+    serial_write(" character(s); IRQ1 re-masked, IF cleared\n");
+    serial_write("[kbd] ===== end G-B keyboard echo phase =====\n");
+}
+
 void kernel_main(void)
 {
     /*
@@ -457,6 +536,17 @@ void kernel_main(void)
      * kernel (the preemption demo below exercises only the preemptive path).
      */
     ipc_selftest();
+
+    /*
+     * v0.5 G-B: PS/2 keyboard echo phase. Placed here — after ipc_selftest()'s
+     * masked-window cooperative work is fully done, and before
+     * run_preemption_demo() arms the preemptive scheduler — because this is the
+     * only point where enabling interrupts is safe WITHOUT the scheduler being
+     * live (timer_preempt_init() has not run, so the timer tick is a harmless
+     * no-op; see keyboard_demo()'s comment). It is self-bounded and restores the
+     * masked state before returning, so the preemption demo below is unaffected.
+     */
+    keyboard_demo();
 
     /*
      * v0.3 Stage F: real timer-driven preemptive scheduling. This call
