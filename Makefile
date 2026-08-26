@@ -35,6 +35,7 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/drivers/keyboard_decode.c \
              kernel/drivers/ata.c \
              kernel/fs/fat.c \
+             kernel/fs/vfs.c \
              kernel/mm/pmm.c \
              kernel/mm/memory.c \
              kernel/arch/x86_64/cpu/gdt.c \
@@ -191,6 +192,9 @@ test:
 	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_fat_write \
 		tests/kernel/test_fat_write.c
 	$(BUILD_DIR)/test_fat_write $(BUILD_DIR)/fat16_fixture.img
+	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_vfs \
+		tests/kernel/test_vfs.c
+	$(BUILD_DIR)/test_vfs $(BUILD_DIR)/fat16_fixture.img
 
 clean:
 	rm -rf $(BUILD_DIR)

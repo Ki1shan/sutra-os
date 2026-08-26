@@ -20,6 +20,7 @@
 #include "../drivers/ata.h"
 #include "../fs/block.h"
 #include "../fs/fat.h"
+#include "../fs/vfs.h"
 #include "../arch/x86_64/cpu/gdt.h"
 #include "../arch/x86_64/mm/vmm.h"
 #include "../arch/x86_64/cpu/usermode.h"
@@ -520,6 +521,160 @@ static void fat_write_selftest(struct fat_fs *fs)
 }
 
 /*
+ * v0.5 G-E: minimal VFS self-test. Runs on the SAME authorized scratch volume,
+ * AFTER fat_write_selftest (so WROTE.DAT already exists on disk), exercising the
+ * open/read/write/close handle API + mount table end-to-end (rule 1 — real I/O,
+ * no fakery):
+ *   1. mount the volume at "/";
+ *   2. STREAM-read the just-created /WROTE.DAT through vfs_read in 512-byte chunks
+ *      (the read cursor advances over fat_read_file_at) and print a djb2 over the
+ *      6000 bytes — the harness matches it against the same digest it uses for the
+ *      raw FAT write test, proving the VFS read path returns identical bytes;
+ *   3. CREATE /VFS.TXT through the VFS: vfs_open(O_CREAT|O_WRONLY) then several
+ *      vfs_write chunks (staged in RAM) then vfs_close (commit-on-close via
+ *      fat_create_file) — then re-open it read-only and stream it back, printing
+ *      its djb2. The harness recomputes that digest from the canonical formula and
+ *      also extracts VFS.TXT with mtools after the run (independent on-disk proof
+ *      the VFS-created file is real FAT).
+ * The content formula MUST match make_fat_image.py's vfs_txt_bytes().
+ */
+#define VFS_TXT_LEN 3000u
+static uint8_t g_vfs_chunk[512];
+static void vfs_selftest(struct fat_fs *fs)
+{
+    serial_write("\n[vfs] ===== v0.5 G-E minimal VFS self-test (open/read/write/close) =====\n");
+    int pass = 1;
+
+    vfs_reset();
+    int mrc = vfs_mount_fs("/", fs);
+    serial_write("[vfs] mount \"/\" -> FAT16: rc=");
+    if (mrc < 0) { serial_write("-"); serial_write_dec64((uint64_t)(-mrc)); } else { serial_write_dec64((uint64_t)mrc); }
+    serial_write("\n");
+    if (mrc != 0) {
+        serial_write("[vfs] v0.5 G-E minimal VFS self-test: FAIL\n");
+        serial_write("[vfs] ===== end G-E VFS self-test (mount fail) =====\n");
+        return;
+    }
+
+    /* 2. Stream-read /WROTE.DAT (created by fat_write_selftest) via the cursor. */
+    int fd = -1;
+    int orc = vfs_open("/WROTE.DAT", VFS_O_RDONLY, &fd);
+    if (orc != 0) {
+        serial_write("[vfs] open /WROTE.DAT RDONLY FAILED rc=-");
+        serial_write_dec64((uint64_t)(-orc));
+        serial_write("\n");
+        pass = 0;
+    } else {
+        uint64_t djb2 = 5381u;
+        uint32_t total = 0;
+        int rok = 1;
+        for (;;) {
+            uint32_t got = 0;
+            int rrc = vfs_read(fd, g_vfs_chunk, sizeof(g_vfs_chunk), &got);
+            if (rrc != 0) { rok = 0; break; }
+            if (got == 0) { break; }   /* EOF */
+            for (uint32_t i = 0; i < got; i++) {
+                djb2 = ((djb2 << 5) + djb2) + (uint64_t)g_vfs_chunk[i];
+            }
+            total += got;
+        }
+        vfs_close(fd);
+        if (!rok) {
+            serial_write("[vfs] WROTE.DAT stream-read FAILED (vfs_read error)\n");
+            pass = 0;
+        } else {
+            serial_write("[vfs] WROTE.DAT stream-read (");
+            serial_write_dec64(total);
+            serial_write(" bytes) djb2=");
+            serial_write_hex64(djb2);
+            serial_write("\n");
+            if (total != 6000u) {
+                pass = 0;
+            }
+        }
+    }
+
+    /* 3a. Create /VFS.TXT through the VFS write path (stage in RAM, commit on
+     *     close). Fill g_fat_filebuf with the canonical formula, then write it in
+     *     several chunks to exercise repeated vfs_write calls. */
+    volatile uint8_t *src = (volatile uint8_t *)g_fat_filebuf;
+    for (uint32_t i = 0; i < VFS_TXT_LEN; i++) {
+        src[i] = (uint8_t)((i * 53u + 17u) & 0xFFu);
+    }
+    int wfd = -1;
+    int wopen = vfs_open("/VFS.TXT", VFS_O_WRONLY | VFS_O_CREAT, &wfd);
+    if (wopen != 0) {
+        serial_write("[vfs] open /VFS.TXT O_CREAT|O_WRONLY FAILED rc=-");
+        serial_write_dec64((uint64_t)(-wopen));
+        serial_write("\n");
+        pass = 0;
+    } else {
+        uint32_t off = 0;
+        int wok = 1;
+        while (off < VFS_TXT_LEN) {
+            uint32_t n = VFS_TXT_LEN - off;
+            if (n > 700u) { n = 700u; }   /* odd chunk size -> multiple writes */
+            uint32_t wrote = 0;
+            int w = vfs_write(wfd, g_fat_filebuf + off, n, &wrote);
+            if (w != 0 || wrote != n) { wok = 0; break; }
+            off += n;
+        }
+        int crc = vfs_close(wfd);   /* the commit point */
+        serial_write("[vfs] create+write /VFS.TXT (");
+        serial_write_dec64(VFS_TXT_LEN);
+        serial_write(" bytes via vfs_write chunks): close rc=");
+        if (crc < 0) { serial_write("-"); serial_write_dec64((uint64_t)(-crc)); } else { serial_write_dec64((uint64_t)crc); }
+        serial_write("\n");
+        if (!wok || crc != 0) {
+            pass = 0;
+        }
+    }
+
+    /* 3b. Re-open /VFS.TXT read-only and stream it back; print its djb2. */
+    int rfd = -1;
+    int ropen = vfs_open("/VFS.TXT", VFS_O_RDONLY, &rfd);
+    if (ropen != 0) {
+        serial_write("[vfs] re-open /VFS.TXT RDONLY FAILED rc=-");
+        serial_write_dec64((uint64_t)(-ropen));
+        serial_write("\n");
+        pass = 0;
+    } else {
+        uint64_t djb2 = 5381u;
+        uint32_t total = 0;
+        int rok = 1;
+        for (;;) {
+            uint32_t got = 0;
+            int rrc = vfs_read(rfd, g_vfs_chunk, sizeof(g_vfs_chunk), &got);
+            if (rrc != 0) { rok = 0; break; }
+            if (got == 0) { break; }
+            for (uint32_t i = 0; i < got; i++) {
+                djb2 = ((djb2 << 5) + djb2) + (uint64_t)g_vfs_chunk[i];
+            }
+            total += got;
+        }
+        vfs_close(rfd);
+        if (!rok) {
+            serial_write("[vfs] VFS.TXT read-back FAILED (vfs_read error)\n");
+            pass = 0;
+        } else {
+            serial_write("[vfs] VFS.TXT read-back (");
+            serial_write_dec64(total);
+            serial_write(" bytes) djb2=");
+            serial_write_hex64(djb2);
+            serial_write("\n");
+            if (total != VFS_TXT_LEN) {
+                pass = 0;
+            }
+        }
+    }
+
+    serial_write(pass
+        ? "[vfs] v0.5 G-E minimal VFS self-test: PASS\n"
+        : "[vfs] v0.5 G-E minimal VFS self-test: FAIL\n");
+    serial_write("[vfs] ===== end G-E VFS self-test =====\n");
+}
+
+/*
  * v0.5 storage self-test: IDENTIFY the primary master, then classify LBA 0
  * BEFORE writing a single byte (anti-corruption, rule 7):
  *   - a FAT16 volume  -> the G-D read-only reader test (never writes),
@@ -587,6 +742,7 @@ static void storage_selftest(void)
         }
         if (fat_file_exists(&fs, "SCRATCH.TAG") == 1) {
             fat_write_selftest(&fs);
+            vfs_selftest(&fs);
         } else {
             fat_read_selftest(&fs);
         }

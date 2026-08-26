@@ -421,6 +421,27 @@ int fat_mount(struct fat_fs *fs, struct block_device *bd);
 int fat_read_file(struct fat_fs *fs, const char *name83, void *buf,
                   uint32_t cap, uint32_t *out_size);
 
+/* Stat a regular file: look up `name83` in the root directory and report its
+ * size and first cluster without reading any data. On success returns 0 and sets
+ * *out_size (bytes) and, if non-NULL, *out_first_cluster. Errors: -1 not found /
+ * name not 8.3; -4 a block read failed. (Added for the G-E VFS: cheap metadata
+ * lookup so vfs_open can size a read handle without pulling the file in.) */
+int fat_stat(struct fat_fs *fs, const char *name83, uint32_t *out_size,
+             uint32_t *out_first_cluster);
+
+/* Ranged (streaming) read: copy up to `cap` bytes of `name83` starting at byte
+ * offset `file_off`, following the cluster chain from the start and skipping to
+ * the landing cluster/sector. On success returns 0 and sets *out_read to the
+ * bytes actually copied — which is min(cap, size - file_off), or 0 when file_off
+ * is at/after EOF (a valid, non-error short read). Errors: -1 not found / name
+ * not 8.3; -3 out-of-range/cyclic chain or a chain that ends before `file_off`
+ * (corrupt); -4 a block read failed. This is the primitive the VFS read cursor
+ * advances over; it re-walks the chain each call (O(file_off/clustersize)), which
+ * is fine for the small files the minimal VFS serves — a seek cache is later
+ * work. fat_read_file (the G-D whole-file reader) is deliberately left untouched. */
+int fat_read_file_at(struct fat_fs *fs, const char *name83, uint32_t file_off,
+                     void *buf, uint32_t cap, uint32_t *out_read);
+
 /* Enumerate regular files in the root directory, invoking `cb(ctx, name, size)`
  * for each. Returns the count visited, or -1 on a block read error. */
 int fat_list_root(struct fat_fs *fs,

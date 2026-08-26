@@ -151,6 +151,141 @@ int fat_read_file(struct fat_fs *fs, const char *name83, void *buf,
     return 0;
 }
 
+/*
+ * Stat a regular file by name: reuse the same root-directory lookup fat_read_file
+ * uses, but stop at the directory entry and report its metadata. No data sectors
+ * are touched. Returns 0 (found), -1 (not found / not 8.3), -4 (block error).
+ */
+int fat_stat(struct fat_fs *fs, const char *name83, uint32_t *out_size,
+             uint32_t *out_first_cluster)
+{
+    uint8_t packed[11];
+    if (fat_pack_83(name83, packed) != 0) {
+        return -1;
+    }
+    uint8_t ent[FAT_DIRENT_SIZE];
+    int fr = fat_find_root_entry(fs, packed, ent);
+    if (fr == -4) {
+        return -4;
+    }
+    if (fr == 0) {
+        return -1;   /* not found */
+    }
+    if (out_size) {
+        *out_size = fat_dirent_file_size(ent);
+    }
+    if (out_first_cluster) {
+        *out_first_cluster = fat_dirent_first_cluster(ent);
+    }
+    return 0;
+}
+
+/*
+ * Ranged read. Walks the chain from the file's first cluster, skips whole
+ * clusters until the one holding byte `file_off`, then copies forward from the
+ * in-cluster offset until `cap` bytes are delivered or EOF is reached. The chain
+ * walk restarts each call (no per-handle cursor cache) — simple and correct for
+ * the small files the minimal VFS serves; a seek cache is later work (rule 5:
+ * still only one sector held at a time, via g_fat_sec/g_data_sec). Semantics and
+ * error codes are documented in fat.h.
+ */
+int fat_read_file_at(struct fat_fs *fs, const char *name83, uint32_t file_off,
+                     void *buf, uint32_t cap, uint32_t *out_read)
+{
+    const struct fat_bpb_info *b = &fs->bpb;
+    *out_read = 0;
+
+    uint8_t packed[11];
+    if (fat_pack_83(name83, packed) != 0) {
+        return -1;
+    }
+    uint8_t ent[FAT_DIRENT_SIZE];
+    int fr = fat_find_root_entry(fs, packed, ent);
+    if (fr == -4) {
+        return -4;
+    }
+    if (fr == 0) {
+        return -1;   /* not found */
+    }
+
+    uint32_t size = fat_dirent_file_size(ent);
+    if (file_off >= size) {
+        return 0;    /* at/after EOF -> 0 bytes, success (not an error) */
+    }
+    uint32_t want = size - file_off;
+    if (want > cap) {
+        want = cap;  /* clamp to the caller's buffer */
+    }
+
+    uint32_t bpc     = 512u * b->sectors_per_cluster;
+    uint32_t cluster = fat_dirent_first_cluster(ent);
+    uint32_t skip    = file_off / bpc;   /* whole clusters before the landing one */
+    uint32_t guard   = 0;
+
+    /* Advance to the cluster containing file_off. The chain must NOT end before
+     * we get there: file_off < size, so a short chain here means a corrupt FAT. */
+    for (uint32_t i = 0; i < skip; i++) {
+        if (!fat_cluster_in_range(b, cluster)) {
+            return -3;
+        }
+        if (++guard > b->count_of_clusters + 2u) {
+            return -3;
+        }
+        if (block_read(fs->bd, fat16_entry_sector(b, cluster), 1, g_fat_sec) != 0) {
+            return -4;
+        }
+        uint16_t next = fat16_entry_in_sector(b, g_fat_sec, cluster);
+        if (fat16_is_eoc(next)) {
+            return -3;   /* chain ended before file_off — inconsistent with size */
+        }
+        cluster = next;
+    }
+
+    uint8_t  *out         = (uint8_t *)buf;
+    uint32_t  in_clus_off = file_off % bpc;   /* byte offset within landing cluster */
+    uint32_t  got         = 0;
+
+    while (got < want) {
+        if (!fat_cluster_in_range(b, cluster)) {
+            return -3;
+        }
+        if (++guard > 2u * (b->count_of_clusters + 2u)) {
+            return -3;   /* runaway / cyclic chain */
+        }
+        uint32_t lba     = fat_cluster_to_lba(b, cluster);
+        uint8_t  sc      = (uint8_t)(in_clus_off / 512u);  /* first sector to touch */
+        uint32_t sec_off = in_clus_off % 512u;             /* offset within it      */
+        for (; sc < b->sectors_per_cluster && got < want; sc++) {
+            if (block_read(fs->bd, lba + sc, 1, g_data_sec) != 0) {
+                return -4;
+            }
+            uint32_t avail = 512u - sec_off;
+            uint32_t n     = want - got;
+            if (n > avail) {
+                n = avail;
+            }
+            fat_copy(out + got, g_data_sec + sec_off, n);
+            got     += n;
+            sec_off  = 0;   /* only the first sector of the run has a partial start */
+        }
+        in_clus_off = 0;    /* subsequent clusters start at byte 0 */
+        if (got >= want) {
+            break;
+        }
+        if (block_read(fs->bd, fat16_entry_sector(b, cluster), 1, g_fat_sec) != 0) {
+            return -4;
+        }
+        uint16_t next = fat16_entry_in_sector(b, g_fat_sec, cluster);
+        if (fat16_is_eoc(next)) {
+            break;   /* reached EOC exactly at end of data (want honored `size`) */
+        }
+        cluster = next;
+    }
+
+    *out_read = got;
+    return 0;
+}
+
 int fat_list_root(struct fat_fs *fs,
                   void (*cb)(void *ctx, const char *name, uint32_t size),
                   void *ctx)

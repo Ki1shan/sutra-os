@@ -59,6 +59,21 @@ WHELLO_TEXT = b"Buddy OS G-E wrote this file.\n"           # == kernel `whello`
 WROTE_NAME  = "WROTE.DAT"
 WROTE_LEN   = 6000                                         # multi-cluster at 1-sector clusters
 
+# File the KERNEL creates at boot THROUGH THE MINIMAL VFS (vfs_open/write/close in
+# kernel/core/kernel_main.c vfs_selftest), proving the VFS write path end-to-end.
+# Same byte-for-byte formula on both sides; vfs_test.py recomputes it to check the
+# in-boot read-back digest and the post-run mtools extraction.
+VFS_TXT_NAME = "VFS.TXT"
+VFS_TXT_LEN  = 3000                                        # multi-cluster via the VFS
+
+
+def vfs_txt_bytes():
+    """VFS.TXT content: byte[i] = (i*53 + 17) & 0xFF, VFS_TXT_LEN bytes. The kernel
+    stages exactly this through vfs_write and commits it on vfs_close; the harness
+    recomputes it to cross-check the in-boot VFS read-back digest and the post-run
+    mtools extraction of the VFS-created file."""
+    return bytes((i * 53 + 17) & 0xFF for i in range(VFS_TXT_LEN))
+
 
 def big_bytes():
     """BIG.DAT content: byte[i] = (i*31 + 7) & 0xFF. Spans ~20 512-byte clusters,
