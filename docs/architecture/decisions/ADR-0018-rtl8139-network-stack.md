@@ -1,23 +1,28 @@
-# ADR-0018: RTL8139 NIC + Minimal Network Stack — Polled, `-netdev user`, ARP over Ethernet (v0.5 G-F)
+# ADR-0018: RTL8139 NIC + Minimal Network Stack — Polled, `-netdev user`, ARP + IPv4/ICMP echo over Ethernet (v0.5 G-F)
 
 ## Status
 Implemented, host-verified (**new pure-logic suites `test_pci` 20/20, `test_net`
-19/19, `test_rtl8139` 16/16, plus `test_pmm` extended to 47/47; 20 host suites,
+43/43, `test_rtl8139` 16/16, plus `test_pmm` extended to 47/47; 20 host suites,
 0 failures**), and **VERIFIED IN REAL QEMU (2026-08-26): with an RTL8139 on the
 `-netdev user` (SLIRP) backend, the kernel bound the card (10EC:8139), read its
 MAC (`52:54:00:12:34:56`), broadcast an ARP "who-has 10.0.2.2", received the
-gateway's reply and LEARNED its MAC (`52:55:0a:00:02:02`) from that reply. An
-independent packet capture of the virtual wire (`filter-dump`) confirms both
-frames physically crossed the wire with source MACs matching what the kernel
-printed.** See "Real QEMU evidence" and "Verification status" for the exact
-evidence and its precise boundary (QEMU/TCG + SLIRP confirmed; real hardware,
-VirtualBox, IRQ-driven operation, and IPv4/ICMP all still UNVERIFIED / deferred).
+gateway's reply and LEARNED its MAC (`52:55:0a:00:02:02`) from that reply, then
+sent an ICMP echo request (a real ping) to 10.0.2.2 and received the echo reply
+with a matching identifier/sequence and its 32-byte payload echoed back intact.
+An independent packet capture of the virtual wire (`filter-dump`) confirms all
+four frames — ARP request/reply and ICMP echo request/reply — physically crossed
+the wire with source MACs matching what the kernel printed and the ping payload
+returned byte-for-byte.** See "Real QEMU evidence" and "Verification status" for
+the exact evidence and its precise boundary (QEMU/TCG + SLIRP confirmed; real
+hardware, VirtualBox, and IRQ-driven operation still UNVERIFIED / deferred).
 
-This ADR covers **G-F Part A** (bring the NIC up + Ethernet framing + ARP — the
-proof the card can transmit and receive at all). **G-F Part B** (IPv4 + ICMP
-echo + the internet checksum) sits directly on top of this and is tracked
-separately; the net layer (`net.h`) and this ADR's verification method are built
-to extend to it without re-litigating the driver.
+This ADR covers **both halves of G-F**: **Part A** (bring the NIC up + Ethernet
+framing + ARP — the proof the card can transmit and receive at all) and **Part B**
+(IPv4 + ICMP echo + the internet checksum — the proof a routable packet can be
+built, sent, and validated on the way back). Part B sits directly on top of Part
+A's driver; the net layer (`net.h`) stayed hardware-independent so Part B added
+only pure, host-tested protocol logic and a few lines of self-test wiring — the
+driver was not re-litigated. Part B's specific decisions are in Decision §6.
 
 ## Context
 v0.5's networking sub-stage (G-F) needs the kernel to put a real Ethernet frame
@@ -132,6 +137,35 @@ serial claims — evidence the kernel cannot fake. (Attaching an explicit
 `-device rtl8139` also suppresses QEMU's default e1000, so the guest sees exactly
 one NIC and it is the card under test.)
 
+### 6. Part B — IPv4 + ICMP echo on top of the same driver (rule 6/7)
+Part B proves the NIC can carry a *routable* packet, not just a link-layer ARP,
+by pinging the SLIRP gateway. It added **only pure protocol logic** to `net.h`
+and a second phase to `net_selftest()` — no driver change — which is exactly the
+seam Decision §4 was built for:
+- **The internet checksum (RFC 1071)** — one 16-bit one's-complement routine
+  (`net_checksum`) shared by IPv4 (header only) and ICMP (whole message). It is
+  endianness-consistent: computed over big-endian words and stored big-endian, a
+  correct frame re-sums to 0, so `net_checksum(buf,len)==0` is the validity test
+  and `net_checksum(buf_field_zeroed,len)` is the value to store. Host-tested
+  against the canonical worked IPv4 vector (stored field `0xB861`), the odd-length
+  case, and a corruption case.
+- **IPv4 (20-byte header, no options)** — `net_build_ipv4_header` /
+  `net_parse_ipv4` (version/IHL 0x45, protocol, header checksum, src/dst,
+  total-length bound). The parser uses the total-length field as authoritative,
+  so trailing Ethernet padding on a short reply is never mistaken for payload.
+- **ICMP echo** — `net_build_icmp_echo` / `net_parse_icmp_echo_reply` (type/code,
+  whole-message checksum, identifier, sequence). `net_selftest()` sends
+  id `0xB0DD` seq 1 with a fixed 32-byte payload to the **learned** gateway MAC,
+  then validates the reply layer-by-layer and confirms the payload echoed back
+  byte-for-byte.
+- **Pinging the gateway (10.0.2.2), not an external host** — SLIRP answers echo
+  requests addressed to the gateway *locally*, echoing id/seq/payload verbatim, so
+  the strict id/seq/payload equality checks are exact rather than best-effort.
+  Reaching a host beyond SLIRP would depend on the developer's outbound network
+  and QEMU's ICMP forwarding (which may rewrite the id), and is out of scope for a
+  self-test that must be deterministic (rule 1/3). The independent pcap
+  cross-check (Decision §5) extends unchanged to the two ICMP frames.
+
 ## Real QEMU evidence (2026-08-26)
 Headless boot, `-accel tcg`, `-cdrom build/buddy-os.iso -netdev user,id=n0
 -device rtl8139,netdev=n0 -object filter-dump,id=dump0,netdev=n0,file=/tmp/net.pcap
@@ -140,10 +174,12 @@ Headless boot, `-accel tcg`, `-cdrom build/buddy-os.iso -netdev user,id=n0
 
 **The self-test verdict (serial):**
 ```
-[net] ===== v0.5 G-F networking self-test (Ethernet + ARP) =====
+[net] ===== v0.5 G-F networking self-test (Ethernet + ARP + ICMP echo) =====
 [net] RTL8139 up: MAC=52:54:00:12:34:56
 [net] TX ARP request: who-has 10.0.2.2 tell 10.0.2.15 (42 bytes)
 [net] RX ARP reply: 10.0.2.2 is-at 52:55:0a:00:02:02
+[net] TX ICMP echo request: ping 10.0.2.2 (id=0xb0dd seq=1, 32-byte payload)
+[net] RX ICMP echo reply: 10.0.2.2 id=0xb0dd seq=1 (32-byte payload echoed intact)
 [net] v0.5 G-F networking self-test: PASS
 [net] ===== end G-F networking self-test =====
 ```
@@ -152,11 +188,14 @@ Headless boot, `-accel tcg`, `-cdrom build/buddy-os.iso -netdev user,id=n0
 ```
 [harness] kernel bound RTL8139, MAC=52:54:00:12:34:56
 [harness] kernel learned gateway 10.0.2.2 is-at 52:55:0a:00:02:02
-[harness] captured 2 frames on the virtual wire
+[harness] kernel received an ICMP echo reply from 10.0.2.2 (id/seq matched, payload echoed intact)
+[harness] captured 4 frames on the virtual wire
 [harness] pcap: guest 52:54:00:12:34:56 really sent ARP who-has 10.0.2.2 (matches kernel MAC)
 [harness] pcap: 10.0.2.2 really replied is-at 52:55:0a:00:02:02 (matches kernel-learned gateway MAC)
+[harness] pcap: guest 52:54:00:12:34:56 really sent an ICMP echo request to 10.0.2.2 (id=0xb0dd seq=1, 32-byte payload)
+[harness] pcap: 10.0.2.2 really replied to the ping (id=0xb0dd seq=1, payload echoed back byte-for-byte)
 [harness] -d int trace: 5x#PF, 2xsyscall, 0x#GP/#UD/#DF — net added no faults
-PASS: RTL8139 ARP request/reply round-trip verified end-to-end in QEMU (serial + independent pcap)
+PASS: RTL8139 ARP + ICMP-echo round-trips verified end-to-end in QEMU (serial + independent pcap)
 ```
 - **The NIC really bound and its MAC was read from hardware:** the MAC on serial
   is QEMU's rtl8139 default `52:54:00:12:34:56`, read from IDR0..5 over the I/O
@@ -167,9 +206,15 @@ PASS: RTL8139 ARP request/reply round-trip verified end-to-end in QEMU (serial +
 - **A real reply came back and the gateway MAC was learned, not assumed:** the
   pcap's reply frame is from 10.0.2.2 with sender MAC `52:55:0a:00:02:02`, the
   same MAC the kernel printed after *parsing* the received frame.
-- **No faults introduced:** the polled net phase is pure port I/O + DMA; the
-  `-d int` trace shows the pre-existing 5×#PF / 2×syscall profile and **0**
-  #GP/#UD/#DF.
+- **A real ping crossed the wire and came back valid:** the pcap holds an ICMP
+  echo *request* (type 8) from 10.0.2.15 to 10.0.2.2 with source MAC == the kernel
+  MAC, and an echo *reply* (type 0) from 10.0.2.2 to 10.0.2.15 with the same
+  identifier `0xb0dd` / sequence 1 and the identical 32-byte payload — validated
+  by the kernel's own IPv4 + ICMP checksum and id/seq checks *and* re-derived
+  independently by the harness from the capture.
+- **No faults introduced:** the polled net phase (ARP and ICMP alike) is pure
+  port I/O + DMA; the `-d int` trace shows the pre-existing 5×#PF / 2×syscall
+  profile and **0** #GP/#UD/#DF.
 
 **SKIP path + full storage regression (no rtl8139 attached):** every storage
 integration test (`ata_pio_test`, `fat_read_test`, `fat_write_test`, `vfs_test`)
@@ -185,21 +230,22 @@ implicit `memcpy`/`memset`/`memmove`/`memcmp`, no undefined symbols;
 `physical_pages_alloc_contiguous`, `pci_find_device`/`pci_config_read32`,
 `rtl8139_init`/`rtl8139_transmit`/`rtl8139_poll_receive` present. Host suite:
 **20 suites, 0 failures**, including the new `test_pci` (20/20), `test_net`
-(19/19), `test_rtl8139` (16/16) and the extended `test_pmm` (47/47, +16
+(43/43 — Ethernet/ARP plus the Part B checksum, IPv4 and ICMP-echo cases),
+`test_rtl8139` (16/16) and the extended `test_pmm` (47/47, +16
 contiguous-allocation checks incl. a fragmentation case).
 
 ## Verification status
 **Verified in real QEMU/TCG + SLIRP (2026-08-26):** PCI discovery of the RTL8139,
 I/O-BAR decode, software reset, MAC read, contiguous DMA-buffer allocation,
-polled transmit of an ARP request, polled receive of the ARP reply off the RX
-ring, ARP parse + gateway-MAC learning, the independent pcap corroboration of
-both frames, the no-NIC SKIP path, the unchanged fault profile, and the full
-storage-suite regression.
+polled transmit and polled receive off the RX ring, ARP parse + gateway-MAC
+learning, **the full IPv4 + ICMP echo round trip (build an IPv4/ICMP echo request
+to the learned gateway MAC, transmit, receive the echo reply, and validate the
+IPv4 header checksum, the ICMP checksum, the identifier/sequence, and the
+byte-for-byte payload)**, the independent pcap corroboration of all four frames
+(ARP request/reply and ICMP echo request/reply), the no-NIC SKIP path, the
+unchanged fault profile, and the full storage-suite regression.
 
 **STILL NOT verified (honest remaining boundary):**
-- **IPv4, ICMP echo, the internet checksum** — G-F **Part B**, not in this ADR.
-  The card is proven to transmit/receive; sending a *ping* and parsing an echo
-  reply is the next step.
 - **VirtualBox / bare-metal / KVM** — never run there; QEMU/SLIRP success does not
   transitively prove them (same standing boundary as ADR-0012/0013/0014).
 - **Real RTL8139 hardware timing quirks** — QEMU's model is forgiving; a physical
@@ -207,18 +253,23 @@ storage-suite regression.
 - **IRQ-driven / scheduler-blocking receive** — deferred by design (Decision §2);
   reception is poll-only, single-threaded, in the masked window. No concurrent or
   preemptive access is claimed, and no locking exists for one.
-- **Anything beyond a single small ARP exchange** — RX-ring wrap under sustained
-  traffic, TX descriptor round-robin under load, frames near the MTU, and
-  multi-packet bursts are implemented but exercised here only by one 42-byte
-  request and its reply.
+- **Anything beyond one ARP exchange + one ICMP echo** — RX-ring wrap under
+  sustained traffic, TX descriptor round-robin under load, frames near the MTU,
+  fragmented IP, and multi-packet bursts are implemented (or, for fragmentation,
+  explicitly out of scope) but exercised here only by the 42-byte ARP pair and a
+  single 74-byte ping and its reply.
+- **Any transport above ICMP** — TCP, UDP, DHCP, DNS, and sockets are not
+  implemented; only ARP, IPv4, and ICMP echo exist.
 - **Real-network reachability** — only QEMU's synthetic SLIRP gateway (10.0.2.2)
-  is proven; nothing has traversed a physical network.
+  is proven; nothing has traversed a physical network, and pinging a host *beyond*
+  SLIRP (which may rewrite the ICMP id) is untested.
 
 Per project policy each item above is marked UNVERIFIED / deferred rather than
-assumed. G-F Part A's requirement — *the kernel can bring up a NIC and complete a
-real Ethernet/ARP exchange, proven against emulated hardware and an independent
-capture of the wire* — IS met and verified in QEMU; the boundary above is what
-"verified in QEMU" specifically does and does not cover.
+assumed. G-F's requirement — *the kernel can bring up a NIC and complete a real
+Ethernet/ARP exchange (Part A) and a real IPv4/ICMP echo round trip (Part B),
+proven against emulated hardware and an independent capture of the wire* — IS met
+and verified in QEMU; the boundary above is what "verified in QEMU" specifically
+does and does not cover.
 
 ## Alternatives considered
 - **Intel e1000 as the first NIC:** rejected for Part A — its registers and RX/TX

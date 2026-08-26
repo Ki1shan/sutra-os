@@ -17,8 +17,10 @@
  * nm-clean discipline (no implicit memcpy/memset/memmove/memcmp), the same rule
  * fat_copy/ipc_copy/vfs_copy follow.
  *
- * IPv4 + ICMP live in the same file once G-F Part B lands; Part A is Ethernet +
- * ARP, which is what proves the NIC can transmit and receive at all.
+ * IPv4 + ICMP live in the same file (G-F Part B); Part A was Ethernet + ARP,
+ * which proves the NIC can transmit and receive at all. Part B adds the IPv4
+ * header, the ICMP echo request/reply, and the RFC 1071 internet checksum they
+ * share — all still pure, host-tested logic on caller-provided buffers.
  */
 
 #ifndef BUDDY_NET_H
@@ -175,6 +177,127 @@ static inline int net_parse_arp_reply(const uint8_t *frame, uint32_t len,
     if (net_rd16be(a + 6) != ARP_OP_REPLY)   { return 0; }
     if (net_rd32be(a + 14) != want_ip)       { return 0; }  /* sender protocol addr */
     net_mac_copy(out_mac, a + 8);                            /* sender hardware addr */
+    return 1;
+}
+
+/* ---- internet checksum (RFC 1071) ----------------------------------------- */
+/*
+ * The 16-bit one's-complement of the one's-complement sum of `len` bytes, taken
+ * as big-endian 16-bit words (an odd trailing byte is the high byte of a final
+ * word whose low byte is zero). Endianness-consistent: computed over big-endian
+ * words and stored big-endian, it validates to 0 when re-summed over a frame
+ * whose checksum field is already in place — so net_checksum(hdr, len) == 0 is
+ * the "checksum valid" test, and net_checksum(hdr_with_field_zeroed, len) is the
+ * value to store. ICMP checksums the whole message; IPv4 checksums only its
+ * 20-byte header (no pseudo-header — that is a TCP/UDP concern, out of scope).
+ */
+static inline uint16_t net_checksum(const uint8_t *data, uint32_t len)
+{
+    uint32_t sum = 0;
+    uint32_t i = 0;
+    for (; i + 1u < len; i += 2u) {
+        sum += ((uint32_t)data[i] << 8) | (uint32_t)data[i + 1];
+    }
+    if (i < len) {                       /* odd trailing byte */
+        sum += (uint32_t)data[i] << 8;
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return (uint16_t)(~sum & 0xFFFFu);
+}
+
+/* ---- IPv4 ----------------------------------------------------------------- */
+#define IPV4_HDR_LEN     20u
+#define IPV4_VERSION_IHL 0x45u   /* version 4, IHL 5 => 20-byte header, no options */
+#define IPV4_PROTO_ICMP  1u
+#define IPV4_DEFAULT_TTL 64u
+
+/*
+ * Build a 20-byte IPv4 header (no options) at `p` for a `payload_len`-byte
+ * payload of protocol `proto`, and fill in its header checksum. The caller
+ * places the payload at p + IPV4_HDR_LEN (before or after — the IPv4 checksum
+ * covers only the header). `ident` is the IP identification field.
+ */
+static inline void net_build_ipv4_header(uint8_t *p, uint32_t src_ip, uint32_t dst_ip,
+                                         uint8_t proto, uint16_t payload_len, uint16_t ident)
+{
+    p[0] = IPV4_VERSION_IHL;
+    p[1] = 0x00;                                     /* DSCP/ECN */
+    net_wr16be(p + 2, (uint16_t)(IPV4_HDR_LEN + payload_len)); /* total length */
+    net_wr16be(p + 4, ident);
+    net_wr16be(p + 6, 0x0000);                       /* flags + fragment offset */
+    p[8] = (uint8_t)IPV4_DEFAULT_TTL;
+    p[9] = proto;
+    net_wr16be(p + 10, 0x0000);                      /* checksum field: zero to compute */
+    net_wr32be(p + 12, src_ip);
+    net_wr32be(p + 16, dst_ip);
+    net_wr16be(p + 10, net_checksum(p, IPV4_HDR_LEN));
+}
+
+/*
+ * Validate a received IPv4 header at `p` (of at least `len` bytes available):
+ * version 4 / IHL 5, protocol == want_proto, a correct header checksum, and
+ * source/destination addresses == want_src/want_dst. On success returns 1 and
+ * sets *payload_off (== IPV4_HDR_LEN) and *payload_len (from the total-length
+ * field, bounded by `len`). Returns 0 otherwise — no partial output writes.
+ */
+static inline int net_parse_ipv4(const uint8_t *p, uint32_t len, uint8_t want_proto,
+                                 uint32_t want_src, uint32_t want_dst,
+                                 uint32_t *payload_off, uint32_t *payload_len)
+{
+    if (len < IPV4_HDR_LEN)                { return 0; }
+    if (p[0] != IPV4_VERSION_IHL)          { return 0; }  /* v4, IHL5, no options */
+    if (p[9] != want_proto)                { return 0; }
+    if (net_checksum(p, IPV4_HDR_LEN) != 0){ return 0; }  /* header checksum invalid */
+    if (net_rd32be(p + 12) != want_src)    { return 0; }
+    if (net_rd32be(p + 16) != want_dst)    { return 0; }
+    uint16_t total = net_rd16be(p + 2);
+    if (total < IPV4_HDR_LEN || (uint32_t)total > len) {
+        return 0;
+    }
+    *payload_off = IPV4_HDR_LEN;
+    *payload_len = (uint32_t)total - IPV4_HDR_LEN;
+    return 1;
+}
+
+/* ---- ICMP (echo) ---------------------------------------------------------- */
+#define ICMP_HDR_LEN           8u
+#define ICMP_TYPE_ECHO_REPLY   0u
+#define ICMP_TYPE_ECHO_REQUEST 8u
+#define ICMP_CODE_ECHO         0u
+
+/*
+ * Fill in an ICMP echo header (type/code/id/seq) at `p` and its checksum. The
+ * `data_len` payload bytes must ALREADY be in place at p + ICMP_HDR_LEN, because
+ * the ICMP checksum covers the whole message (header + data). Use
+ * ICMP_TYPE_ECHO_REQUEST to ping.
+ */
+static inline void net_build_icmp_echo(uint8_t *p, uint8_t type, uint16_t ident,
+                                       uint16_t seq, uint16_t data_len)
+{
+    p[0] = type;
+    p[1] = (uint8_t)ICMP_CODE_ECHO;
+    net_wr16be(p + 2, 0x0000);                       /* checksum field: zero to compute */
+    net_wr16be(p + 4, ident);
+    net_wr16be(p + 6, seq);
+    net_wr16be(p + 2, net_checksum(p, (uint32_t)ICMP_HDR_LEN + data_len));
+}
+
+/*
+ * Validate an ICMP echo REPLY of total length `len` (header + data) at `p`: type
+ * 0 / code 0, a correct checksum over the whole message, and matching identifier
+ * and sequence. Returns 1, else 0.
+ */
+static inline int net_parse_icmp_echo_reply(const uint8_t *p, uint32_t len,
+                                            uint16_t want_ident, uint16_t want_seq)
+{
+    if (len < ICMP_HDR_LEN)                  { return 0; }
+    if (p[0] != ICMP_TYPE_ECHO_REPLY)        { return 0; }
+    if (p[1] != ICMP_CODE_ECHO)              { return 0; }
+    if (net_checksum(p, len) != 0)           { return 0; }  /* checksum invalid */
+    if (net_rd16be(p + 4) != want_ident)     { return 0; }
+    if (net_rd16be(p + 6) != want_seq)       { return 0; }
     return 1;
 }
 

@@ -762,6 +762,14 @@ static void storage_selftest(void)
  * before returning, so the buffer is free to be overwritten by the RX poll. */
 static uint8_t net_frame_buf[1600];
 
+/* G-F Part B ICMP echo parameters: a fixed 32-byte payload and a recognizable
+ * identifier/sequence. The SLIRP gateway (10.0.2.2) answers echo requests to
+ * itself locally, echoing id/seq/payload verbatim, so the strict id/seq/payload
+ * checks in net_selftest() are exact, not best-effort. */
+#define NET_ICMP_DATA_LEN 32u
+#define NET_ICMP_IDENT    0xB0DDu
+#define NET_ICMP_SEQ      1u
+
 /* Two lowercase hex nibbles for one byte (no printf in this freestanding kernel;
  * serial.h offers hex64/dec64 but not a byte, and a MAC reads best byte-by-byte). */
 static void serial_write_hex8(uint8_t v)
@@ -785,7 +793,7 @@ static void net_print_mac(const uint8_t mac[6])
 }
 
 /*
- * v0.5 G-F networking self-test (Ethernet + ARP — Part A).
+ * v0.5 G-F networking self-test (Ethernet + ARP + IPv4/ICMP echo — Parts A & B).
  *
  * Runs in the same interrupts-masked boot window as storage_selftest() and for
  * the same reason: the RTL8139 driver is fully polled (rule 5, mirroring the ATA
@@ -796,16 +804,22 @@ static void net_print_mac(const uint8_t mac[6])
  * 5x#PF / 2xsyscall / 0-other fault profile untouched.
  *
  * With `-netdev user -device rtl8139` attached it proves the NIC can transmit and
- * receive against QEMU's SLIRP gateway: read the card's MAC, broadcast an ARP
- * "who-has 10.0.2.2" from 10.0.2.15, then poll the RX ring (bounded) for the
- * gateway's reply and parse it. The gateway MAC is LEARNED from the reply, never
- * hardcoded. An independent pcap of the virtual wire (tests/integration/
- * net_test.py) cross-checks that a real ARP request left the guest and a real
- * reply came back — evidence the kernel cannot fake.
+ * receive against QEMU's SLIRP gateway in two stages:
+ *   Part A (Ethernet + ARP): read the card's MAC, broadcast an ARP "who-has
+ *     10.0.2.2" from 10.0.2.15, poll the RX ring (bounded) for the gateway's
+ *     reply and parse it. The gateway MAC is LEARNED from the reply, never
+ *     hardcoded.
+ *   Part B (IPv4 + ICMP echo): send an ICMP echo request (a real ping) to
+ *     10.0.2.2 addressed to the learned gateway MAC, poll for the echo reply, and
+ *     validate every layer — the IPv4 header checksum, the ICMP checksum, the
+ *     identifier and sequence, and that the payload came back byte-for-byte.
+ * An independent pcap of the virtual wire (tests/integration/net_test.py) cross-
+ * checks that a real ARP request and a real ICMP echo request left the guest and
+ * that real replies came back — evidence the kernel cannot fake.
  */
 static void net_selftest(void)
 {
-    serial_write("\n[net] ===== v0.5 G-F networking self-test (Ethernet + ARP) =====\n");
+    serial_write("\n[net] ===== v0.5 G-F networking self-test (Ethernet + ARP + ICMP echo) =====\n");
 
     int rc = rtl8139_init();
     if (rc == -1) {
@@ -864,6 +878,89 @@ static void net_selftest(void)
     serial_write("[net] RX ARP reply: 10.0.2.2 is-at ");
     net_print_mac(gw_mac);
     serial_write("\n");
+
+    /*
+     * ---- Part B: IPv4 + ICMP echo (ping the SLIRP gateway) ------------------
+     * Build one Ethernet(->gateway) / IPv4(us->gateway) / ICMP echo-request frame
+     * carrying a fixed 32-byte payload, transmit it, then poll (bounded) for the
+     * gateway's echo reply. Every layer of the reply is validated: the ethertype,
+     * the IPv4 header (version/IHL, protocol, header checksum, src==gateway,
+     * dst==us) via net_parse_ipv4, and the ICMP message (type 0, code 0, whole-
+     * message checksum, matching id/seq) via net_parse_icmp_echo_reply — and then
+     * the echoed payload is compared byte-for-byte against what was sent. Non-
+     * matching frames still sitting in the ring are consumed and skipped.
+     */
+    static uint8_t icmp_sent_payload[NET_ICMP_DATA_LEN];
+    for (unsigned i = 0; i < NET_ICMP_DATA_LEN; i++) {
+        icmp_sent_payload[i] = (uint8_t)(0x40u + i);   /* '@','A',...: deterministic, echoable */
+    }
+
+    uint8_t *ip   = net_frame_buf + ETH_HDR_LEN;
+    uint8_t *icmp = ip + IPV4_HDR_LEN;
+    for (unsigned i = 0; i < NET_ICMP_DATA_LEN; i++) {
+        icmp[ICMP_HDR_LEN + i] = icmp_sent_payload[i];      /* payload must precede checksum */
+    }
+    net_build_icmp_echo(icmp, (uint8_t)ICMP_TYPE_ECHO_REQUEST,
+                        (uint16_t)NET_ICMP_IDENT, (uint16_t)NET_ICMP_SEQ, NET_ICMP_DATA_LEN);
+    net_build_ipv4_header(ip, NET_IP_GUEST, NET_IP_GATEWAY, (uint8_t)IPV4_PROTO_ICMP,
+                          (uint16_t)(ICMP_HDR_LEN + NET_ICMP_DATA_LEN), (uint16_t)NET_ICMP_IDENT);
+    net_build_eth_header(net_frame_buf, gw_mac, mac, (uint16_t)ETHERTYPE_IPV4);
+    uint32_t ping_len = ETH_HDR_LEN + IPV4_HDR_LEN + ICMP_HDR_LEN + NET_ICMP_DATA_LEN;
+
+    serial_write("[net] TX ICMP echo request: ping 10.0.2.2 (id=0xb0dd seq=1, ");
+    serial_write_dec64(NET_ICMP_DATA_LEN);
+    serial_write("-byte payload)\n");
+    if (rtl8139_transmit(net_frame_buf, (uint16_t)ping_len) != 0) {
+        serial_write("[net] FAIL: ICMP echo request transmit did not complete (TOK timeout)\n");
+        serial_write("[net] ===== end G-F self-test (ICMP TX failed) =====\n");
+        return;
+    }
+
+    int got_pong = 0;
+    uint16_t pong_paylen = 0;
+    for (uint32_t attempt = 0; attempt < 2000000u && !got_pong; attempt++) {
+        uint16_t rx_len = 0;
+        if (rtl8139_poll_receive(net_frame_buf, (uint16_t)sizeof(net_frame_buf), &rx_len) != 1) {
+            continue;
+        }
+        if (rx_len < ETH_HDR_LEN || net_eth_ethertype(net_frame_buf) != ETHERTYPE_IPV4) {
+            continue;   /* not an IPv4 frame (e.g. a stray ARP) — skip */
+        }
+        uint32_t off = 0, plen = 0;
+        if (!net_parse_ipv4(net_frame_buf + ETH_HDR_LEN, (uint32_t)rx_len - ETH_HDR_LEN,
+                            (uint8_t)IPV4_PROTO_ICMP, NET_IP_GATEWAY, NET_IP_GUEST, &off, &plen)) {
+            continue;   /* not ICMP from the gateway to us, or bad IPv4 checksum */
+        }
+        uint8_t *rmsg = net_frame_buf + ETH_HDR_LEN + off;
+        if (!net_parse_icmp_echo_reply(rmsg, plen, (uint16_t)NET_ICMP_IDENT, (uint16_t)NET_ICMP_SEQ)) {
+            continue;   /* not our echo reply, or bad ICMP checksum/id/seq */
+        }
+        /* Every header validated — now confirm the payload echoed back intact. */
+        int echoed_intact = (plen == (uint32_t)ICMP_HDR_LEN + NET_ICMP_DATA_LEN);
+        for (unsigned i = 0; echoed_intact && i < NET_ICMP_DATA_LEN; i++) {
+            if (rmsg[ICMP_HDR_LEN + i] != icmp_sent_payload[i]) {
+                echoed_intact = 0;
+            }
+        }
+        if (!echoed_intact) {
+            serial_write("[net] FAIL: ICMP echo reply payload did not match the request\n");
+            serial_write("[net] ===== end G-F self-test (payload mismatch) =====\n");
+            return;
+        }
+        pong_paylen = (uint16_t)(plen - ICMP_HDR_LEN);
+        got_pong = 1;
+    }
+
+    if (!got_pong) {
+        serial_write("[net] FAIL: no ICMP echo reply from 10.0.2.2 within the poll budget\n");
+        serial_write("[net] ===== end G-F self-test (no ICMP reply) =====\n");
+        return;
+    }
+
+    serial_write("[net] RX ICMP echo reply: 10.0.2.2 id=0xb0dd seq=1 (");
+    serial_write_dec64(pong_paylen);
+    serial_write("-byte payload echoed intact)\n");
+
     serial_write("[net] v0.5 G-F networking self-test: PASS\n");
     serial_write("[net] ===== end G-F networking self-test =====\n");
 }

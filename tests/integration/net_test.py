@@ -3,8 +3,8 @@
 v0.5 G-F — RTL8139 networking integration test (QEMU, `-netdev user` / SLIRP).
 
 This is the QEMU-side acceptance gate for the network stack (Part A: Ethernet +
-ARP). It attaches an RTL8139 on QEMU's user-mode (SLIRP) backend and taps the
-virtual wire with a packet capture:
+ARP; Part B: IPv4 + ICMP echo). It attaches an RTL8139 on QEMU's user-mode
+(SLIRP) backend and taps the virtual wire with a packet capture:
 
     -netdev user,id=n0 -device rtl8139,netdev=n0
     -object filter-dump,id=dump0,netdev=n0,file=/tmp/net.pcap
@@ -13,18 +13,25 @@ Attaching an explicit `-device rtl8139` also suppresses QEMU's default e1000, so
 the guest sees exactly one NIC and it is the 10EC:8139 the driver binds. The
 kernel's polled net_selftest() then reads the card MAC, broadcasts an ARP
 "who-has 10.0.2.2" from 10.0.2.15, polls the RX ring for the SLIRP gateway's
-reply, and parses it (learning the gateway MAC — never hardcoding it).
+reply and parses it (learning the gateway MAC — never hardcoding it), and then
+sends an ICMP echo request (a real ping) to 10.0.2.2 and parses the echo reply.
 
 The harness then verifies, from the OUTSIDE, things the kernel cannot fake:
 
   1. Serial: the kernel found the card, printed a MAC, transmitted the ARP
-     request, and parsed a reply from 10.0.2.2 — ending in PASS.
-  2. PCAP (independent capture of the actual wire): a real ARP *request*
-     (ethertype 0x0806, opcode 1, target IP 10.0.2.2) left the guest with a
-     source MAC equal to the MAC the kernel printed; and a real ARP *reply*
-     (opcode 2, sender IP 10.0.2.2) came back whose sender MAC equals the
-     gateway MAC the kernel printed. This ties every serial claim to bytes that
-     were physically on the virtual wire.
+     request, parsed a reply from 10.0.2.2, then transmitted an ICMP echo
+     request and parsed a matching echo reply with the payload echoed intact —
+     ending in PASS.
+  2. PCAP (independent capture of the actual wire):
+       - a real ARP *request* (opcode 1, target IP 10.0.2.2) left the guest with
+         a source MAC equal to the MAC the kernel printed; and a real ARP *reply*
+         (opcode 2, sender IP 10.0.2.2) came back whose sender MAC equals the
+         gateway MAC the kernel printed;
+       - a real ICMP *echo request* (type 8, dst 10.0.2.2) left the guest with a
+         source MAC equal to the kernel MAC and IP source 10.0.2.15; and a real
+         ICMP *echo reply* (type 0, src 10.0.2.2) came back to 10.0.2.15 with the
+         same identifier/sequence and a payload byte-for-byte equal to the
+         request's. This ties every serial claim to bytes physically on the wire.
   3. The networking phase introduced no CPU faults and the boot proceeded past
      it cleanly (the `-d int` trace shows the unchanged 5x#PF / 2xsyscall
      profile and zero #GP/#UD/#DF, and the boot reached the later `[kbd] READY`).
@@ -50,8 +57,12 @@ INT_LOG    = "/tmp/qemu_net_int.log"
 PCAP       = "/tmp/net.pcap"
 
 ETHERTYPE_ARP = 0x0806
+ETHERTYPE_IPV4 = 0x0800
 ARP_OP_REQUEST = 1
 ARP_OP_REPLY   = 2
+IPPROTO_ICMP   = 1
+ICMP_TYPE_ECHO_REQUEST = 8
+ICMP_TYPE_ECHO_REPLY   = 0
 GATEWAY_IP = bytes([10, 0, 2, 2])     # SLIRP gateway alias
 GUEST_IP   = bytes([10, 0, 2, 15])    # our static address
 
@@ -148,6 +159,37 @@ def classify_arp(frame):
     return None
 
 
+def classify_icmp(frame):
+    """For an IPv4/ICMP-echo Ethernet frame return a dict with the fields needed
+    to tie it to the kernel's claims, else None. Uses the IPv4 total-length field
+    (authoritative) to bound the ICMP payload, so trailing Ethernet padding on a
+    short frame is not mistaken for payload."""
+    if len(frame) < 14 + 20 + 8:
+        return None
+    if struct.unpack_from(">H", frame, 12)[0] != ETHERTYPE_IPV4:
+        return None
+    ihl = (frame[14] & 0x0F) * 4
+    if frame[14] >> 4 != 4 or ihl < 20:
+        return None
+    if frame[14 + 9] != IPPROTO_ICMP:
+        return None
+    total_len = struct.unpack_from(">H", frame, 14 + 2)[0]
+    if total_len < ihl or 14 + total_len > len(frame):
+        return None
+    src_ip = frame[14 + 12:14 + 16]
+    dst_ip = frame[14 + 16:14 + 20]
+    icmp = frame[14 + ihl:14 + total_len]
+    if len(icmp) < 8:
+        return None
+    itype, icode = icmp[0], icmp[1]
+    ident, seq = struct.unpack_from(">HH", icmp, 4)
+    return {
+        "type": itype, "code": icode, "ident": ident, "seq": seq,
+        "src_ip": src_ip, "dst_ip": dst_ip, "eth_src": frame[6:12],
+        "payload": bytes(icmp[8:]),
+    }
+
+
 def main():
     if not os.path.exists(ISO):
         return fail("ISO not found at %s — run `make iso CC=gcc LD=gcc` first" % ISO)
@@ -217,6 +259,15 @@ def main():
         kernel_gw_mac = parse_mac(r.group(1))
         print("[harness] kernel learned gateway 10.0.2.2 is-at %s" % r.group(1))
 
+    if "[net] TX ICMP echo request: ping 10.0.2.2" not in serial:
+        ok = fail("kernel did not report transmitting the ICMP echo request") == 0
+    if re.search(r"\[net\] RX ICMP echo reply: 10\.0\.2\.2 id=0xb0dd seq=1 "
+                 r"\(\d+-byte payload echoed intact\)", serial):
+        print("[harness] kernel received an ICMP echo reply from 10.0.2.2 "
+              "(id/seq matched, payload echoed intact)")
+    else:
+        ok = fail("kernel did not report a valid ICMP echo reply from 10.0.2.2") == 0
+
     if "[net] v0.5 G-F networking self-test: PASS" not in serial:
         ok = fail("kernel networking self-test did not report PASS") == 0
 
@@ -258,6 +309,47 @@ def main():
             print("[harness] pcap: 10.0.2.2 really replied is-at %s "
                   "(matches kernel-learned gateway MAC)" % rep_src_mac.hex(":"))
 
+    # ICMP echo request/reply, tied to the kernel MAC and to each other's payload.
+    icmps = [c for c in (classify_icmp(fr) for fr in frames) if c is not None]
+
+    echo_req = next((c for c in icmps
+                     if c["type"] == ICMP_TYPE_ECHO_REQUEST and c["dst_ip"] == GATEWAY_IP), None)
+    if echo_req is None:
+        ok = fail("no ICMP *echo request* to 10.0.2.2 found in the capture") == 0
+    elif echo_req["eth_src"] != kernel_mac:
+        ok = fail("captured ICMP echo request source MAC %s != kernel-printed MAC %s"
+                  % (echo_req["eth_src"].hex(":"), kernel_mac.hex(":"))) == 0
+    elif echo_req["src_ip"] != GUEST_IP:
+        ok = fail("captured ICMP echo request source IP %s != 10.0.2.15"
+                  % ".".join(map(str, echo_req["src_ip"]))) == 0
+    else:
+        print("[harness] pcap: guest %s really sent an ICMP echo request to 10.0.2.2 "
+              "(id=0x%04x seq=%d, %d-byte payload)"
+              % (echo_req["eth_src"].hex(":"), echo_req["ident"],
+                 echo_req["seq"], len(echo_req["payload"])))
+
+    echo_rep = next((c for c in icmps
+                     if c["type"] == ICMP_TYPE_ECHO_REPLY and c["src_ip"] == GATEWAY_IP), None)
+    if echo_rep is None:
+        ok = fail("no ICMP *echo reply* from 10.0.2.2 found in the capture") == 0
+    elif echo_rep["dst_ip"] != GUEST_IP:
+        ok = fail("captured ICMP echo reply destination IP %s != 10.0.2.15"
+                  % ".".join(map(str, echo_rep["dst_ip"]))) == 0
+    elif kernel_gw_mac is not None and echo_rep["eth_src"] != kernel_gw_mac:
+        ok = fail("captured ICMP echo reply source MAC %s != kernel-learned gateway MAC %s"
+                  % (echo_rep["eth_src"].hex(":"), kernel_gw_mac.hex(":"))) == 0
+    elif echo_req is not None and (echo_rep["ident"] != echo_req["ident"]
+                                   or echo_rep["seq"] != echo_req["seq"]):
+        ok = fail("ICMP echo reply id/seq (0x%04x/%d) != request id/seq (0x%04x/%d)"
+                  % (echo_rep["ident"], echo_rep["seq"],
+                     echo_req["ident"], echo_req["seq"])) == 0
+    elif echo_req is not None and echo_rep["payload"] != echo_req["payload"]:
+        ok = fail("ICMP echo reply payload does not match the request payload") == 0
+    else:
+        print("[harness] pcap: 10.0.2.2 really replied to the ping "
+              "(id=0x%04x seq=%d, payload echoed back byte-for-byte)"
+              % (echo_rep["ident"], echo_rep["seq"]))
+
     # ---- 3. Fault trace: polled NIC adds no faults; chain intact ----
     def vcount(vec):
         return len(re.findall(r"v=%s" % vec, intlog))
@@ -272,7 +364,7 @@ def main():
         print("[harness] -d int trace: 5x#PF, 2xsyscall, 0x#GP/#UD/#DF — net added no faults")
 
     if ok:
-        print("PASS: RTL8139 ARP request/reply round-trip verified end-to-end in QEMU "
+        print("PASS: RTL8139 ARP + ICMP-echo round-trips verified end-to-end in QEMU "
               "(serial + independent pcap)")
         return 0
     return 1
