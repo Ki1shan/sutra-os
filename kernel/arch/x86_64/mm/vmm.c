@@ -43,6 +43,67 @@ static inline void invlpg(uint64_t va)
     __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
 }
 
+/* ---- v0.4 F-F: NX enable (EFER.NXE) ------------------------------------ */
+#define IA32_EFER_MSR 0xC0000080U
+#define IA32_EFER_NXE (1ULL << 11)
+
+static inline uint64_t read_msr(uint32_t msr)
+{
+    uint32_t lo, hi;
+    __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void write_msr(uint32_t msr, uint64_t value)
+{
+    __asm__ volatile ("wrmsr"
+                      : : "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)));
+}
+
+/* True iff the CPU advertises the NX/XD bit (CPUID.80000001h:EDX[20]). Every
+ * x86_64 part — and QEMU's TCG core — sets it, but probe rather than assume:
+ * writing EFER.NXE on a part without NX would #GP, and F-F must not fault at
+ * boot on hypothetical hardware. */
+static int cpu_supports_nx(void)
+{
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile ("cpuid"
+                      : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                      : "a"(0x80000000U));
+    if (eax < 0x80000001U) {
+        return 0; /* extended leaf 0x80000001 not available */
+    }
+    __asm__ volatile ("cpuid"
+                      : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                      : "a"(0x80000001U));
+    return (edx >> 20) & 1U;
+}
+
+void vmm_enable_nx(void)
+{
+    if (!cpu_supports_nx()) {
+        serial_write("[vmm] NX not supported by CPUID — EFER.NXE left clear "
+                     "(W^X exec-protection will be inert)\n");
+        return;
+    }
+
+    uint64_t efer = read_msr(IA32_EFER_MSR);
+    serial_write("[vmm] EFER before NX-enable = ");
+    serial_write_hex64(efer);
+    if (efer & IA32_EFER_NXE) {
+        serial_write(" (NXE already set)\n");
+        return;
+    }
+
+    write_msr(IA32_EFER_MSR, efer | IA32_EFER_NXE);
+    uint64_t after = read_msr(IA32_EFER_MSR);
+    serial_write(", after = ");
+    serial_write_hex64(after);
+    serial_write((after & IA32_EFER_NXE)
+                 ? " (NXE enabled — PTE bit 63 is now live)\n"
+                 : " (FAILED to set NXE)\n");
+}
+
 /*
  * Zero a freshly-allocated 4 KiB frame (a new page table, or a demand page).
  * The PMM does not zero frames on allocation, so we must — a page table with
@@ -117,6 +178,11 @@ void vmm_init(void)
     serial_write(", HHDM alias=");
     serial_write_hex64((uint64_t)(uintptr_t)g_pml4_virt);
     serial_write("\n");
+
+    /* v0.4 F-F: turn on NX enforcement before any NX mapping is authored. Safe
+     * here because every entry Limine set up has bit 63 clear, so this changes
+     * the executability of nothing currently mapped. */
+    vmm_enable_nx();
 }
 
 int vmm_map(uint64_t virt, uint64_t phys, uint64_t flags)
@@ -159,6 +225,33 @@ int vmm_unmap(uint64_t virt)
     return 1;
 }
 
+/*
+ * v0.4 F-F: re-permission an already-mapped page in place (W^X support). Same
+ * non-creating walk as vmm_unmap(); rewrites only the leaf's flags, preserving
+ * the physical frame it already points at. Returns 0 (walk failed / not present)
+ * without touching anything, so a caller can distinguish "re-protected" from
+ * "there was nothing mapped to protect".
+ */
+int vmm_protect(uint64_t virt, uint64_t flags)
+{
+    uint64_t *pdpt = next_table(g_pml4_virt, vmm_pml4_index(virt), 0, 0);
+    if (pdpt == NULL) return 0;
+    uint64_t *pd = next_table(pdpt, vmm_pdpt_index(virt), 0, 0);
+    if (pd == NULL) return 0;
+    uint64_t *pt = next_table(pd, vmm_pd_index(virt), 0, 0);
+    if (pt == NULL) return 0;
+
+    uint64_t idx = vmm_pt_index(virt);
+    uint64_t entry = pt[idx];
+    if (!(entry & VMM_PRESENT)) {
+        return 0; /* nothing mapped here to re-permission */
+    }
+
+    pt[idx] = vmm_make_entry(vmm_entry_phys(entry), flags | VMM_PRESENT);
+    invlpg(virt);
+    return 1;
+}
+
 uint64_t vmm_translate(uint64_t virt)
 {
     uint64_t *pdpt = next_table(g_pml4_virt, vmm_pml4_index(virt), 0, 0);
@@ -193,24 +286,51 @@ static uint64_t leaf_entry(uint64_t va)
     return pt[vmm_pt_index(va)];
 }
 
-int vmm_range_user_accessible(uint64_t va, uint64_t len)
+/*
+ * Shared core of the ring-3 range guards: is EVERY 4 KiB page touched by
+ * [va, va+len) a leaf that satisfies `required`? Uses the pure user_range_pages()
+ * span math (host-tested) for the loop bounds and the pure vmm_leaf_ok()
+ * predicate (host-tested) for the per-page decision — this function is only the
+ * QEMU-proven table walk that connects them.
+ *
+ * Concurrency note (F-F scope): validate-then-copy is not atomic. That is
+ * sound here because every user-copy in F-F runs in the single-shot,
+ * interrupts-masked excursion window (no other context can remap a page between
+ * this check and the caller's copy). A preemptive/SMP world will need
+ * per-access fault trapping instead — deferred with the rest of the reentrant
+ * syscall path.
+ */
+static int range_all_leaves_ok(uint64_t va, uint64_t len, uint64_t required)
 {
     uint64_t first, last;
     int r = user_range_pages(va, len, &first, &last);
-    if (r == 0) return 1; /* empty range: vacuously accessible (checks nothing) */
+    if (r == 0) return 1; /* empty range: vacuously ok (checks nothing) */
     if (r < 0)  return 0; /* address-space wrap: never wholly valid */
 
     for (uint64_t page = first; ; page += VMM_PAGE_SIZE) {
-        uint64_t e = leaf_entry(page);
-        /* Must be BOTH present and user. A present-but-supervisor page (the
-         * kernel image, HHDM, Limine identity map) fails here — that is the
-         * whole point: a ring-3 pointer may only name ring-3 memory. */
-        if (!((e & VMM_PRESENT) && (e & VMM_USER))) {
+        /* leaf_entry() yields 0 for an absent/huge page, which satisfies no
+         * non-zero mask — so unmapped, huge, and supervisor pages all fail. */
+        if (!vmm_leaf_ok(leaf_entry(page), required)) {
             return 0;
         }
         if (page == last) break;
     }
     return 1;
+}
+
+int vmm_range_user_accessible(uint64_t va, uint64_t len)
+{
+    /* PRESENT|USER: a present-but-supervisor page (the kernel image, HHDM,
+     * Limine identity map) fails here — the whole point: a ring-3 pointer may
+     * only name ring-3 memory. */
+    return range_all_leaves_ok(va, len, VMM_PRESENT | VMM_USER);
+}
+
+int vmm_range_user_writable(uint64_t va, uint64_t len)
+{
+    /* PRESENT|USER|WRITE: additionally rejects a read-only user page, so
+     * copy_to_user() cannot write through a W^X-sealed (read-only) page. */
+    return range_all_leaves_ok(va, len, VMM_PRESENT | VMM_USER | VMM_WRITE);
 }
 
 int vmm_service_page_fault(uint64_t fault_addr, uint64_t error_code)

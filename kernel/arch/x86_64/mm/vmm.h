@@ -18,8 +18,10 @@
  *     that hits one reports "not mapped" rather than misreading a 2 MiB
  *     page frame as a sub-table pointer. Huge-page-aware walking is future
  *     work; F-B only ever maps/translates/unmaps VMM-owned 4 KiB regions.
- *   - NX is not used (EFER.NXE state not asserted here); flags stay within
- *     the low 12 descriptor bits.
+ *   - v0.4 F-F: NX is now used. vmm_enable_nx() sets EFER.NXE at init so PTE
+ *     bit 63 (VMM_NX) becomes live, and vmm_make_entry() carries it. Every
+ *     mapping Limine authored has bit 63 clear, so enabling NXE only affects
+ *     pages this VMM explicitly marks NX — nothing that was already running.
  *
  * As with the GDT encoders, the pure address-math and PTE-format helpers
  * below are host-tested (tests/kernel/test_vmm.c). The parts that walk real
@@ -37,6 +39,10 @@
 #define VMM_WRITE   (1ULL << 1)
 #define VMM_USER    (1ULL << 2)
 #define VMM_HUGE    (1ULL << 7) /* PS: this entry maps a large page, not a table */
+#define VMM_NX      (1ULL << 63) /* No-eXecute (v0.4 F-F): needs EFER.NXE — set by
+                                  * vmm_enable_nx(). Lives in bit 63, ABOVE the
+                                  * low-12 flag field, so it is masked/carried
+                                  * separately from the other flags. */
 
 #define VMM_PAGE_SIZE 4096ULL
 
@@ -58,10 +64,28 @@ static inline uint64_t vmm_page_offset(uint64_t va) { return va & 0xFFFULL; }
 /* Physical frame base held in a table/page entry. */
 static inline uint64_t vmm_entry_phys(uint64_t entry) { return entry & VMM_ADDR_MASK; }
 
-/* Compose an entry from a physical frame base + flag bits (low 12). */
+/* Compose an entry from a physical frame base + flag bits. The low 12 bits
+ * (PRESENT/WRITE/USER/PS/...) and the high NX bit (63) are both carried; every
+ * other bit of `flags` is dropped so a stray value cannot corrupt the [51:12]
+ * frame field. NX is masked separately because it sits above the low-12 field
+ * (a plain `flags & 0xFFF` — the pre-F-F form — would silently discard it). */
 static inline uint64_t vmm_make_entry(uint64_t phys, uint64_t flags)
 {
-    return (phys & VMM_ADDR_MASK) | (flags & 0xFFFULL);
+    return (phys & VMM_ADDR_MASK) | (flags & 0xFFFULL) | (flags & VMM_NX);
+}
+
+/*
+ * v0.4 F-F: does a leaf entry satisfy ALL bits in `required`? The pure predicate
+ * behind the ring-3 pointer guards: a readable user page must have PRESENT|USER,
+ * a writable one PRESENT|USER|WRITE. An absent entry is 0 and satisfies no
+ * non-zero mask, so it is rejected. NX (bit 63) is deliberately NOT part of any
+ * read/write mask — it gates instruction fetch only, never data access. Split
+ * out here (rather than open-coded in vmm.c's walk) so it is host-testable in
+ * isolation, exactly like the index and page-span helpers.
+ */
+static inline int vmm_leaf_ok(uint64_t entry, uint64_t required)
+{
+    return (entry & required) == required;
 }
 
 /*
@@ -101,6 +125,14 @@ static inline int user_range_pages(uint64_t va, uint64_t len,
 /* Adopt the currently-active PML4 (from CR3), resolved through the HHDM. */
 void vmm_init(void);
 
+/*
+ * v0.4 F-F: enable EFER.NXE so PTE bit 63 (VMM_NX) is honoured by the CPU.
+ * Guarded by a CPUID NX-support probe (universally present on x86_64 / QEMU);
+ * if unsupported it logs and leaves NXE clear rather than taking a #GP. Called
+ * once by vmm_init(), before any NX mapping is authored. Idempotent.
+ */
+void vmm_enable_nx(void);
+
 /* Map / unmap / translate a single 4 KiB page in the active address space.
  *   vmm_map:       returns 1 on success, 0 if the PMM is exhausted.
  *   vmm_unmap:     returns 1 if a present mapping was cleared, else 0.
@@ -108,6 +140,14 @@ void vmm_init(void);
 int      vmm_map(uint64_t virt, uint64_t phys, uint64_t flags);
 int      vmm_unmap(uint64_t virt);
 uint64_t vmm_translate(uint64_t virt);
+
+/*
+ * v0.4 F-F: change the permission flags of an ALREADY-MAPPED 4 KiB page,
+ * preserving its physical frame. This is how W^X is applied: a page is mapped
+ * writable so the kernel can populate it, then re-protected read-only (+exec)
+ * before ring 3 ever runs it. Non-creating walk; returns 1 on success, 0 if the
+ * page is not currently mapped (nothing to re-permission). Re-flushes the TLB. */
+int      vmm_protect(uint64_t virt, uint64_t flags);
 
 /* Page-fault service hook, called by the vector-14 handler (idt.c). Returns
  * 1 if the fault was serviced (a mapping was installed; retry the faulting
@@ -123,10 +163,19 @@ int vmm_service_page_fault(uint64_t fault_addr, uint64_t error_code);
  * HHDM, or Limine's low identity map) is REJECTED, so a user pointer can never
  * trick the kernel into reading kernel memory. Returns 1 if the whole range is
  * user-accessible (and vacuously for len==0), 0 otherwise — an address-space
- * wrap, or any unmapped / huge / supervisor page in the span. Read-only intent
- * for F-D; a write-permission (VMM_WRITE) variant is deferred until a syscall
- * needs to write user memory. */
+ * wrap, or any unmapped / huge / supervisor page in the span. This is the READ
+ * guard (PRESENT|USER); vmm_range_user_writable() is the write-permission
+ * variant F-F adds for copy_to_user(). */
 int vmm_range_user_accessible(uint64_t va, uint64_t len);
+
+/*
+ * v0.4 F-F: like vmm_range_user_accessible(), but additionally requires WRITE
+ * on every page (PRESENT|USER|WRITE). This is the guard copy_to_user() uses
+ * before the kernel writes into a ring-3 buffer: a read-only user page (e.g. a
+ * W^X-sealed code page) is REJECTED, so the kernel cannot be tricked into
+ * defeating a page's own read-only protection on the caller's behalf. Returns
+ * 1 if the whole range is user-writable (vacuously for len==0), 0 otherwise. */
+int vmm_range_user_writable(uint64_t va, uint64_t len);
 
 /* Runtime acceptance check: exercises map/write/read/translate/unmap and a
  * real on-demand #PF recovery, emitting serial evidence. Runs once at boot,

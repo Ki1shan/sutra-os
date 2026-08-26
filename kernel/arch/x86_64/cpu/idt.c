@@ -233,10 +233,14 @@ DEFINE_EXC_HANDLER_ERR(13)
  * This is a root-cause evolution, not a weakening of the v0.3 behavior:
  * recovery is opt-in and entirely VMM-gated (vmm_service_page_fault() returns
  * 1 only for an address it has been explicitly armed to satisfy; every other
- * fault returns 0). Hand-written rather than macro-generated (unlike the
- * other 31 vectors) precisely because it is the only vector with real
- * dispatch logic — keeping it in the DEFINE_EXC_HANDLER_ERR list would hide
- * that. The signature matches what that macro would have produced, so
+ * fault returns 0). v0.4 F-F adds a SECOND opt-in path, equally gated: a
+ * ring-3 fault (PF_USER) during an active excursion is terminated rather than
+ * halted (see the body). A kernel-mode fault, or any fault outside those two
+ * explicitly-armed cases, still falls through to report_fault_and_halt() — as
+ * loud and fatal as it was in v0.3. Hand-written rather than macro-generated
+ * (unlike the other 31 vectors) precisely because it is the only vector with
+ * real dispatch logic — keeping it in the DEFINE_EXC_HANDLER_ERR list would
+ * hide that. The signature matches what that macro would have produced, so
  * exception_handler_14 still slots into exception_handlers[] unchanged.
  */
 __attribute__((interrupt))
@@ -250,6 +254,26 @@ static void exception_handler_14(struct interrupt_frame *frame, uint64_t error_c
         serial_write_hex64(cr2);
         serial_write(" — retrying faulting instruction\n");
         return; /* iretq: re-run the faulting instruction against the new mapping */
+    }
+
+    /*
+     * v0.4 F-F: a fault taken IN RING 3 (PF_USER set) during a controlled
+     * excursion is not fatal to the kernel. syscall_handle_user_fault() records
+     * and reports it and returns 1 (only while a ring-3 excursion is active);
+     * we then longjmp out of the excursion via ring3_terminate_from_fault(),
+     * which restores the kernel context ring3_enter() saved and returns into
+     * its caller. The faulting "process" is abandoned, the kernel survives, and
+     * the scheduler / other work continues — this is the core F-F guarantee: a
+     * bad userspace program cannot crash or halt the kernel.
+     *
+     * Everything else stays exactly as loud and fatal as before: a KERNEL-mode
+     * fault (PF_USER clear) is a real kernel bug and must not be swallowed, and
+     * a user-flagged fault with no excursion active (handler returns 0) also
+     * falls through. ring3_terminate_from_fault() does not return.
+     */
+    if ((error_code & PF_USER) &&
+        syscall_handle_user_fault(cr2, error_code, frame->ip)) {
+        ring3_terminate_from_fault();
     }
 
     report_fault_and_halt(14, frame, 1, error_code);

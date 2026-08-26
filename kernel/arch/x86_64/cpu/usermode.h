@@ -1,7 +1,7 @@
 /*
  * kernel/arch/x86_64/cpu/usermode.h
  *
- * v0.4 F-C -> F-D: the kernel/userspace boundary's execution half.
+ * v0.4 F-C -> F-D -> F-F: the kernel/userspace boundary's execution half.
  *
  * F-A gave us the DPL-3 user code/data descriptors and a TSS whose RSP0 the CPU
  * switches to on a ring 3 -> ring 0 crossing; F-B gave us a VMM that can author
@@ -74,5 +74,23 @@ void ring3_enter(uint64_t entry_va, uint64_t user_stack_top,
  * QEMU boot.
  */
 void usermode_selftest(void);
+
+/*
+ * Runtime acceptance self-test (F-F): the kernel/user separation boundary.
+ * Runs FOUR deliberately-illegal ring-3 payloads in sequence — a read of
+ * supervisor-only kernel memory, an instruction fetch from the NX user stack,
+ * a write to the W^X-sealed (read-only) user code page, and a write to
+ * supervisor-only kernel memory. Each must provoke a controlled #PF that the
+ * vector-14 handler classifies and contains (terminating the faulting
+ * "process" via ring3_terminate_from_fault) while the kernel keeps running —
+ * the core F-F guarantee that a bad userspace program cannot crash or halt the
+ * kernel. Asserts, for each, that the fault was taken, that CR2 is exactly the
+ * poked address, that the #PF error-code bits are the right kind (read/write/
+ * fetch, present-protection, user-mode), and that sys_exit was NOT reached.
+ * Emits serial evidence. Must run AFTER usermode_selftest() (same live syscall
+ * gate + W^X install path) and while interrupts are masked. Proven only by a
+ * real QEMU boot.
+ */
+void usermode_separation_selftest(void);
 
 #endif /* BUDDY_USERMODE_H */

@@ -34,6 +34,7 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/mm/memory.c \
              kernel/arch/x86_64/cpu/gdt.c \
              kernel/arch/x86_64/mm/vmm.c \
+             kernel/arch/x86_64/mm/uaccess.c \
              kernel/arch/x86_64/cpu/idt.c \
              kernel/arch/x86_64/cpu/usermode.c \
              kernel/arch/x86_64/cpu/syscall.c \

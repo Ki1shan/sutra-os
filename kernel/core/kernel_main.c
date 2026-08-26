@@ -344,6 +344,25 @@ void kernel_main(void)
     usermode_selftest();
 
     /*
+     * v0.4 F-F: the kernel/user separation boundary as a real security barrier.
+     * Runs immediately after usermode_selftest() and still inside the
+     * interrupts-masked window, using the SAME W^X install path and live DPL-3
+     * syscall gate. Where F-D proved a WELL-BEHAVED ring-3 program can call the
+     * kernel and exit, F-F proves a MALICIOUS one cannot harm it: four
+     * deliberately-illegal payloads (read supervisor-only kernel memory; execute
+     * the NX user stack; write the read-only W^X code page; write supervisor-only
+     * kernel memory) are each run in ring 3, each faults, and each is caught by
+     * the vector-14 handler and contained — the faulting "process" is terminated
+     * via ring3_terminate_from_fault() and the kernel keeps running. That the
+     * kernel reaches the NEXT line (ipc_selftest) at all — after four ring-3
+     * faults — is the headline proof: no halt, no #GP, no #DF, no triple fault. The
+     * self-test additionally asserts each fault's CR2 and #PF error-code bits are
+     * exactly what that illegal access must produce, so a fault of the WRONG kind
+     * fails the test rather than passing by accident.
+     */
+    usermode_separation_selftest();
+
+    /*
      * v0.4 F-E: blocking cross-process IPC. Runs here — after usermode_selftest()
      * and still BEFORE run_preemption_demo()'s `sti` — on purpose: it uses the
      * COOPERATIVE context_switch mechanism with interrupts masked, so it must

@@ -1,18 +1,20 @@
 ; kernel/arch/x86_64/cpu/ring3_switch.asm
 ;
-; v0.4 F-C -> F-D: the ring 0 <-> ring 3 transition mechanism and the syscall
-; trap entry. See syscall.h / usermode.h for scope, and usermode.c for the C
-; driver that uses this.
+; v0.4 F-C -> F-D -> F-F: the ring 0 <-> ring 3 transition mechanism, the syscall
+; trap entry, and (F-F) the shared fault/exit termination path + the separation
+; negative-test payloads. See syscall.h / usermode.h for scope, and usermode.c
+; for the C driver that uses this.
 ;
 ; F-C proved the CPU mechanics (iretq to CPL 3, the TSS RSP0 stack switch, a
-; DPL-3 int gate) with a handler that unconditionally longjmp'd back. F-D keeps
-; ring3_enter unchanged in spirit and REPLACES that handler with syscall_entry:
-; a real trap frame + C dispatcher, behind the SAME int 0x80 gate. The two live
-; together — ring3_enter drops to ring 3 (setjmp half); syscall_entry either
-; returns to ring 3 (iretq) or unwinds back to ring3_enter's caller (longjmp
-; half, on sys_exit). F-C's report-capture handler (ring3_return) and its bare
-; sentinel stub are gone; their proof is preserved in git history (commit
-; 3eba3fb).
+; DPL-3 int gate) with a handler that unconditionally longjmp'd back. F-D kept
+; ring3_enter and REPLACED that handler with syscall_entry: a real trap frame + C
+; dispatcher, behind the SAME int 0x80 gate. F-F factors the dispatcher's
+; TERMINATE tail into a shared, globally-visible ring3_terminate_from_fault so
+; the #PF handler (idt.c) can longjmp out of a FAULTED excursion the same way
+; sys_exit longjmps out of a finished one — that is what lets a bad ring-3
+; program be killed without halting the kernel. F-F also adds four
+; deliberately-illegal user payloads (up_bad_*) that exercise that path. F-C's
+; report-capture handler and bare sentinel stub remain only in git (3eba3fb).
 ;
 ; Distinct file stem from usermode.c / syscall.c on purpose (ADR-0011:
 ; same-stem .c/.asm objects would collide at the same build/ path). Selector
@@ -31,8 +33,17 @@ section .text
 
 global ring3_enter
 global syscall_entry
+global ring3_terminate_from_fault
 global syscall_user_prog
 global syscall_user_prog_end
+global up_bad_read_kernel
+global up_bad_read_kernel_end
+global up_bad_exec_nx
+global up_bad_exec_nx_end
+global up_bad_write_ro
+global up_bad_write_ro_end
+global up_bad_write_kernel
+global up_bad_write_kernel_end
 
 ; The C dispatcher (kernel/arch/x86_64/cpu/syscall.c). Declaring it extern is
 ; what lets NASM size the `call` below as a fixed 5-byte rel32 with a
@@ -137,7 +148,7 @@ syscall_entry:
     mov     rdi, rsp                 ; struct syscall_frame *f
     call    syscall_dispatch         ; -> SYSCALL_RESUME (0) / SYSCALL_TERMINATE
     test    eax, eax
-    jnz     .terminate
+    jnz     ring3_terminate_from_fault
 
     ; --- RESUME: hand the frame back to ring 3 -----------------------------
     ; Restore the 15 GPRs in exact reverse of the push order. `pop rax` first
@@ -164,13 +175,25 @@ syscall_entry:
     pop     r15
     iretq                            ; pops RIP/CS/RFLAGS/RSP/SS -> back to ring 3
 
-.terminate:
-    ; --- TERMINATE: abandon ring 3, longjmp into ring3_enter's caller -------
-    ; The on-stack trap frame is discarded (rsp is reloaded from g_r3). Restore
-    ; kernel data segments first — the CPU did not reload them on the ring 3 ->
-    ; ring 0 crossing, so they still hold the user data selector — then the
-    ; callee-saved registers and the caller's rsp, and `ret`, so ring3_enter
-    ; appears to return normally. Matches F-C's proven return discipline.
+; ---------------------------------------------------------------------------
+; void ring3_terminate_from_fault(void);
+;
+; The shared "longjmp" that abandons a ring-3 excursion and returns into
+; ring3_enter's caller. Reached TWO ways, and correct for both because in both
+; the CPU left ds/es/fs/gs holding the USER data selector (it reloads neither on
+; the ring 3 -> ring 0 crossing, whether via `int 0x80` or via an exception):
+;   1. syscall_entry falls here when syscall_dispatch returns SYSCALL_TERMINATE
+;      (the user program called sys_exit) — a jump, from CPL 0 on RSP0.
+;   2. the #PF handler (idt.c) CALLS here for an unserviceable ring-3 fault
+;      (F-F) — also CPL 0, on RSP0. The pushed return address is simply
+;      discarded: rsp is reloaded from g_r3 before the `ret`, so this never
+;      returns to the handler. The abandoned exception frame on the RSP0 stack
+;      is harmless — that stack is reused from its top on the next ring entry.
+; Either way: restore kernel data segments, the callee-saved registers, and the
+; caller's rsp from g_r3, then `ret` — so ring3_enter appears to return normally
+; to its C caller. Matches F-C's proven return discipline.
+; ---------------------------------------------------------------------------
+ring3_terminate_from_fault:
     mov     ax, [rel g_r3 + 56]
     mov     ds, ax
     mov     es, ax
@@ -213,6 +236,56 @@ syscall_user_prog:
     db      "hello from ring 3 via sys_write", 10
 .msg_end:
 syscall_user_prog_end:
+
+; ---------------------------------------------------------------------------
+; F-F negative-test payloads. Each is copied byte-for-byte into the user CODE
+; page (exactly like syscall_user_prog) and iretq'd to at CPL 3, where it
+; deliberately performs one access the kernel/user separation must forbid. Each
+; faults on that first forbidden access; the #PF is caught at CPL 0, classified,
+; and the excursion terminated (ring3_terminate_from_fault) — proving a bad user
+; program cannot harm the kernel.
+;
+; Position-/address-independence: every operand is either a `mov r64, imm`
+; (an absolute IMMEDIATE — a data constant, invariant under the byte-copy) or a
+; register-indirect access. There are NO RIP-relative references to outside
+; symbols, so the copied bytes behave identically wherever they land. The
+; absolute VAs below are the SAME user VAs usermode.h defines (RING3_STUB_VA
+; 0x400000 / RING3_STACK_VA 0x401000); usermode.c asserts CR2 == the expected VA
+; at runtime, so any drift is caught, not hidden.
+
+; (B) read supervisor-only kernel memory from ring 3 -> #PF (present, user, read).
+up_bad_read_kernel:
+    mov     rcx, 0xffffffff80000000  ; KERNEL_VMA: kernel .text base (present, supervisor)
+    mov     al, [rcx]                ; user-mode read of a supervisor page -> #PF
+.hang:
+    jmp     .hang                    ; unreachable: the load above faults
+up_bad_read_kernel_end:
+
+; (C) execute a non-executable (NX) page from ring 3 -> #PF (instruction fetch).
+up_bad_exec_nx:
+    mov     rax, 0x0000000000401000  ; RING3_STACK_VA, mapped USER|WRITE|NX
+    jmp     rax                      ; instruction fetch from an NX page -> #PF
+up_bad_exec_nx_end:
+
+; (D) write a read-only (W^X-sealed) page from ring 3 -> #PF (present, user, write).
+up_bad_write_ro:
+    mov     rcx, 0x0000000000400000  ; RING3_STUB_VA, re-protected USER read-only (exec)
+    mov     byte [rcx], 0x90         ; user-mode write of a read-only page -> #PF
+.hang:
+    jmp     .hang                    ; unreachable: the store above faults
+up_bad_write_ro_end:
+
+; (E) write supervisor-only kernel memory from ring 3 -> #PF (present, user, write).
+; The literal complement of (B): (B) proves a ring-3 READ of kernel memory faults;
+; (E) proves a ring-3 WRITE of the same supervisor page faults too, and that the
+; error code now additionally carries W. Together they show the U/S boundary
+; denies ring 3 BOTH access directions to kernel memory.
+up_bad_write_kernel:
+    mov     rcx, 0xffffffff80000000  ; KERNEL_VMA: kernel .text base (present, supervisor)
+    mov     byte [rcx], 0x90         ; user-mode write of a supervisor page -> #PF
+.hang:
+    jmp     .hang                    ; unreachable: the store above faults
+up_bad_write_kernel_end:
 
 section .bss
 align 8

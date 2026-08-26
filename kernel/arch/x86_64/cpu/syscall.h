@@ -74,6 +74,52 @@
 #define BUDDY_EINVAL 22 /* invalid argument (e.g. length past SYSCALL_WRITE_MAX) */
 #define BUDDY_ENOSYS 38 /* unknown syscall number */
 
+/* ---- v0.4 F-F: page-fault error-code bits (Intel SDM Vol.3 §4.7) -------- */
+/* The 32-bit error code the CPU pushes for a #PF. Defined here because F-F's
+ * controlled-termination path (syscall_handle_user_fault) and the separation
+ * self-test's assertions (usermode.c) both classify faults by these bits, and
+ * both compilation units already include this header. */
+#define PF_PRESENT (1ULL << 0) /* 0 = non-present page, 1 = protection violation */
+#define PF_WRITE   (1ULL << 1) /* 1 = the access was a write */
+#define PF_USER    (1ULL << 2) /* 1 = fault taken while CPL == 3 (user mode) */
+#define PF_RSVD    (1ULL << 3) /* 1 = a reserved bit was set in a paging structure */
+#define PF_INSTR   (1ULL << 4) /* 1 = instruction fetch (NX violation when NXE=1) */
+
+/* ---- v0.4 F-F: controlled ring-3 fault termination --------------------- */
+/*
+ * ring3_set_active(1) brackets a ring-3 excursion; ring3_set_active(0) closes
+ * it. While active, a fault taken in ring 3 (PF_USER set) that the VMM cannot
+ * service is converted by the vector-14 handler (idt.c) into a controlled
+ * termination of the faulting "process" — the kernel survives — instead of the
+ * fatal report-and-halt. Outside an active excursion the flag is 0, so any
+ * stray user-flagged fault stays fatal (fail loud, never silently absorb).
+ */
+void ring3_set_active(int active);
+int  ring3_is_active(void);
+
+/*
+ * Called by the #PF handler for a CPL-3 fault the VMM declined. If a ring-3
+ * excursion is active: records the fault (addr/code/rip) for the self-test to
+ * read back, logs a clean report, and returns 1 — the handler must then call
+ * ring3_terminate_from_fault() to unwind the excursion. Returns 0 if no
+ * excursion is active (the handler then reports-and-halts as before).
+ */
+int syscall_handle_user_fault(uint64_t fault_addr, uint64_t error_code, uint64_t rip);
+
+/* Self-test observation of the most recent CONTROLLED user fault. */
+int      syscall_user_faulted(void);     /* 1 iff a controlled user fault occurred */
+uint64_t syscall_user_fault_addr(void);  /* CR2 of that fault */
+uint64_t syscall_user_fault_code(void);  /* its #PF error code (PF_* bits) */
+
+/*
+ * The asm longjmp (kernel/arch/x86_64/cpu/ring3_switch.asm) that abandons a
+ * faulted ring-3 excursion: it restores the kernel context ring3_enter() saved
+ * in g_r3 and returns into ring3_enter()'s caller. NEVER returns to its own
+ * caller — the #PF handler calls it precisely to NOT come back. Shared with the
+ * sys_exit TERMINATE path (same code; syscall_entry jumps to it too).
+ */
+void ring3_terminate_from_fault(void);
+
 /*
  * The trap frame syscall_entry (ring3_switch.asm) builds on the kernel stack
  * and hands to syscall_dispatch by pointer. Field order is LOAD-BEARING: it is
@@ -133,5 +179,26 @@ uint64_t syscall_last_write_len(void);    /* byte count the last sys_write retur
  */
 extern const uint8_t syscall_user_prog[];
 extern const uint8_t syscall_user_prog_end[];
+
+/*
+ * v0.4 F-F negative-test payloads (ring3_switch.asm). Each is position- and
+ * address-independent machine code the kernel copies into a USER page and
+ * iretqs to; each deliberately performs ONE access the kernel/user separation
+ * must forbid, faulting on that access:
+ *   up_bad_read_kernel  — reads supervisor-only kernel memory (KERNEL_VMA)
+ *   up_bad_exec_nx      — executes a non-executable (NX) page (the user stack)
+ *   up_bad_write_ro     — writes a read-only (W^X-sealed) user code page
+ *   up_bad_write_kernel — writes supervisor-only kernel memory (KERNEL_VMA)
+ * The resulting #PF is caught at CPL 0, classified, and the excursion is
+ * terminated — proving a bad ring-3 program cannot harm the kernel.
+ */
+extern const uint8_t up_bad_read_kernel[];
+extern const uint8_t up_bad_read_kernel_end[];
+extern const uint8_t up_bad_exec_nx[];
+extern const uint8_t up_bad_exec_nx_end[];
+extern const uint8_t up_bad_write_ro[];
+extern const uint8_t up_bad_write_ro_end[];
+extern const uint8_t up_bad_write_kernel[];
+extern const uint8_t up_bad_write_kernel_end[];
 
 #endif /* BUDDY_SYSCALL_H */

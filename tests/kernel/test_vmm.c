@@ -182,6 +182,61 @@ int main(void)
     CHECK(fp == 0xFFFFFFFFFFFFE000ULL && lp == 0xFFFFFFFFFFFFE000ULL,
           "aligned page just below the top stays in one page");
 
+    /* --- 5. NX bit encoding (F-F) ------------------------------------- */
+    /* NX lives at bit 63, ABOVE the low-12 flag field, so vmm_make_entry masks
+     * and carries it SEPARATELY. The pre-F-F form (flags & 0xFFF) would have
+     * silently dropped it — these checks pin that it survives, and that nothing
+     * between bit 12 and bit 62 leaks through. */
+    CHECK(VMM_NX == (1ULL << 63), "VMM_NX == bit 63");
+
+    uint64_t nx1 = vmm_make_entry(0x2000ULL, VMM_PRESENT | VMM_USER | VMM_NX);
+    CHECK((nx1 & VMM_NX) != 0, "make_entry carries NX (bit 63)");
+    CHECK(vmm_entry_phys(nx1) == 0x2000ULL, "entry_phys recovers frame with NX set");
+    CHECK((nx1 & 0xFFFULL) == 0x5ULL, "NX entry keeps P|U in low 12 bits");
+
+    uint64_t nonx = vmm_make_entry(0x2000ULL, VMM_PRESENT | VMM_USER);
+    CHECK((nonx & VMM_NX) == 0, "make_entry leaves NX clear when not requested");
+
+    /* A stray bit between the low-12 field and bit 63 must be dropped, while NX
+     * is still carried: only bits [51:12], [11:0], and 63 may appear. */
+    uint64_t stray = vmm_make_entry(0x2000ULL, VMM_PRESENT | (1ULL << 20) | VMM_NX);
+    CHECK((stray & (1ULL << 20)) == 0, "make_entry drops a stray mid bit (bit 20)");
+    CHECK((stray & VMM_NX) != 0, "make_entry still carries NX alongside a dropped stray bit");
+    CHECK((stray & 0xFFFULL) == 0x1ULL, "stray-bit entry keeps only P in low 12 bits");
+
+    /* --- 6. vmm_leaf_ok: the ring-3 pointer permission predicate (F-F) --- */
+    /* The pure half of vmm_range_user_accessible() (read: PRESENT|USER) and
+     * vmm_range_user_writable() (write: PRESENT|USER|WRITE). NX must be
+     * IRRELEVANT to both — it gates instruction fetch only, never data access. */
+    const uint64_t READ_REQ  = VMM_PRESENT | VMM_USER;
+    const uint64_t WRITE_REQ = VMM_PRESENT | VMM_USER | VMM_WRITE;
+
+    /* An absent (zero) entry satisfies no non-zero requirement. */
+    CHECK(vmm_leaf_ok(0, READ_REQ) == 0, "leaf_ok: absent entry fails read mask");
+    CHECK(vmm_leaf_ok(0, WRITE_REQ) == 0, "leaf_ok: absent entry fails write mask");
+
+    /* Present + user (read-only) leaf: passes the read mask, FAILS the write mask. */
+    uint64_t ro_user = vmm_make_entry(0x3000ULL, VMM_PRESENT | VMM_USER);
+    CHECK(vmm_leaf_ok(ro_user, READ_REQ) == 1, "leaf_ok: P|U leaf passes read mask");
+    CHECK(vmm_leaf_ok(ro_user, WRITE_REQ) == 0, "leaf_ok: P|U (RO) leaf fails write mask");
+
+    /* Present but SUPERVISOR (USER clear): fails the read mask — this is what
+     * keeps a ring-3 pointer from naming kernel memory. */
+    uint64_t supervisor = vmm_make_entry(0x3000ULL, VMM_PRESENT | VMM_WRITE);
+    CHECK(vmm_leaf_ok(supervisor, READ_REQ) == 0, "leaf_ok: present-supervisor leaf fails read mask");
+
+    /* Present + user + write: passes both masks. */
+    uint64_t rw_user = vmm_make_entry(0x3000ULL, VMM_PRESENT | VMM_USER | VMM_WRITE);
+    CHECK(vmm_leaf_ok(rw_user, READ_REQ) == 1, "leaf_ok: P|U|W leaf passes read mask");
+    CHECK(vmm_leaf_ok(rw_user, WRITE_REQ) == 1, "leaf_ok: P|U|W leaf passes write mask");
+
+    /* NX is irrelevant to data access: an NX user page is still readable, and an
+     * NX writable user page is still writable, by these predicates. */
+    uint64_t ro_user_nx = vmm_make_entry(0x3000ULL, VMM_PRESENT | VMM_USER | VMM_NX);
+    CHECK(vmm_leaf_ok(ro_user_nx, READ_REQ) == 1, "leaf_ok: NX does not block the read mask");
+    uint64_t rw_user_nx = vmm_make_entry(0x3000ULL, VMM_PRESENT | VMM_USER | VMM_WRITE | VMM_NX);
+    CHECK(vmm_leaf_ok(rw_user_nx, WRITE_REQ) == 1, "leaf_ok: NX does not block the write mask");
+
     printf("test_vmm: %d checks, %d failure(s)\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
