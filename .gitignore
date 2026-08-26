@@ -3,3 +3,7 @@ build/
 *.elf
 *.iso
 *.img
+
+# Python bytecode cache (test harnesses import make_fat_image.py)
+__pycache__/
+*.pyc

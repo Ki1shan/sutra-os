@@ -34,6 +34,7 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/drivers/keyboard.c \
              kernel/drivers/keyboard_decode.c \
              kernel/drivers/ata.c \
+             kernel/fs/fat.c \
              kernel/mm/pmm.c \
              kernel/mm/memory.c \
              kernel/arch/x86_64/cpu/gdt.c \
@@ -176,6 +177,17 @@ test:
 	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_ata \
 		tests/kernel/test_ata.c
 	$(BUILD_DIR)/test_ata
+	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_block \
+		tests/kernel/test_block.c
+	$(BUILD_DIR)/test_block
+	@command -v mformat >/dev/null 2>&1 || { \
+		echo "ERROR: mtools (mformat/mcopy) is required to author the FAT16"; \
+		echo "host-test fixture. Install it (e.g. apt-get install mtools)."; \
+		exit 1; }
+	python3 tests/integration/make_fat_image.py $(BUILD_DIR)/fat16_fixture.img 16
+	gcc -Wall -Wextra -Ikernel/include -o $(BUILD_DIR)/test_fat \
+		tests/kernel/test_fat.c
+	$(BUILD_DIR)/test_fat $(BUILD_DIR)/fat16_fixture.img
 
 clean:
 	rm -rf $(BUILD_DIR)

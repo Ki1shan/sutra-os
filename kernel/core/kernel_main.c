@@ -18,6 +18,8 @@
 #include "../drivers/rtc.h"
 #include "../drivers/keyboard.h"
 #include "../drivers/ata.h"
+#include "../fs/block.h"
+#include "../fs/fat.h"
 #include "../arch/x86_64/cpu/gdt.h"
 #include "../arch/x86_64/mm/vmm.h"
 #include "../arch/x86_64/cpu/usermode.h"
@@ -245,32 +247,13 @@ static void device_selftest(void)
  */
 static uint16_t ata_write_buf[256]; /* 512 bytes, 2-byte aligned for PIO words */
 static uint16_t ata_read_buf[256];
+static uint16_t ata_probe_buf[256]; /* LBA 0, read to classify the disk before any write */
 
 #define ATA_SCRATCH_LBA 8u /* well clear of LBA 0; the attached disk is scratch */
 
-static void ata_selftest(void)
+static void ata_scratch_write_readback(uint32_t total_sectors)
 {
-    serial_write("\n[ata] ===== G-C ATA PIO block-driver self-test =====\n");
-
-    struct ata_device dev;
-    if (ata_identify(&dev) != 0 || !dev.present) {
-        serial_write("[ata] no ATA device on the primary master (floating bus / non-ATA) — "
-                     "SKIP\n");
-        serial_write("[ata] (attach a raw disk with `-drive if=ide,index=0,format=raw` "
-                     "to run the write/read-back gate)\n");
-        serial_write("[ata] ===== end G-C self-test (skipped, no disk) =====\n");
-        return;
-    }
-
-    serial_write("[ata] primary master IDENTIFY: model=\"");
-    serial_write(dev.model);
-    serial_write("\" sectors=");
-    serial_write_dec64(dev.total_sectors);
-    serial_write(" (");
-    serial_write_dec64((uint64_t)dev.total_sectors / 2048u); /* 512B sectors -> MiB */
-    serial_write(" MiB)\n");
-
-    if (!ata_lba28_valid(ATA_SCRATCH_LBA, 1, dev.total_sectors)) {
+    if (!ata_lba28_valid(ATA_SCRATCH_LBA, 1, total_sectors)) {
         serial_write("[ata] FAIL: scratch LBA out of range for this device\n");
         serial_write("[ata] ===== end G-C self-test (FAIL) =====\n");
         return;
@@ -336,6 +319,173 @@ static void ata_selftest(void)
         ? "[ata] G-C ATA PIO block-driver self-test: PASS\n"
         : "[ata] G-C ATA PIO block-driver self-test: FAIL\n");
     serial_write("[ata] ===== end G-C self-test =====\n");
+}
+
+/*
+ * v0.5 G-D: FAT16 read-only reader self-test. Runs ONLY when LBA 0 parses as a
+ * FAT16 boot sector, so it never writes to a real filesystem (the write test is
+ * for a blank scratch disk only). Every access is a READ through the block layer
+ * (kernel/fs/block.h) — polled PIO, masked window, no new CPU fault.
+ *
+ * Non-vacuous (rule 1): the kernel prints what it read off disk — the root
+ * listing, HELLO.TXT's literal bytes, and a djb2 digest over BIG.DAT's 10000
+ * bytes — WITHOUT knowing the expected values. tests/integration/fat_read_test.py
+ * authored the image with mtools and recomputes those independently; a match is
+ * unfakeable proof the whole block->FAT->cluster-chain path reassembled the files.
+ */
+static uint8_t g_fat_filebuf[10240]; /* holds BIG.DAT (10000 bytes) with headroom */
+
+static void fat_list_cb(void *ctx, const char *name, uint32_t size)
+{
+    (void)ctx;
+    serial_write("[fat] root: ");
+    serial_write(name);
+    serial_write(" size=");
+    serial_write_dec64(size);
+    serial_write("\n");
+}
+
+static void fat_selftest(struct block_device *bd)
+{
+    serial_write("[fat] LBA 0 is a FAT boot sector — running v0.5 G-D read-only reader self-test\n");
+
+    struct fat_fs fs;
+    int rc = fat_mount(&fs, bd);
+    if (rc != 0) {
+        serial_write("[fat] mount FAILED rc=-");
+        serial_write_dec64((uint64_t)(-rc));
+        serial_write("\n[fat] ===== end G-D self-test (FAIL) =====\n");
+        return;
+    }
+    serial_write("[fat] mount ok: FAT16 bytes/sec=");
+    serial_write_dec64(fs.bpb.bytes_per_sector);
+    serial_write(" sec/clus=");
+    serial_write_dec64(fs.bpb.sectors_per_cluster);
+    serial_write(" clusters=");
+    serial_write_dec64(fs.bpb.count_of_clusters);
+    serial_write("\n");
+
+    /* 1. Enumerate the root directory. */
+    int visited = fat_list_root(&fs, fat_list_cb, 0);
+    if (visited < 0) {
+        serial_write("[fat] root listing FAILED (block read error)\n");
+        serial_write("[fat] ===== end G-D self-test (FAIL) =====\n");
+        return;
+    }
+    serial_write("[fat] root listing: ");
+    serial_write_dec64((uint64_t)visited);
+    serial_write(" regular file(s)\n");
+
+    int pass = 1;
+
+    /* 2. HELLO.TXT: echo the literal bytes read from disk. */
+    uint32_t hsize = 0;
+    int hrc = fat_read_file(&fs, "HELLO.TXT", g_fat_filebuf, sizeof(g_fat_filebuf), &hsize);
+    if (hrc != 0) {
+        serial_write("[fat] HELLO.TXT read FAILED rc=-");
+        serial_write_dec64((uint64_t)(-hrc));
+        serial_write("\n");
+        pass = 0;
+    } else {
+        serial_write("[fat] HELLO.TXT (");
+        serial_write_dec64(hsize);
+        serial_write(" bytes): ");
+        serial_write_len((const char *)g_fat_filebuf, hsize); /* content ends in '\n' */
+    }
+
+    /* 3. BIG.DAT (multi-cluster): print a djb2 digest over the bytes read back. The
+     * kernel does not know the expected digest; the harness recomputes it. */
+    uint32_t bsize = 0;
+    int brc = fat_read_file(&fs, "BIG.DAT", g_fat_filebuf, sizeof(g_fat_filebuf), &bsize);
+    if (brc != 0) {
+        serial_write("[fat] BIG.DAT read FAILED rc=-");
+        serial_write_dec64((uint64_t)(-brc));
+        serial_write("\n");
+        pass = 0;
+    } else {
+        uint64_t djb2 = 5381u;
+        for (uint32_t i = 0; i < bsize; i++) {
+            djb2 = ((djb2 << 5) + djb2) + (uint64_t)g_fat_filebuf[i]; /* djb2*33 + byte */
+        }
+        serial_write("[fat] BIG.DAT (");
+        serial_write_dec64(bsize);
+        serial_write(" bytes) djb2=");
+        serial_write_hex64(djb2);
+        serial_write("\n");
+        if (bsize != 10000u) {
+            pass = 0;
+        }
+    }
+
+    serial_write(pass
+        ? "[fat] v0.5 G-D FAT16 reader self-test: PASS\n"
+        : "[fat] v0.5 G-D FAT16 reader self-test: FAIL\n");
+    serial_write("[fat] ===== end G-D self-test =====\n");
+}
+
+/*
+ * v0.5 storage self-test: IDENTIFY the primary master, then classify LBA 0
+ * BEFORE writing a single byte (anti-corruption, rule 7):
+ *   - a FAT16 volume  -> the G-D read-only reader test (never writes),
+ *   - a blank disk    -> the G-C write/read-back proof on a scratch LBA,
+ *   - anything else   -> left strictly untouched (read-only).
+ * All paths are fully polled PIO in the interrupts-masked window, so none can add
+ * a CPU fault. The G-C serial strings are preserved verbatim so ata_pio_test.py
+ * (which attaches a zero-filled disk -> blank path) is unaffected.
+ */
+static void storage_selftest(void)
+{
+    serial_write("\n[storage] ===== v0.5 storage self-test (ATA PIO + FAT16) =====\n");
+
+    struct ata_device dev;
+    if (ata_identify(&dev) != 0 || !dev.present) {
+        serial_write("[ata] no ATA device on the primary master (floating bus / non-ATA) — "
+                     "SKIP\n");
+        serial_write("[ata] (attach a raw disk with `-drive if=ide,index=0,format=raw` "
+                     "to run the write/read-back gate)\n");
+        serial_write("[ata] ===== end G-C self-test (skipped, no disk) =====\n");
+        return;
+    }
+
+    serial_write("[ata] primary master IDENTIFY: model=\"");
+    serial_write(dev.model);
+    serial_write("\" sectors=");
+    serial_write_dec64(dev.total_sectors);
+    serial_write(" (");
+    serial_write_dec64((uint64_t)dev.total_sectors / 2048u); /* 512B sectors -> MiB */
+    serial_write(" MiB)\n");
+
+    /* Classify LBA 0 non-destructively. On a successful read the buffer holds
+     * exactly the 512 on-disk bytes; on error we bail before any write. */
+    if (ata_read_sectors(0, 1, ata_probe_buf) != 0) {
+        serial_write("[storage] FAIL: could not read LBA 0 to classify the disk\n");
+        serial_write("[storage] ===== end storage self-test (LBA0 read error) =====\n");
+        return;
+    }
+    const uint8_t *lba0 = (const uint8_t *)ata_probe_buf;
+
+    struct fat_bpb_info probe;
+    int is_fat16 = (fat_parse_bpb(lba0, &probe) == 0 && probe.type == FAT_TYPE_FAT16);
+
+    int is_blank = 1;
+    for (int i = 0; i < 512; i++) {
+        if (lba0[i] != 0) { is_blank = 0; break; }
+    }
+
+    if (is_fat16) {
+        struct block_device *bd = ata_block_device();
+        if (!bd) {
+            serial_write("[fat] FAIL: ata_block_device() returned NULL after IDENTIFY\n");
+            return;
+        }
+        fat_selftest(bd);
+    } else if (is_blank) {
+        ata_scratch_write_readback(dev.total_sectors);
+    } else {
+        serial_write("[storage] LBA 0 is neither FAT16 nor blank — leaving this disk "
+                     "untouched (no write onto unknown data)\n");
+        serial_write("[storage] ===== end storage self-test (read-only, unknown disk) =====\n");
+    }
 }
 
 /*
@@ -591,15 +741,16 @@ void kernel_main(void)
     device_selftest();
 
     /*
-     * v0.5 G-C: ATA PIO block-driver acceptance check. Runs here, still inside
-     * the interrupts-masked window (before run_preemption_demo()'s sti), because
-     * the driver is fully polled — no IRQ14 — so it needs no interrupts and can
-     * run with zero risk of an unhandled IRQ. On a diskless boot it prints SKIP
-     * and returns (the floating-bus fast path); with a raw disk attached via
-     * `-drive if=ide,index=0` it proves IDENTIFY + a byte-for-byte write/read-back
+     * v0.5 G-C/G-D: storage acceptance check. Runs here, still inside the
+     * interrupts-masked window (before run_preemption_demo()'s sti), because the
+     * ATA driver is fully polled — no IRQ14 — so it needs no interrupts and can run
+     * with zero risk of an unhandled IRQ. On a diskless boot it prints SKIP and
+     * returns (floating-bus fast path). With a disk attached via
+     * `-drive if=ide,index=0` it classifies LBA 0 first: a FAT16 volume drives the
+     * G-D read-only reader test; a blank disk drives the G-C write/read-back proof
      * on a scratch LBA. Purely additive; touches no interrupt or scheduler state.
      */
-    ata_selftest();
+    storage_selftest();
 
     /*
      * v0.4 F-B: bring up the kernel-authored virtual memory manager and run

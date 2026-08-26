@@ -124,4 +124,12 @@ int ata_identify(struct ata_device *dev);
 int ata_read_sectors(uint32_t lba, uint8_t count, void *buf);
 int ata_write_sectors(uint32_t lba, uint8_t count, const void *buf);
 
+/* Return a struct block_device (kernel/fs/block.h) view of the identified primary
+ * master, so the filesystem layer talks to a generic block interface rather than
+ * to this driver directly (rule 6). Returns NULL if no disk was found. The pointer
+ * is to static storage; ata_identify() must have run first. Its read/write thunks
+ * chunk a 32-bit sector count into the driver's 8-bit (<=256) requests. */
+struct block_device;   /* forward decl; the adapter is defined in ata.c */
+struct block_device *ata_block_device(void);
+
 #endif /* BUDDY_ATA_H */

@@ -16,6 +16,7 @@
 
 #include "ata.h"
 #include "../arch/x86_64/cpu/io.h"
+#include "../fs/block.h"
 #include <stdint.h>
 
 /* Primary IDE channel — command block at 0x1F0, control block at 0x3F6. */
@@ -246,4 +247,61 @@ int ata_write_sectors(uint32_t lba, uint8_t count, const void *buf)
         return -1;
     }
     return 0;
+}
+
+/* ======================================================================== *
+ *  Block-device adapter (rule 6): the filesystem layer sees only a generic
+ *  struct block_device and never calls ata_read_sectors/ata_write_sectors —
+ *  nor any 0x1F0-port constant — directly. These thunks translate a 32-bit
+ *  LBA range into the driver's 8-bit (<=256) per-request count, so a caller
+ *  can read/write an arbitrarily long run in one call. A chunk of exactly 256
+ *  is passed as (uint8_t)256 == 0, which the driver already treats as 256.
+ * ======================================================================== */
+static int ata_bd_read(struct block_device *dev, uint32_t lba, uint32_t count, void *buf)
+{
+    (void)dev;
+    uint8_t *p = (uint8_t *)buf;
+    while (count > 0) {
+        uint32_t chunk = (count > 256u) ? 256u : count;
+        if (ata_read_sectors(lba, (uint8_t)chunk, p) != 0) {
+            return -1;
+        }
+        lba   += chunk;
+        p     += chunk * 512u;   /* pointer math, not a copy */
+        count -= chunk;
+    }
+    return 0;
+}
+
+static int ata_bd_write(struct block_device *dev, uint32_t lba, uint32_t count, const void *buf)
+{
+    (void)dev;
+    const uint8_t *p = (const uint8_t *)buf;
+    while (count > 0) {
+        uint32_t chunk = (count > 256u) ? 256u : count;
+        if (ata_write_sectors(lba, (uint8_t)chunk, p) != 0) {
+            return -1;
+        }
+        lba   += chunk;
+        p     += chunk * 512u;
+        count -= chunk;
+    }
+    return 0;
+}
+
+struct block_device *ata_block_device(void)
+{
+    /* Field-by-field into a static, exactly like g_present above — never a struct
+     * initializer copy (which -O2 could lower to a memcpy this kernel won't link). */
+    static struct block_device bd;
+    if (!g_present) {
+        return 0;   /* no disk identified */
+    }
+    bd.read          = ata_bd_read;
+    bd.write         = ata_bd_write;
+    bd.sector_size   = 512u;
+    bd.total_sectors = g_total_sectors;
+    bd.name          = "ata0";
+    bd.drvdata       = 0;
+    return &bd;
 }
