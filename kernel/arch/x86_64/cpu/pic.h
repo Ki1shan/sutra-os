@@ -43,3 +43,5 @@ void pic_mask_irq(uint8_t irq);
 uint16_t pic_get_mask(void);
 
 #endif /* BUDDY_PIC_H */
+
+void pic_disable(void);

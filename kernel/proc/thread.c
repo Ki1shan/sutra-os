@@ -12,18 +12,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
-static uint64_t next_thread_id = 1; /* 0 reserved as an explicit "no thread" sentinel, mirroring PMM's frame-0/NULL reasoning (ADR-0009) — an id of 0 must never be a real thread's id, so callers can safely treat 0 as "invalid" */
+static uint64_t next_thread_id = 1; /* 0 reserved as an explicit "no thread" sentinel, mirroring PMM's frame-0/NULL reasoning (ADR-0009) — an id of 0 must never be a real thread's id, so callers can safely treat 0 as "invalid". v0.8 SMP: bumped with __atomic_fetch_add, since two CPUs can be inside sys_spawn at once and `id++` is a read-modify-write that would hand both children the same id. */
 
 void thread_init(struct thread *t, struct process *owner,
                   void *stack_base, uint64_t stack_size)
 {
-    t->id = next_thread_id++;
+    t->id = __atomic_fetch_add(&next_thread_id, 1, __ATOMIC_SEQ_CST);
     t->state = THREAD_READY;
     t->stack_base = stack_base;
     t->stack_size = stack_size;
     t->owner = owner;
     t->next = NULL;
     t->proc_next = NULL;
+    t->on_cpu = 0; /* v0.8 SMP: not live on any CPU, not queued anywhere yet */
+    t->on_rq = 0;
 
     /*
      * rsp starts at the top of the stack (stacks grow downward on
@@ -52,7 +54,13 @@ void thread_init(struct thread *t, struct process *owner,
 
 void thread_exit(struct thread *t)
 {
+    if (t->state == THREAD_TERMINATED) {
+        return; // already exited
+    }
     t->state = THREAD_TERMINATED;
+    if (t->owner) {
+        t->owner->thread_count--;
+    }
     process_remove_thread(t->owner, t);
 }
 
@@ -190,5 +198,38 @@ void thread_prepare_preemptive_entry(struct thread *t, void (*entry)(void))
     frame->rsp = stack_top - 8;
     frame->ss  = arch_read_current_ss();
 
+    t->preempt_rsp = (uint64_t)(uintptr_t)frame;
+}
+
+void thread_prepare_user_entry(struct thread *t)
+{
+    uint64_t stack_top = (uint64_t)(uintptr_t)t->stack_base + t->stack_size;
+    stack_top &= ~(uint64_t)0xF;
+
+    struct preempt_frame *frame =
+        (struct preempt_frame *)(uintptr_t)(stack_top - sizeof(struct preempt_frame));
+
+    frame->r15 = 0;
+    frame->r14 = 0;
+    frame->r13 = 0;
+    frame->r12 = 0;
+    frame->r11 = 0;
+    frame->r10 = 0;
+    frame->r9  = 0;
+    frame->r8  = 0;
+    frame->rbp = 0;
+    frame->rdi = 0;
+    frame->rsi = 0;
+    frame->rdx = 0;
+    frame->rcx = 0;
+    frame->rbx = 0;
+    frame->rax = 0;
+
+    frame->rip = t->user_entry;
+    frame->cs  = 0x20 | 3; /* GDT_SEL_UCODE | 3 */
+    frame->rflags = 0x202; /* IF=1 */
+    frame->rsp = t->user_stack;
+    frame->ss  = 0x18 | 3; /* GDT_SEL_UDATA | 3 */
+    
     t->preempt_rsp = (uint64_t)(uintptr_t)frame;
 }

@@ -175,6 +175,12 @@ static void report_fault_and_halt(int vector, struct interrupt_frame *frame,
     arch_halt_forever();
 }
 
+__attribute__((interrupt)) void spurious_isr(struct interrupt_frame *frame)
+{
+    (void)frame;
+    serial_write("[idt] Spurious interrupt 0xFF ignored.\n");
+}
+
 /*
  * Macro-generated, vector-specific handlers — NOT 32 hand-duplicated
  * copies to keep in sync by hand. Each one's only job is supplying its
@@ -366,20 +372,39 @@ void idt_init(void)
      */
     set_gate(SYSCALL_VECTOR, (void *)syscall_entry, current_cs, IDT_GATE_INTERRUPT_64_DPL3);
 
-    /* Vectors 33-255 stay zeroed EXCEPT 0x80 (the syscall gate, set just
+    // V0.7: Spurious interrupt handler
+    extern void spurious_isr(struct interrupt_frame *);
+    set_gate(0xFF, (void *)spurious_isr, current_cs, IDT_GATE_INTERRUPT_64);
+    serial_write("[idt] Spurious interrupt vector 0xFF registered.\n");
+
+    /* Vectors 33-254 stay zeroed EXCEPT 0x80 (the syscall gate, set just
      * above) — idt[] is static, zero-initialized by default, so an interrupt
      * on any still-zero vector raises #GP against the IDT itself. v0.4 never
      * unmasks any hardware IRQ besides the timer (pic.c), and the only
      * software interrupt issued is the deliberate `int 0x80` from ring 3, so
      * no other vector should ever legitimately fire. */
 
+    idt_load();
+
+    serial_write("[idt] interrupt table loaded (32 exception vectors + timer IRQ)\n");
+}
+
+/*
+ * v0.8 SMP: `lidt` only. IDTR is per-CPU register state, but the table itself
+ * is a single shared read-only-at-runtime array, so an AP must point its own
+ * IDTR at it — and must NOT re-run idt_init(), which would rewrite all 256
+ * live gate descriptors underneath the BSP while the BSP is taking interrupts
+ * through them. (The rewrite happens to be byte-identical today, so this is a
+ * latent hazard rather than an observed fault; a CPU tearing through gates
+ * another CPU is dispatching from is not something to leave standing.)
+ */
+void idt_load(void)
+{
     struct idtr desc;
     desc.limit = (uint16_t)(sizeof(idt) - 1);
     desc.base  = (uint64_t)(uintptr_t)&idt[0];
 
     __asm__ volatile ("lidt %0" : : "m"(desc));
-
-    serial_write("[idt] interrupt table loaded (32 exception vectors + timer IRQ)\n");
 }
 
 /*

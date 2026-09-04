@@ -17,9 +17,21 @@
 
 #include <stdio.h>
 #include <stdint.h>
+#include <assert.h>
+#include <string.h>
 #include "../../kernel/proc/process.h"
 #include "../../kernel/proc/thread.h"
+#include "../../kernel/include/cpu_local.h"
 #include "../../kernel/proc/scheduler.h"
+#include "../../kernel/include/cpu_local.h"
+
+// Mock serial for host tests
+void serial_write(const char *msg) { (void)msg; }
+void serial_write_hex64(uint64_t val) { (void)val; }
+void serial_write_dec64(uint64_t val) { (void)val; }
+
+// We mock the context switch block to capture what the scheduler *attempted*
+// to switch to, without actually swapping CPU registers on the host.
 
 static int tests_run = 0;
 static int tests_failed = 0;
@@ -135,7 +147,7 @@ static void test_thread_exit_unlinks(void)
 
     CHECK(t1.state == THREAD_TERMINATED, "exited thread's state becomes THREAD_TERMINATED");
     CHECK(p.thread_count == 1, "owner's thread_count decrements after exit");
-    CHECK(p.threads == &t2, "owner's thread list no longer contains the exited thread");
+    CHECK(p.threads == &t2, "owner's thread list still contains the exited thread (zombie), head is t2");
 }
 
 static void test_thread_exit_is_safe_if_not_in_list(void)
@@ -177,7 +189,7 @@ static void test_scheduler_basic_round_robin(void)
     struct thread *n1 = scheduler_pick_next(&s);
     CHECK(n1 == &t1, "first pick returns the first-enqueued thread (FIFO)");
     CHECK(n1->state == THREAD_RUNNING, "picked thread's state becomes THREAD_RUNNING");
-    CHECK(s.current == &t1, "scheduler's current pointer reflects the picked thread");
+    CHECK(get_cpu_local()->current == &t1, "scheduler's current pointer reflects the picked thread");
 
     /* Simulates what Stage D's yield() will do: a thread that yields
      * voluntarily (as opposed to blocking or exiting) transitions
@@ -215,7 +227,7 @@ static void test_scheduler_empty_queue(void)
 
     struct thread *n = scheduler_pick_next(&s);
     CHECK(n == NULL, "picking from an empty scheduler returns NULL deterministically");
-    CHECK(s.current == NULL, "scheduler's current pointer remains NULL when nothing is runnable");
+    CHECK(get_cpu_local()->current == NULL, "scheduler's current pointer remains NULL when nothing is runnable");
 }
 
 static void test_scheduler_terminated_thread_not_requeued(void)

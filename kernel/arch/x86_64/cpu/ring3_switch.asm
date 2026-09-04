@@ -95,7 +95,7 @@ ring3_enter:
     mov     ds, ax
     mov     es, ax
     mov     fs, ax
-    mov     gs, ax
+    ; mov     gs, ax
 
     ; --- build the iretq frame and drop to CPL 3 ---------------------------
     ; iretq pops RIP, CS, RFLAGS, RSP, SS (RIP first / lowest). Because the
@@ -106,6 +106,7 @@ ring3_enter:
     push    0x2                      ; RFLAGS = reserved bit 1 only (IF=0)
     push    rdx                      ; CS     = user_cs
     push    rdi                      ; RIP    = entry_va
+    swapgs
     iretq
 
 ; ---------------------------------------------------------------------------
@@ -122,6 +123,7 @@ ring3_enter:
 ; iretq that must first pick the return value out of the frame, and a longjmp.
 ; ---------------------------------------------------------------------------
 syscall_entry:
+    swapgs
     ; --- build the trap frame (reverse of struct syscall_frame field order) -
     ; r15 pushed first lands highest (just under the CPU frame); rax pushed last
     ; lands at rsp+0, so `mov rdi, rsp` yields a struct syscall_frame* with rax
@@ -173,6 +175,7 @@ syscall_entry:
     pop     r13
     pop     r14
     pop     r15
+    swapgs
     iretq                            ; pops RIP/CS/RFLAGS/RSP/SS -> back to ring 3
 
 ; ---------------------------------------------------------------------------
@@ -198,7 +201,7 @@ ring3_terminate_from_fault:
     mov     ds, ax
     mov     es, ax
     mov     fs, ax
-    mov     gs, ax
+    ; mov     gs, ax
     mov     rbx, [rel g_r3 + 8]
     mov     rbp, [rel g_r3 + 16]
     mov     r12, [rel g_r3 + 24]

@@ -30,8 +30,15 @@
 #include "../../kernel/ipc/channel.h"
 #include "../../kernel/proc/process.h"
 #include "../../kernel/proc/thread.h"
+#include "../../kernel/include/cpu_local.h"
 #include "../../kernel/proc/scheduler.h"
+#include "../../kernel/include/cpu_local.h"
 #include "../../kernel/arch/x86_64/cpu/context.h"
+
+// Mock serial for host tests
+void serial_write(const char *msg) { (void)msg; }
+void serial_write_hex64(uint64_t val) { (void)val; }
+void serial_write_dec64(uint64_t val) { (void)val; }
 
 static int checks   = 0;
 static int failures = 0;
@@ -118,6 +125,74 @@ static void scenario_pure_ring_buffer(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Scenario 3 (defined here, run second): the NON-BLOCKING primitives         */
+/* ipc_try_send/ipc_try_recv in isolation — no threads, no context switches.  */
+/* These are the cores the ring-3 syscall path builds its preemptive halt-    */
+/* spin block on (it cannot use the cooperative ipc_send/ipc_recv), so their   */
+/* contract is proven directly: WOULDBLOCK on full/empty WITHOUT blocking, and */
+/* the wake-the-counterparty bookkeeping fires and clears the waiter slot.     */
+/* ------------------------------------------------------------------------- */
+static void scenario_nonblocking_primitives(void)
+{
+    printf("-- scenario 3: non-blocking ipc_try_send/ipc_try_recv (WOULDBLOCK + wake) --\n");
+
+    struct scheduler   s;
+    struct ipc_channel ch;
+    scheduler_init(&s);
+    ipc_channel_init(&ch, &s);
+    char buf[IPC_MSG_MAX];
+
+    /* Empty channel: try_recv must report WOULDBLOCK and NOT touch the buffer. */
+    CHECK(ipc_try_recv(&ch, buf, sizeof buf) == IPC_ERR_WOULDBLOCK,
+          "ipc_try_recv on empty channel returns IPC_ERR_WOULDBLOCK (does not block)");
+    CHECK(ch.count == 0, "failed try_recv left the channel untouched");
+
+    /* Validation still applies to the try-primitives. */
+    CHECK(ipc_try_send(&ch, "x", IPC_MSG_MAX + 1) == IPC_ERR_TOOBIG, "ipc_try_send rejects oversized");
+    CHECK(ipc_try_send(NULL, "x", 1) == IPC_ERR_INVAL, "ipc_try_send(NULL) -> IPC_ERR_INVAL");
+    CHECK(ipc_try_recv(&ch, NULL, 8) == IPC_ERR_INVAL, "ipc_try_recv(NULL buf) -> IPC_ERR_INVAL");
+
+    /* Fill to capacity with try_send, then the next try_send WOULDBLOCKs. */
+    CHECK(ipc_try_send(&ch, "0", 1) == 1, "try_send 0");
+    CHECK(ipc_try_send(&ch, "1", 1) == 1, "try_send 1");
+    CHECK(ipc_try_send(&ch, "2", 1) == 1, "try_send 2");
+    CHECK(ipc_try_send(&ch, "3", 1) == 1, "try_send 3 (now full)");
+    CHECK(ch.count == IPC_QUEUE_CAP, "channel full after four try_sends");
+    CHECK(ipc_try_send(&ch, "4", 1) == IPC_ERR_WOULDBLOCK,
+          "ipc_try_send on full channel returns IPC_ERR_WOULDBLOCK (does not block)");
+    CHECK(ch.count == IPC_QUEUE_CAP, "failed try_send did not overwrite or grow the buffer");
+
+    /*
+     * Wake bookkeeping in isolation: pretend a receiver is parked on this
+     * channel (as the ring-3 recv path would leave it before halting). A
+     * try_recv that frees a slot must (a) clear waiting_sender if set, and a
+     * try_send that fills an empty slot must (b) clear waiting_receiver and mark
+     * that thread READY + enqueue it — the exact wake the halt-spin relies on.
+     */
+    struct process p_recv;
+    struct thread  t_recv;
+    process_init(&p_recv, "parked-receiver");
+    /* A thread struct that is NOT currently running/queued, marked BLOCKED as if
+     * it had parked itself in the recv path. thread_init needs a stack; give it a
+     * real host buffer (never executed — we only inspect state/queue linkage). */
+    static uint8_t parked_stack[4096];
+    thread_init(&t_recv, &p_recv, parked_stack, sizeof parked_stack);
+    t_recv.state = THREAD_BLOCKED;
+
+    /* Drain the full channel down to empty so a subsequent send has a waiter to wake. */
+    for (int i = 0; i < (int)IPC_QUEUE_CAP; i++) { ipc_try_recv(&ch, buf, sizeof buf); }
+    CHECK(ch.count == 0, "channel drained empty");
+
+    ch.waiting_receiver = &t_recv;
+    int r = ipc_try_send(&ch, "wake", 4);
+    CHECK(r == 4, "try_send into empty channel with a parked receiver succeeds");
+    CHECK(ch.waiting_receiver == NULL, "the parked receiver's waiter slot was cleared by the send");
+    CHECK(t_recv.state == THREAD_READY, "the parked receiver was marked READY (woken)");
+    CHECK(scheduler_pick_next(&s) == &t_recv,
+          "the woken receiver is now the next runnable thread on the ready queue");
+}
+
+/* ------------------------------------------------------------------------- */
 /* Scenario 1: recv blocks on an empty channel; a sender in a DIFFERENT       */
 /* process wakes it. Mirrors the QEMU self-test, on the host twin.            */
 /* ------------------------------------------------------------------------- */
@@ -176,10 +251,13 @@ static void scenario_recv_blocks_on_empty(void)
     struct thread *first = scheduler_pick_next(&s1_sched);
     context_switch(&s1_ctx_main, &first->context);
 
+    printf("TRACE IS %s\n", trace);
+    
     /* Ordering is the proof: B announced it was about to recv, THEN the sender
      * ran to completion (A a), THEN B woke (b). "BAab" can only happen if B
      * really blocked inside ipc_recv and the sender ran in between. */
     CHECK(strcmp(trace, "BAab") == 0, "trace is exactly \"BAab\" (receiver blocked, sender ran, receiver woke)");
+
     CHECK(s1_send_n == 13, "ipc_send returned 13 (bytes sent)");
     CHECK(s1_recv_n == 13, "ipc_recv returned 13 (bytes received)");
     CHECK(memcmp(s1_recv_buf, "cross-proc-hi", 13) == 0, "received bytes match the sent message");
@@ -272,6 +350,7 @@ int main(void)
     printf("test_ipc: v0.4 F-E blocking bounded-channel IPC\n");
 
     scenario_pure_ring_buffer();
+    scenario_nonblocking_primitives();
     scenario_recv_blocks_on_empty();
     scenario_send_blocks_on_full();
 

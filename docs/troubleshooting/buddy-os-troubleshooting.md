@@ -225,3 +225,44 @@ diagnosed and fixed: record symptom, failure, evidence, root cause, investigatio
 fix, validation, lesson, and version/stage/commit. Keep it factual and concise;
 mark anything unproven as UNVERIFIED. Do not entangle entries with conversational
 or session-specific narrative — this file is meant to stand entirely on its own.
+
+---
+
+## [V0.6] Preemptive Preemption Bugs and Process Clean-up Leaks
+**Date**: August 2026
+**Symptoms**:
+- Spawning userspace processes silently failed, leaving no serial evidence of trap entry.
+- Host test suite (make test) failed to compile after adding serial_write calls to scheduler.c.
+- keyboard_qmp_test.py timed out after the V0.5 keyboard_demo() blocking loop was removed.
+- Resource leaks occurred when process_spawn or sys_wait failed to correctly de-allocate Page Map Level 4 (PML4) physical memory for dead processes.
+
+**Root Causes**:
+1. **GCC Inline Assembly Clobbers**: The assembly stub in user/init.c utilized int  to issue the sys_spawn call. It incorrectly clobbered the string pointer in %rdi by not providing GCC with proper register constraints (e.g. " a,
+
+---
+
+## [V0.6] Preemptive Preemption Bugs and Process Clean-up Leaks
+**Date**: August 2026
+**Symptoms**:
+- Spawning userspace processes silently failed, leaving no serial evidence of trap entry.
+- Host test suite (`make test`) failed to compile after adding `serial_write` calls to `scheduler.c`.
+- `keyboard_qmp_test.py` timed out after the V0.5 `keyboard_demo()` blocking loop was removed.
+- Resource leaks occurred when `process_spawn` or `sys_wait` failed to correctly de-allocate Page Map Level 4 (PML4) physical memory for dead processes.
+
+**Root Causes**:
+1. **GCC Inline Assembly Clobbers**: The assembly stub in `user/init.c` utilized `int $0x80` to issue the `sys_spawn` call. It incorrectly clobbered the string pointer in `%rdi` by not providing GCC with proper register constraints (e.g. `"a"`, `"D"`, `"S"`, `"d"`). GCC optimized away the pointer setup, causing the kernel to receive garbage memory addresses and reject the spawn.
+2. **Missing Mocks in Host Tests**: Host test C files (like `test_scheduler.c`, `test_ipc.c`) linked against real kernel files but lacked the hardware-dependent `serial.c`. Adding `serial_write` to `scheduler.c` caused `undefined reference` linker errors in the host tests.
+3. **Zombie Unlink Race Condition**: Exited threads were immediately unlinked from the process's `p->threads` linked list before `sys_wait` could examine them. `sys_wait` thus had no reference to the threads' kernel stack pages and could not free them, causing a massive memory leak upon process destruction.
+4. **VMM Map Failure Leaks**: If `vmm_map` failed during ELF loading, the newly allocated physical frame was left dangling and unmapped, meaning `vmm_destroy_address_space` couldn't find it to free it. Similarly, if `sys_spawn` failed after creating `p->cr3`, the address space leaked.
+5. **Keyboard Idle Loop Removal**: V0.6 replaced the V0.5 blocking keyboard idle loop with the V0.6 preemption idle loop, disabling the IRQ1 initialization entirely and breaking the QMP integration test.
+
+**Fixes**:
+1. Rewrote the `sys_spawn` assembly stub using explicit GCC extended assembly constraints `("a" (SYS_SPAWN), "D" (path))` so GCC correctly preserved the `%rdi` register.
+2. Added mock implementations of `serial_write`, `serial_write_hex64`, and `serial_write_dec64` into the host test suite files to resolve linkage failures.
+3. Refactored `thread_exit` to decrement `t->owner->thread_count` but leave the thread linked in `p->threads` as a Zombie. `sys_wait` was updated to iterate over `target->threads` and explicitly `physical_page_free` each one.
+4. Hardened `elf_load` to explicitly call `physical_page_free(frame_phys)` on `vmm_map` failure. Updated `process_spawn` to call `vmm_destroy_address_space(p->cr3)` on any initialization failure.
+5. Extracted `keyboard_init()` into the V0.6 `kernel_main.c` boot sequence and added a keyboard polling mechanism directly into the kernel's idle loop, satisfying both preemption and the QMP integration test.
+
+**Validation**:
+- `tests/integration/v0.6_lifecycle_test.py` proves repeated 10-iteration spawning without any memory leaks or page faults.
+- 100% of all host tests and V0.5 integration tests (ATA, FAT, VFS, NET, KBD) successfully pass concurrently with V0.6 preemption enabled.

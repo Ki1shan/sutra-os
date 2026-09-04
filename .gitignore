@@ -4,6 +4,13 @@ build/
 *.iso
 *.img
 
+# Generated asset, regenerated deterministically by the Makefile from
+# scripts/gen_wallpaper.py -- never a committed blob (see Makefile: bg_wallpaper.bgra)
+*.bgra
+
+# This repo's own history, shipped alongside the source snapshot rather than in it
+git-history-full.bundle
+
 # Python bytecode cache (test harnesses import make_fat_image.py)
 __pycache__/
 *.pyc

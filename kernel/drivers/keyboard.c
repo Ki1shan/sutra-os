@@ -62,23 +62,23 @@ static void keyboard_isr(struct interrupt_frame *frame)
         char c = keyboard_decode_scancode(scancode, g_shift_held);
         if (c) {
             kbd_ring_push(&g_kbd_ring, c); /* full ring drops the newest byte */
+            extern void push_gui_event(uint32_t type, uint32_t d1, uint32_t d2, uint32_t d3);
+            push_gui_event(2, scancode, (uint32_t)c, 0);
         }
+    } else {
+        extern void push_gui_event(uint32_t type, uint32_t d1, uint32_t d2, uint32_t d3);
+        push_gui_event(2, scancode, 0, 0); // Release event
     }
 
-    pic_send_eoi(KBD_IRQ);
+    extern void lapic_eoi(void);
+    lapic_eoi();
 }
 
 void keyboard_init(void)
 {
-    /*
-     * Order matters (pic.h's safety rule): install the gate FIRST, then unmask
-     * the line. The caller guarantees interrupts are globally masked (IF=0)
-     * across this call, so no IRQ1 can be delivered until it later executes STI
-     * — there is no window in which a keyboard interrupt could reach a
-     * not-yet-installed gate or a partially written IDT entry.
-     */
     idt_install_irq_handler(KBD_IRQ, (void *)keyboard_isr);
-    pic_unmask_irq(KBD_IRQ);
+    extern void ioapic_route_irq(uint8_t irq, uint8_t vector);
+    ioapic_route_irq(1, 33);
 }
 
 int keyboard_poll_char(void)

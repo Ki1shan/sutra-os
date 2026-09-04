@@ -45,6 +45,16 @@
 #define SYS_WRITE 1ULL
 #define SYS_EXIT  60ULL
 
+/* Cooperative CPU yield hint from ring 3 (chosen free number, outside the 2..15
+ * block the dispatcher already uses and distinct from write/exit). The desktop
+ * compositor calls it once per render iteration. Under the timer-driven
+ * preemptive scheduler this currently returns immediately — the caller is
+ * genuinely preempted on the next tick, so the CPU IS shared; a cooperative
+ * fast-path switch is deferred until the scheduler's cooperative/preemptive
+ * context paths are reconciled (do NOT call context_switch from the syscall
+ * path before then — see kernel_main.c's mixing hazard note). */
+#define SYS_YIELD 16ULL
+
 /* The only file descriptor F-D understands: standard output -> serial. */
 #define SYSCALL_STDOUT_FD 1ULL
 
@@ -69,6 +79,7 @@
  * lands in the frame's rax slot and is delivered to ring 3 by the resume path.
  * F-D's own user program never trips these (it passes valid arguments), but the
  * ABI is defined correctly so the guard paths are real, not decorative. */
+#define BUDDY_EPERM  1  /* operation not permitted: caller lacks the required capability (v0.8) */
 #define BUDDY_EBADF  9  /* bad file descriptor (fd != stdout) */
 #define BUDDY_EFAULT 14 /* buffer not entirely in ring-3-accessible memory */
 #define BUDDY_EINVAL 22 /* invalid argument (e.g. length past SYSCALL_WRITE_MAX) */

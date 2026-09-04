@@ -221,6 +221,7 @@ int fat_read_file_at(struct fat_fs *fs, const char *name83, uint32_t file_off,
     uint32_t cluster = fat_dirent_first_cluster(ent);
     uint32_t skip    = file_off / bpc;   /* whole clusters before the landing one */
     uint32_t guard   = 0;
+    uint32_t cached_sec = 0xFFFFFFFFu;
 
     /* Advance to the cluster containing file_off. The chain must NOT end before
      * we get there: file_off < size, so a short chain here means a corrupt FAT. */
@@ -231,8 +232,12 @@ int fat_read_file_at(struct fat_fs *fs, const char *name83, uint32_t file_off,
         if (++guard > b->count_of_clusters + 2u) {
             return -3;
         }
-        if (block_read(fs->bd, fat16_entry_sector(b, cluster), 1, g_fat_sec) != 0) {
-            return -4;
+        uint32_t sec = fat16_entry_sector(b, cluster);
+        if (sec != cached_sec) {
+            if (block_read(fs->bd, sec, 1, g_fat_sec) != 0) {
+                return -4;
+            }
+            cached_sec = sec;
         }
         uint16_t next = fat16_entry_in_sector(b, g_fat_sec, cluster);
         if (fat16_is_eoc(next)) {
@@ -272,8 +277,12 @@ int fat_read_file_at(struct fat_fs *fs, const char *name83, uint32_t file_off,
         if (got >= want) {
             break;
         }
-        if (block_read(fs->bd, fat16_entry_sector(b, cluster), 1, g_fat_sec) != 0) {
-            return -4;
+        uint32_t sec = fat16_entry_sector(b, cluster);
+        if (sec != cached_sec) {
+            if (block_read(fs->bd, sec, 1, g_fat_sec) != 0) {
+                return -4;
+            }
+            cached_sec = sec;
         }
         uint16_t next = fat16_entry_in_sector(b, g_fat_sec, cluster);
         if (fat16_is_eoc(next)) {

@@ -36,6 +36,15 @@
 void idt_init(void);
 
 /*
+ * v0.8 SMP: load the (already-built, shared) IDT into THIS CPU's IDTR.
+ * APs call this instead of idt_init(): the descriptor table is global and
+ * built once by the BSP, but IDTR is per-CPU register state that every CPU has
+ * to set for itself. Re-running idt_init() on an AP would rewrite every live
+ * gate while the BSP is dispatching through them.
+ */
+void idt_load(void);
+
+/*
  * Install a hardware-IRQ handler at the PIC-remapped vector for `irq`
  * (0-15 -> vector 0x20+irq, matching pic_remap_and_mask()'s remap and the
  * timer's IRQ0 -> vector 32). The handler is installed behind a DPL-0 64-bit

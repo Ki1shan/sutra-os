@@ -15,13 +15,31 @@
 #ifndef BUDDY_SCHEDULER_H
 #define BUDDY_SCHEDULER_H
 
+#include "../include/spinlock.h"
+
 struct thread; /* forward-declared — see thread.h */
 
 struct scheduler {
     struct thread *ready_head; /* FIFO queue front: next thread to run */
     struct thread *ready_tail; /* FIFO queue back: where new entries are appended */
-    struct thread *current;    /* the thread presently running, or NULL if none yet */
+    struct thread *current;    /* UNUSED since per-CPU state landed: the running thread is get_cpu_local()->current, because with real SMP there is one per CPU. Kept only so the struct layout stays stable for the host tests that zero-init it. */
+    spinlock_t lock;           /* guards ready_head/ready_tail AND every thread's on_rq/on_cpu — one lock, taken irqsave so a holder cannot be preempted into a self-deadlock by its own timer */
 };
+
+/*
+ * v0.8 SMP: ONE lock-protected global ready queue shared by every CPU. Each
+ * CPU pulls its own work from it on its own LAPIC tick, so all N CPUs really
+ * do schedule (that is the property this design exists to provide), while the
+ * single lock is what keeps the queue and the per-thread ownership flags
+ * consistent under genuine concurrency.
+ *
+ * ponytail: one global runqueue lock is the scalability ceiling here. It is
+ * correct at any CPU count but serializes the pick, so at high core counts
+ * the upgrade is per-CPU runqueues plus work stealing (and then a per-CPU
+ * lock ordering discipline). Not built now: nothing in this OS is
+ * throughput-bound, and per-CPU queues would add the load-balancing surface
+ * without changing a single correctness property below.
+ */
 
 void scheduler_init(struct scheduler *s);
 
@@ -54,6 +72,42 @@ void scheduler_enqueue(struct scheduler *s, struct thread *t);
 struct thread *scheduler_pick_next(struct scheduler *s);
 
 /*
+ * v0.8 SMP: the PREEMPTIVE path's picker, called from every CPU's LAPIC-timer
+ * ISR (timer_preempt.c). Two differences from scheduler_pick_next() above,
+ * both load-bearing under real concurrency:
+ *
+ *  1. It does NOT re-queue the outgoing thread. That thread's kernel stack is
+ *     still the stack this CPU is executing on, so making it visible to the
+ *     other CPUs here would let a second CPU iretq onto it and push to the
+ *     same stack. The outgoing thread is parked in get_cpu_local()->prev and
+ *     published later by scheduler_finish_switch().
+ *  2. When the shared queue is empty it returns this CPU's own idle thread
+ *     rather than NULL, so a CPU with nothing to do always has a safe place
+ *     to go — critical because a CPU that stays on a blocked or dying
+ *     thread's stack is a CPU that can never release it.
+ *
+ * Sets next->state = THREAD_RUNNING, next->on_cpu = 1,
+ * get_cpu_local()->{prev,current}. Returns NULL only before idle threads
+ * exist (the boot ticks) or when this CPU is already on idle and the queue is
+ * still empty — in both cases the caller resumes whoever it interrupted.
+ */
+struct thread *scheduler_pick_next_preempt(struct scheduler *s);
+
+/*
+ * v0.8 SMP: completes a preemptive switch. MUST be called only once this CPU
+ * has left `prev`'s kernel stack — i.e. from timer_isr.asm after `mov rsp,
+ * rax`, never from inside the decide function. Clears prev->on_cpu and, if
+ * prev is still runnable (and is not this CPU's private idle thread),
+ * re-queues it for any CPU to pick up.
+ *
+ * This is the exact point where a thread stops being owned by one CPU, so it
+ * is also the point that resolves every wake/reap race: scheduler_unblock()
+ * and reap_process() both key off on_cpu, and both take (or spin on) the same
+ * lock this function takes.
+ */
+void scheduler_finish_switch(struct scheduler *s, struct thread *prev);
+
+/*
  * v0.3 Stage D: the actual glue between scheduling and context
  * switching. The currently-running thread (s->current) voluntarily
  * yields: its state is set to THREAD_READY (this, not
@@ -77,6 +131,15 @@ struct thread *scheduler_pick_next(struct scheduler *s);
  * prevents a NULL dereference if a future caller ever does hit it.
  */
 void scheduler_yield(struct scheduler *s);
+
+/*
+ * Architecture-specific thread switch hook. Defined weakly in scheduler.c
+ * as a no-op so host tests link without change, but overridden strongly by
+ * the architecture (e.g. x86_64 vmm.c) to switch CR3 and update TSS.RSP0
+ * for Address Space Isolation. Called right before the cooperative switch,
+ * and also inside the preemptive switch.
+ */
+void arch_thread_switch(struct thread *next);
 
 /*
  * v0.3 Stage D: the exit counterpart to scheduler_yield(). The

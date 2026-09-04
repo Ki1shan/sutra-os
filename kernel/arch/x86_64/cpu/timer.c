@@ -21,13 +21,11 @@ static uint32_t timer_frequency_hz = 0; /* recorded by timer_init() for uptime m
 void timer_init(uint32_t frequency_hz)
 {
     timer_frequency_hz = frequency_hz;
-    uint32_t divisor = PIT_BASE_FREQUENCY / frequency_hz;
-
-    /* Channel 0, low+high byte access, mode 3 (square wave), binary mode */
-    outb(PIT_COMMAND, 0x36);
-
-    outb(PIT_CHANNEL0_DATA, (uint8_t)(divisor & 0xFF));
-    outb(PIT_CHANNEL0_DATA, (uint8_t)((divisor >> 8) & 0xFF));
+    /* 
+     * V0.7: The PIT is completely removed from the hardware path.
+     * The legacy outb(PIT_COMMAND, ...) calls have been deleted.
+     * This frequency is now considered the target frequency of the LAPIC timer.
+     */
 }
 
 void timer_tick(void)

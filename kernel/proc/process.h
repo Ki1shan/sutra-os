@@ -23,6 +23,8 @@ struct process {
     const char *name; /* debug-only, never parsed/interpreted */
     struct thread *threads; /* head of this process's owned-thread list (intrusive, via thread->proc_next — NOT thread->next, which is the scheduler's ready-queue field; see thread.h) */
     uint64_t thread_count;
+    uint64_t cr3; /* physical address of the PML4 */
+    uint64_t caps; /* v0.8 capability bitmask (kernel/security/capability.h). The authority this process holds; the syscall dispatcher denies (-EPERM) + audits any syscall whose required capability is not set here. Set to 0 (least privilege) by process_init; granted by kernel_main (INIT -> CAP_ALL) or sys_spawn (policy & parent). */
 };
 
 /*
@@ -42,11 +44,41 @@ void process_init(struct process *p, const char *name);
 void process_add_thread(struct process *p, struct thread *t);
 
 /*
- * Unlinks a thread from a process's thread list. Called by
- * thread_exit(). Safe to call on a thread not currently in the list
- * (no-op) — mirrors the PMM's "ignore invalid input rather than corrupt
- * state" philosophy (ADR-0009) at the process/thread level.
+ * v0.6: DELIBERATELY a no-op (see process.c). thread_exit() calls this when a
+ * thread terminates, but the thread is intentionally LEFT linked in the owner's
+ * thread list as a zombie so process_teardown() can later find it and reclaim
+ * its kernel stack + thread-struct page. thread_count is decremented by
+ * thread_exit(), not here. (An earlier revision of this comment claimed it
+ * "unlinks" the thread — that was never what the implementation did.)
  */
 void process_remove_thread(struct process *p, struct thread *t);
+
+struct scheduler;
+int process_spawn(struct process *p, const char *path, struct scheduler *s);
+
+/*
+ * The inverse of process_spawn(): reclaim every physical page the process owns —
+ * each owned (now-terminated) thread's kernel stack and thread-struct page, then
+ * the whole user address space via vmm_destroy_address_space() (ELF pages, user
+ * stack, page tables, PML4). Precondition: every owned thread is TERMINATED and
+ * off-CPU, and the caller runs in a different address space (the reaper, on the
+ * waiting parent thread — see sys_wait). Does NOT free the process struct itself
+ * (the caller owns that allocation). Defined in spawn.c beside process_spawn so
+ * the allocate/free pair stays in lockstep.
+ */
+void process_teardown(struct process *p);
+
+/*
+ * v0.8 SMP: block until process_teardown()'s "every owned thread is off-CPU"
+ * precondition is a MEASURED fact rather than an assumption. Spins on each owned
+ * thread's on_cpu flag (thread.h), which the owning CPU clears only from
+ * scheduler_finish_switch() — i.e. after that CPU's RSP has already moved to a
+ * different thread's frame. Call it immediately before process_teardown() from any
+ * reaper that does not itself own the threads (sys_wait's reap_process); on one CPU
+ * this returned instantly, on N CPUs it is what stops the reaper from freeing a
+ * kernel stack another CPU is still halted on. Must NOT be called holding a lock
+ * the switching-away CPU could need. See process.c for why it terminates.
+ */
+void process_wait_threads_off_cpu(struct process *p);
 
 #endif /* BUDDY_PROCESS_H */

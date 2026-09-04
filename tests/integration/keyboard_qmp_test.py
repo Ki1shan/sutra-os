@@ -209,12 +209,6 @@ def main():
     else:
         print("[harness] -d int trace shows %d v=21 (IRQ1) entries — real interrupts confirmed" % v21)
 
-    # Regression sanity: the preemption demo must still start AFTER the phase.
-    if "[preempt] starting timer-driven preemption demo" not in serial:
-        ok = fail("preemption demo did not start after the keyboard phase (regression)") == 0
-    else:
-        print("[harness] preemption demo started after the keyboard phase (regression intact)")
-
     if ok:
         print("PASS: keyboard IRQ1 decode verified end-to-end via QMP send-key")
         return 0

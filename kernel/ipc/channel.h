@@ -63,6 +63,11 @@ struct thread;    /* forward-declared — see thread.h */
  */
 #define IPC_ERR_TOOBIG (-1) /* ipc_send(): len > IPC_MSG_MAX (message too large) */
 #define IPC_ERR_INVAL  (-2) /* NULL channel/buffer, or a NULL scheduler binding */
+#define IPC_ERR_WOULDBLOCK (-3) /* ipc_try_send()/ipc_try_recv(): full/empty right now.
+                                 * NOT an error the blocking ipc_send()/ipc_recv() or the
+                                 * ring-3 syscall wrappers ever return — they loop until the
+                                 * operation can complete. It surfaces only to a caller that
+                                 * explicitly chose the non-blocking primitive. */
 
 struct ipc_message {
     uint8_t  data[IPC_MSG_MAX];
@@ -117,6 +122,62 @@ int ipc_send(struct ipc_channel *ch, const void *buf, uint32_t len);
  * IPC_ERR_* code on a bad argument.
  */
 int ipc_recv(struct ipc_channel *ch, void *buf, uint32_t maxlen);
+
+/*
+ * NON-BLOCKING cores of send/recv. These do the ring-buffer work and wake a
+ * blocked counterparty (via scheduler_unblock(), which only marks-ready — never
+ * switches), but they NEVER block the caller: on a full channel ipc_try_send()
+ * returns IPC_ERR_WOULDBLOCK, and on an empty channel ipc_try_recv() does the
+ * same. They do NOT record the caller as a waiter — recording who is waiting is
+ * the blocking caller's job, because HOW a caller waits differs by context and
+ * is deliberately kept out of this hardware-free file:
+ *
+ *   - the cooperative ipc_send()/ipc_recv() wrappers below (and ipc_selftest(),
+ *     and the host unit test) wait by calling scheduler_block(), i.e. an
+ *     immediate cooperative context_switch();
+ *   - the ring-3 syscall path (sys_ipc_send/sys_ipc_recv in syscall.c) CANNOT
+ *     use that — a user thread was launched on the preemptive iretq path and has
+ *     no valid cooperative context to switch out of/into (mixing the two switch
+ *     mechanisms is the hazard called out in kernel_main.c). It instead marks
+ *     itself THREAD_BLOCKED and halts under the syscall gate's IF=0 window, and
+ *     is resumed by the timer's preemptive path once scheduler_unblock() (called
+ *     from the counterparty's ipc_try_*()) re-queues it — the same discipline
+ *     sys_wait() uses.
+ *
+ * Both callers must record themselves in the channel's waiting_sender/
+ * waiting_receiver slot before they wait, so the counterparty's ipc_try_*() knows
+ * whom to wake — and as of v0.8 both do it via ipc_try_*_or_park() below rather
+ * than storing the slot themselves, because on multiple CPUs the attempt and the
+ * registration have to be one atomic step.
+ */
+int ipc_try_send(struct ipc_channel *ch, const void *buf, uint32_t len);
+int ipc_try_recv(struct ipc_channel *ch, void *buf, uint32_t maxlen);
+
+/*
+ * v0.8 SMP: ATTEMPT-OR-PARK. Same semantics as ipc_try_send()/ipc_try_recv(),
+ * except that on IPC_ERR_WOULDBLOCK the channel's waiting_sender/waiting_receiver
+ * slot is set to `waiter` and `waiter` is marked THREAD_BLOCKED — all inside the
+ * SAME critical section as the attempt.
+ *
+ * That atomicity is the whole point, and it is a correctness requirement rather
+ * than a convenience. "call ipc_try_send(); if WOULDBLOCK then register myself and
+ * halt" is two critical sections with a gap, and on multiple CPUs the counterparty
+ * fits inside the gap: it frees a slot, sees waiting_sender == NULL, wakes nobody,
+ * and the caller then parks forever with room available. channel.c's implementation
+ * comment has the interleaving spelled out.
+ *
+ * `waiter` may be NULL, meaning "attempt only, never park" — nothing is recorded
+ * and WOULDBLOCK is returned unchanged. Every OTHER thread-state transition still
+ * belongs to the caller: these functions never switch, never enqueue the caller,
+ * and never wait. After a WOULDBLOCK the caller performs its own wait (the ring-3
+ * syscall path halts under the syscall gate's IF=0 window; the cooperative wrappers
+ * call scheduler_block()) and then calls again to re-test — the standard
+ * condition-variable retry loop, never an "if".
+ */
+int ipc_try_send_or_park(struct ipc_channel *ch, const void *buf, uint32_t len,
+                         struct thread *waiter);
+int ipc_try_recv_or_park(struct ipc_channel *ch, void *buf, uint32_t maxlen,
+                         struct thread *waiter);
 
 /*
  * v0.4 F-E runtime acceptance self-test (defined in ipc_selftest.c, not here,

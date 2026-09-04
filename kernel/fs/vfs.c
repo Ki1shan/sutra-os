@@ -17,15 +17,20 @@
  *
  * Lightweight + not re-entrant (rule 5): fixed-size tables and ONE shared staging
  * buffer, so at most one write handle exists at a time (a second write-open gets
- * VFS_EBUSY). fat.c's own static sector buffers are likewise shared; the only
- * caller is the single-threaded boot self-test in the interrupts-masked window.
- * Memory movement uses vfs_copy() — a byte-wise copy through VOLATILE pointers,
- * the same nm-clean discipline as fat_copy()/ipc_copy(): at -O2 GCC would
+ * VFS_EBUSY). Memory movement uses vfs_copy() — a byte-wise copy through VOLATILE
+ * pointers, the same nm-clean discipline as fat_copy()/ipc_copy(): at -O2 GCC would
  * otherwise lower a length-counted copy to a memcpy the freestanding kernel does
  * not link.
+ *
+ * v0.8 SMP: that "not re-entrant" used to be guaranteed by there being exactly one
+ * caller — the single-threaded boot self-test in the interrupts-masked window. It is
+ * no longer: SYS_FILE_OPEN/READ/WRITE/CLOSE are ring-3 syscalls, and on N CPUs two
+ * user processes reach these tables at the same time. Every entry point is therefore
+ * serialised by ONE lock (see g_vfs_lock below).
  */
 
 #include "vfs.h"
+#include "../include/spinlock.h"
 #include <stdint.h>
 
 static struct vfs_mount g_mounts[VFS_MAX_MOUNTS];
@@ -36,6 +41,38 @@ static struct vfs_file  g_files[VFS_MAX_OPEN];
  * One buffer => one writer at a time (rule 5). */
 static uint8_t g_stage[VFS_MAX_FILE_BYTES];
 static int     g_write_fd = -1;
+
+/*
+ * v0.8 SMP: ONE lock over the mount table, the handle table, the staging buffer,
+ * AND the fat.c/ata.c call sites reached from here.
+ *
+ * The races it closes are all test-then-claim or read-modify-write on the statics
+ * above, and each one is a real corruption rather than a theoretical one:
+ *   - vfs_open(WRONLY): `if (g_write_fd >= 0) return EBUSY;` ... `g_write_fd = fd;`
+ *     Two CPUs both pass the check and both get a write handle, and then both append
+ *     into the SAME g_stage at their own h->size — two files' bytes interleaved in
+ *     one buffer, and whichever closes second commits the mixture.
+ *   - vfs_fd_alloc(): scans for `!used` and the caller sets `used = 1` afterwards, so
+ *     two CPUs are handed the SAME fd and each overwrites the other's fs/name/size.
+ *   - vfs_read(): `h->offset += got` and vfs_write(): `h->size += len` are
+ *     load-modify-stores on shared handles.
+ *
+ * The lock is held ACROSS the fat_*() calls on purpose, not by oversight: fat.c
+ * keeps its own static sector buffers and ata.c its own single drive, so the FAT
+ * layer is exactly as shared as this one. Deadlock-free because every wait below it
+ * is a bounded poll — ata.c takes no locks and waits on drive status, never on an
+ * IRQ (its header says so, and IF=0 here would make an IRQ wait hang), so a holder
+ * always makes progress to its unlock.
+ *
+ * ponytail: one coarse FS lock held across block I/O, so a second CPU's file syscall
+ * waits out the first one's disk access. Fine for a boot-time-config workload of a
+ * handful of small files; split into per-handle locks plus a separate fat/ata lock
+ * once fat.c takes per-call sector buffers.
+ *
+ * Lock order: leaf. Nothing is taken while holding it (fat/ata take none), so it can
+ * never participate in a cycle.
+ */
+static spinlock_t g_vfs_lock = SPINLOCK_INIT;
 
 /* Volatile byte copy — see file header (nm-clean; no lowered memcpy). */
 static void vfs_copy(void *dst, const void *src, uint32_t len)
@@ -61,6 +98,7 @@ static void vfs_name_copy(char *dst, const char *src)
 
 void vfs_reset(void)
 {
+    uint64_t lf = spin_lock_irqsave(&g_vfs_lock);
     for (uint32_t i = 0; i < VFS_MAX_MOUNTS; i++) {
         g_mounts[i].used = 0;
     }
@@ -68,9 +106,18 @@ void vfs_reset(void)
         g_files[i].used = 0;
     }
     g_write_fd = -1;
+    spin_unlock_irqrestore(&g_vfs_lock, lf);
 }
 
-int vfs_mount_fs(const char *prefix, struct fat_fs *fs)
+/*
+ * Each public entry point below is a thin lock wrapper around a *_locked() body that
+ * holds the original logic verbatim. Wrappers rather than a lock/unlock pair around
+ * every `return` because vfs_open() alone has eleven exits — one missed unlock there
+ * would wedge every file syscall on every CPU forever, and a spinlock is not
+ * recursive so it cannot be papered over. The bodies are static and only ever called
+ * with the lock held.
+ */
+static int vfs_mount_fs_locked(const char *prefix, struct fat_fs *fs)
 {
     if (!prefix || !fs || prefix[0] == '\0') {
         return VFS_EINVAL;
@@ -98,7 +145,15 @@ int vfs_mount_fs(const char *prefix, struct fat_fs *fs)
     return VFS_ENOMOUNT;
 }
 
-int vfs_open(const char *path, uint32_t flags, int *out_fd)
+int vfs_mount_fs(const char *prefix, struct fat_fs *fs)
+{
+    uint64_t lf = spin_lock_irqsave(&g_vfs_lock);
+    int r = vfs_mount_fs_locked(prefix, fs);
+    spin_unlock_irqrestore(&g_vfs_lock, lf);
+    return r;
+}
+
+static int vfs_open_locked(const char *path, uint32_t flags, int *out_fd)
 {
     if (!path || !out_fd) {
         return VFS_EINVAL;
@@ -168,7 +223,16 @@ int vfs_open(const char *path, uint32_t flags, int *out_fd)
     return VFS_OK;
 }
 
-/* Is `fd` a live handle in the given mode? mode 0 = read handle, 1 = write. */
+int vfs_open(const char *path, uint32_t flags, int *out_fd)
+{
+    uint64_t lf = spin_lock_irqsave(&g_vfs_lock);
+    int r = vfs_open_locked(path, flags, out_fd);
+    spin_unlock_irqrestore(&g_vfs_lock, lf);
+    return r;
+}
+
+/* Is `fd` a live handle in the given mode? mode 0 = read handle, 1 = write.
+ * Caller holds g_vfs_lock — this reads g_files[]. */
 static int vfs_fd_ok(int fd, int want_writing)
 {
     if (fd < 0 || fd >= (int)VFS_MAX_OPEN) {
@@ -180,7 +244,7 @@ static int vfs_fd_ok(int fd, int want_writing)
     return g_files[fd].writing == want_writing;
 }
 
-int vfs_read(int fd, void *buf, uint32_t len, uint32_t *out_read)
+static int vfs_read_locked(int fd, void *buf, uint32_t len, uint32_t *out_read)
 {
     if (!buf || !out_read || !vfs_fd_ok(fd, 0)) {
         if (out_read) {
@@ -203,7 +267,15 @@ int vfs_read(int fd, void *buf, uint32_t len, uint32_t *out_read)
     return VFS_OK;
 }
 
-int vfs_write(int fd, const void *buf, uint32_t len, uint32_t *out_written)
+int vfs_read(int fd, void *buf, uint32_t len, uint32_t *out_read)
+{
+    uint64_t lf = spin_lock_irqsave(&g_vfs_lock);
+    int r = vfs_read_locked(fd, buf, len, out_read);
+    spin_unlock_irqrestore(&g_vfs_lock, lf);
+    return r;
+}
+
+static int vfs_write_locked(int fd, const void *buf, uint32_t len, uint32_t *out_written)
 {
     if (!buf || !out_written || !vfs_fd_ok(fd, 1)) {
         if (out_written) {
@@ -225,7 +297,15 @@ int vfs_write(int fd, const void *buf, uint32_t len, uint32_t *out_written)
     return VFS_OK;
 }
 
-int vfs_close(int fd)
+int vfs_write(int fd, const void *buf, uint32_t len, uint32_t *out_written)
+{
+    uint64_t lf = spin_lock_irqsave(&g_vfs_lock);
+    int r = vfs_write_locked(fd, buf, len, out_written);
+    spin_unlock_irqrestore(&g_vfs_lock, lf);
+    return r;
+}
+
+static int vfs_close_locked(int fd)
 {
     if (fd < 0 || fd >= (int)VFS_MAX_OPEN || !g_files[fd].used) {
         return VFS_EBADF;
@@ -256,4 +336,29 @@ int vfs_close(int fd)
     case -1:   return VFS_EINVAL;   /* name not 8.3 (validated at open: n/a)     */
     default:   return VFS_EIO;      /* -4 block error, or anything unexpected    */
     }
+}
+
+int vfs_close(int fd)
+{
+    uint64_t lf = spin_lock_irqsave(&g_vfs_lock);
+    int r = vfs_close_locked(fd);
+    spin_unlock_irqrestore(&g_vfs_lock, lf);
+    return r;
+}
+
+int vfs_seek(int fd, uint32_t offset)
+{
+    uint64_t lf = spin_lock_irqsave(&g_vfs_lock);
+    int r;
+    if (fd < 0 || (unsigned int)fd >= VFS_MAX_OPEN || !g_files[fd].used) {
+        r = VFS_EBADF;
+    } else if (g_files[fd].writing) {
+        r = VFS_ENOTSUP;
+    } else {
+        if (offset > g_files[fd].size) offset = g_files[fd].size;
+        g_files[fd].offset = offset;
+        r = VFS_OK;
+    }
+    spin_unlock_irqrestore(&g_vfs_lock, lf);
+    return r;
 }

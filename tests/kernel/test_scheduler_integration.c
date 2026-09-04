@@ -29,12 +29,22 @@
  */
 
 #include <stdio.h>
-#include <string.h>
 #include <stdint.h>
+#include <assert.h>
+#include <string.h>
+
 #include "../../kernel/proc/process.h"
 #include "../../kernel/proc/thread.h"
+#include "../../kernel/include/cpu_local.h"
 #include "../../kernel/proc/scheduler.h"
+#include "../../kernel/include/cpu_local.h"
+#include "../../kernel/mm/pmm.h"
 #include "../../kernel/arch/x86_64/cpu/context.h"
+
+// Mock serial for host tests
+void serial_write(const char *msg) { (void)msg; }
+void serial_write_hex64(uint64_t val) { (void)val; }
+void serial_write_dec64(uint64_t val) { (void)val; }
 
 #define ITERATIONS 3
 

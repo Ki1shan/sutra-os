@@ -140,6 +140,20 @@ def main(argv):
     out = pos[0]
     size = int(pos[1]) if len(pos) > 1 else 16
     files = build_scratch_image(out, size) if scratch else build_image(out, size)
+    
+    import os
+    if os.path.exists("user/init.elf"):
+        subprocess.run(["mcopy", "-i", out, "user/init.elf", "::/INIT.ELF"], check=True)
+        files["INIT.ELF"] = open("user/init.elf", "rb").read()
+
+    if os.path.exists("user/sutra_test.elf"):
+        subprocess.run(["mcopy", "-i", out, "user/sutra_test.elf", "::/SUTRA.ELF"], check=True)
+        files["SUTRA.ELF"] = open("user/sutra_test.elf", "rb").read()
+    if os.path.exists("user/child.elf"):
+
+        subprocess.run(["mcopy", "-i", out, "user/child.elf", "::/CHILD.ELF"], check=True)
+        files["CHILD.ELF"] = open("user/child.elf", "rb").read()
+
     kind = "scratch/write" if scratch else "read"
     print("authored FAT16 %s image %s (%d MiB) with:" % (kind, out, size))
     for name, data in files.items():

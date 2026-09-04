@@ -37,4 +37,18 @@ uint64_t timer_preempt_decide_core(struct scheduler *s, uint64_t current_rsp);
  * participates in. */
 uint64_t timer_preempt_decide(uint64_t current_rsp);
 
+/*
+ * v0.8 SMP: called ONLY from timer_isr.asm, immediately after `mov rsp, rax`
+ * has moved this CPU onto the incoming thread's frame and before the register
+ * pops. Publishes the outgoing thread (get_cpu_local()->prev) back to the
+ * shared ready queue via scheduler_finish_switch().
+ *
+ * It cannot live inside timer_preempt_decide(): at that point this CPU is
+ * still executing on the outgoing thread's kernel stack, and a second CPU
+ * that picked the thread up would iretq onto that same stack. The whole
+ * reason this is a separate function is that only the assembly knows when RSP
+ * has actually moved.
+ */
+void sched_post_switch(void);
+
 #endif /* BUDDY_TIMER_PREEMPT_H */

@@ -251,4 +251,7 @@ int vfs_write(int fd, const void *buf, uint32_t len, uint32_t *out_written);
  * VFS_EBADF (not an open handle). */
 int vfs_close(int fd);
 
+/* Seek read handle `fd` to `offset`. */
+int vfs_seek(int fd, uint32_t offset);
+
 #endif /* BUDDY_FS_VFS_H */

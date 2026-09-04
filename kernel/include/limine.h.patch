@@ -1,0 +1,19 @@
+--- kernel/include/limine.h
++++ kernel/include/limine.h
+@@ -186,8 +186,9 @@
+ 
+ struct limine_hhdm_response {
+     uint64_t revision;
+-struct limine_hhdm_request {
+-    uint64_t id[4];
+-    uint64_t revision;
+-    LIMINE_PTR(struct limine_hhdm_response *) response;
++    uint64_t offset;
+ };
+ 
++struct limine_hhdm_request {
++    uint64_t id[4];
++    uint64_t revision;
++    LIMINE_PTR(struct limine_hhdm_response *) response;
++};
++

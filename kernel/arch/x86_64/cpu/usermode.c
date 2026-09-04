@@ -30,10 +30,12 @@ static uint64_t map_user_page(uint64_t va, uint64_t flags)
 {
     void *frame = physical_page_alloc();
     if (frame == NULL) {
+        serial_write("PHYS ALLOC FAILED\n");
         return 0;
     }
     uint64_t phys = (uint64_t)(uintptr_t)frame;
-    if (!vmm_map(va, phys, flags)) {
+    if (!vmm_map(vmm_get_active_pml4_virt(), va, phys, flags)) {
+        serial_write("VMM MAP FAILED\n");
         physical_page_free(frame);
         return 0;
     }
@@ -43,9 +45,9 @@ static uint64_t map_user_page(uint64_t va, uint64_t flags)
 /* Reverse of map_user_page: unmap and release the backing frame if present. */
 static void unmap_user_page(uint64_t va)
 {
-    uint64_t phys = vmm_translate(va);
+    uint64_t phys = vmm_translate(vmm_get_active_pml4_virt(), va);
     if (phys != VMM_NOT_MAPPED) {
-        vmm_unmap(va);
+        vmm_unmap(vmm_get_active_pml4_virt(), va);
         physical_page_free((void *)(uintptr_t)(phys & VMM_ADDR_MASK));
     }
 }
@@ -66,8 +68,8 @@ static void unmap_user_page(uint64_t va)
  */
 static int install_user_program(const uint8_t *prog, size_t len)
 {
-    if (vmm_translate(RING3_STUB_VA) != VMM_NOT_MAPPED ||
-        vmm_translate(RING3_STACK_VA) != VMM_NOT_MAPPED) {
+    if (vmm_translate(vmm_get_active_pml4_virt(), RING3_STUB_VA) != VMM_NOT_MAPPED ||
+        vmm_translate(vmm_get_active_pml4_virt(), RING3_STACK_VA) != VMM_NOT_MAPPED) {
         serial_write("[usermode] FAIL: a target user VA is already mapped — aborting\n");
         return 0;
     }
@@ -96,7 +98,7 @@ static int install_user_program(const uint8_t *prog, size_t len)
     /* Seal W^X: drop WRITE from the code page (keep USER; executable, since we
      * pass no NX). A subsequent user write to it now faults — proven by the
      * up_bad_write_ro separation case. */
-    if (!vmm_protect(RING3_STUB_VA, VMM_PRESENT | VMM_USER)) {
+    if (!vmm_protect(vmm_get_active_pml4_virt(), RING3_STUB_VA, VMM_PRESENT | VMM_USER)) {
         serial_write("[usermode] FAIL: vmm_protect could not seal the code page read-only\n");
         unmap_user_page(RING3_STUB_VA);
         unmap_user_page(RING3_STACK_VA);
@@ -115,6 +117,10 @@ static void teardown_user_program(void)
 
 void usermode_selftest(void)
 {
+    extern uint64_t pmm_free_pages(void); extern void serial_write(const char *); extern void serial_write_dec64(uint64_t);
+    serial_write("Free pages before usermode: ");
+    serial_write_dec64(pmm_free_pages());
+    serial_write("\n");
     const uint64_t user_cs = GDT_SEL_UCODE | 3; /* 0x23 */
     const uint64_t user_ss = GDT_SEL_UDATA | 3; /* 0x1b */
 

@@ -106,6 +106,34 @@ struct thread {
      * for why that mixed case is explicitly deferred, not solved here.
      */
     uint64_t preempt_rsp;
+
+    /* v0.6 Address Space Isolation - Ring 3 bootstrap state */
+    uint64_t user_entry;
+    uint64_t user_stack;
+
+    /*
+     * v0.8 SMP ownership flags. Both are mutated ONLY while holding
+     * scheduler->lock, and the pair is what makes "one thread runs on at
+     * most one CPU" a structural property instead of a caller-discipline
+     * convention:
+     *
+     *   on_cpu  1 from the moment a CPU makes this thread its ->current
+     *           until that CPU has physically left this thread's kernel
+     *           stack (scheduler_finish_switch(), reached from
+     *           timer_isr.asm AFTER `mov rsp, rax`). While set, no other
+     *           CPU may queue or run the thread, and reap_process() must
+     *           not free its stack.
+     *   on_rq   1 exactly while the thread is linked into the ready queue.
+     *           Checked before every enqueue: a double enqueue would splice
+     *           the intrusive `next` list into a cycle, which the old
+     *           uniprocessor code avoided only because each wake path
+     *           happened to clear its waiter slot first.
+     *
+     * The two are mutually exclusive by construction, so a dequeued thread
+     * is always safe to run and a queued thread is never live on a CPU.
+     */
+    int on_cpu;
+    int on_rq;
 };
 
 /*
@@ -232,5 +260,12 @@ void thread_exit(struct thread *t);
  * thread_prepare_entry()'s `entry` parameter.
  */
 void thread_prepare_preemptive_entry(struct thread *t, void (*entry)(void));
+
+/*
+ * v0.6 Address Space Isolation: Prepare a thread to start in user mode.
+ * Similar to thread_prepare_preemptive_entry, but sets CS/SS to ring 3
+ * and uses the user_entry/user_stack from the thread structure.
+ */
+void thread_prepare_user_entry(struct thread *t);
 
 #endif /* BUDDY_THREAD_H */

@@ -38,6 +38,8 @@
 #define VMM_PRESENT (1ULL << 0)
 #define VMM_WRITE   (1ULL << 1)
 #define VMM_USER    (1ULL << 2)
+#define VMM_PWT     (1ULL << 3) /* Page-level Write-Through */
+#define VMM_PCD     (1ULL << 4) /* Page-level Cache Disable (UC memory) */
 #define VMM_HUGE    (1ULL << 7) /* PS: this entry maps a large page, not a table */
 #define VMM_NX      (1ULL << 63) /* No-eXecute (v0.4 F-F): needs EFER.NXE — set by
                                   * vmm_enable_nx(). Lives in bit 63, ABOVE the
@@ -137,9 +139,21 @@ void vmm_enable_nx(void);
  *   vmm_map:       returns 1 on success, 0 if the PMM is exhausted.
  *   vmm_unmap:     returns 1 if a present mapping was cleared, else 0.
  *   vmm_translate: returns the physical address, or VMM_NOT_MAPPED. */
-int      vmm_map(uint64_t virt, uint64_t phys, uint64_t flags);
-int      vmm_unmap(uint64_t virt);
-uint64_t vmm_translate(uint64_t virt);
+uint64_t vmm_new_address_space(void);
+void     vmm_destroy_address_space(uint64_t pml4_phys);
+void     vmm_switch_address_space(uint64_t pml4_phys);
+uint64_t *vmm_get_active_pml4_virt(void);
+
+/*
+ * v0.8 SMP: record the address space this CPU is currently running in, into
+ * this CPU's cpu_local. Called once per CPU during bring-up (the BSP from
+ * vmm_init(), each AP from ap_main()) BEFORE any code on that CPU calls
+ * vmm_get_active_pml4_virt() — which lapic_init()/ioapic_init() do.
+ */
+void     vmm_cpu_init(void);
+int      vmm_map(uint64_t *pml4_virt, uint64_t virt, uint64_t phys, uint64_t flags);
+int      vmm_unmap(uint64_t *pml4_virt, uint64_t virt);
+uint64_t vmm_translate(uint64_t *pml4_virt, uint64_t virt);
 
 /*
  * v0.4 F-F: change the permission flags of an ALREADY-MAPPED 4 KiB page,
@@ -147,7 +161,7 @@ uint64_t vmm_translate(uint64_t virt);
  * writable so the kernel can populate it, then re-protected read-only (+exec)
  * before ring 3 ever runs it. Non-creating walk; returns 1 on success, 0 if the
  * page is not currently mapped (nothing to re-permission). Re-flushes the TLB. */
-int      vmm_protect(uint64_t virt, uint64_t flags);
+int      vmm_protect(uint64_t *pml4_virt, uint64_t virt, uint64_t flags);
 
 /* Page-fault service hook, called by the vector-14 handler (idt.c). Returns
  * 1 if the fault was serviced (a mapping was installed; retry the faulting

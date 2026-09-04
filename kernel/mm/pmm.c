@@ -7,6 +7,7 @@
 
 #include "pmm.h"
 #include "../include/limine.h"
+#include "../include/spinlock.h"
 
 /*
  * Two bitmaps, not one — this is the ADR-0009 fix.
@@ -28,6 +29,8 @@ static uint8_t usable_bitmap[PMM_BITMAP_BYTES];
 
 static uint64_t total_usable_frames = 0;
 static uint64_t free_frame_count = 0;
+
+static spinlock_t pmm_lock = SPINLOCK_INIT;
 
 /*
  * HHDM offset for physical<->virtual translation (see pmm.h). 0 until the
@@ -128,13 +131,17 @@ void pmm_init(struct limine_memmap_response *memmap)
 
 void *physical_page_alloc(void)
 {
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
     for (uint64_t frame = 0; frame < PMM_MAX_FRAMES; frame++) {
         if (!bitmap_test(frame_bitmap, frame)) {
             bitmap_set(frame_bitmap, frame);
             free_frame_count--;
-            return (void *)(uintptr_t)(frame * PMM_PAGE_SIZE);
+            void *ret = (void *)(uintptr_t)(frame * PMM_PAGE_SIZE);
+            spin_unlock_irqrestore(&pmm_lock, flags);
+            return ret;
         }
     }
+    spin_unlock_irqrestore(&pmm_lock, flags);
     return NULL;
 }
 
@@ -163,12 +170,17 @@ void physical_page_free(void *phys_addr)
         return; /* never USABLE memory — reserved, kernel image, frame 0, etc: reject, don't corrupt */
     }
 
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    
     if (!bitmap_test(frame_bitmap, frame)) {
+        spin_unlock_irqrestore(&pmm_lock, flags);
         return; /* already free: double-free (or freeing a never-allocated-but-usable frame) is a no-op */
     }
 
     bitmap_clear(frame_bitmap, frame);
     free_frame_count++;
+    
+    spin_unlock_irqrestore(&pmm_lock, flags);
 }
 
 void *physical_pages_alloc_contiguous(size_t count)
@@ -176,6 +188,8 @@ void *physical_pages_alloc_contiguous(size_t count)
     if (count == 0) {
         return NULL;
     }
+
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
 
     /* Scan for the first run of `count` consecutive free frames. free ==
      * bit clear in frame_bitmap. Frame 0 is permanently set (never free), so
@@ -196,13 +210,16 @@ void *physical_pages_alloc_contiguous(size_t count)
                     bitmap_set(frame_bitmap, f);
                     free_frame_count--;
                 }
-                return (void *)(uintptr_t)(run_start * PMM_PAGE_SIZE);
+                void *ret = (void *)(uintptr_t)(run_start * PMM_PAGE_SIZE);
+                spin_unlock_irqrestore(&pmm_lock, flags);
+                return ret;
             }
         } else {
             run_len = 0;   /* a used frame breaks the run */
         }
     }
-    return NULL;   /* no contiguous run of `count` free frames */
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return NULL;
 }
 
 void physical_pages_free_contiguous(void *phys_addr, size_t count)

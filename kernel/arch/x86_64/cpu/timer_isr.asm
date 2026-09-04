@@ -56,6 +56,7 @@ section .text
 
 global timer_isr_entry
 extern timer_preempt_decide  ; kernel/arch/x86_64/cpu/timer_preempt.c
+extern sched_post_switch     ; ditto — v0.8 SMP switch completion (see below)
                               ; uint64_t timer_preempt_decide(uint64_t current_rsp);
                               ; returns the rsp to resume with — either
                               ; the same one handed in (no switch) or a
@@ -118,6 +119,32 @@ timer_isr_entry:
     and rsp, -16
     call timer_preempt_decide
     mov rsp, rax
+
+    ; ------------------------------------------------------------------
+    ; v0.8 SMP hand-off point. RSP now points at the INCOMING thread's
+    ; frame, so this CPU has physically left the OUTGOING thread's kernel
+    ; stack — and that is the earliest instant at which the outgoing
+    ; thread may be published back to the shared ready queue. Doing it
+    ; one instruction earlier (i.e. inside timer_preempt_decide, where
+    ; the pre-SMP code re-queued it) means another CPU can dequeue that
+    ; thread and iretq onto the very stack this CPU is still standing on
+    ; — two CPUs, one kernel stack, mutual corruption. Linux splits its
+    ; switch at exactly this seam for exactly this reason
+    ; (finish_task_switch).
+    ;
+    ; Safe to make a C call here: all 15 GPRs below are dead (they are
+    ; about to be overwritten by the pops from the frame), and rbp is
+    ; callee-saved across the call so it survives to restore rsp. The
+    ; `and rsp, -16` is a REAL alignment fix in this spot, not the
+    ; defensive no-op it is above: a synthetic first-entry frame
+    ; (thread_prepare_preemptive_entry) has its rsp manufactured, not
+    ; derived from a hardware interrupt push, so the arithmetic reasoned
+    ; through above does not apply to it.
+    mov rbp, rsp
+    and rsp, -16
+    call sched_post_switch
+    mov rsp, rbp
+    ; ------------------------------------------------------------------
 
     pop r15
     pop r14

@@ -125,3 +125,10 @@ uint16_t pic_get_mask(void)
     /* Master = low byte (IRQ0-7), slave = high byte (IRQ8-15). */
     return (uint16_t)((uint16_t)inb(PIC1_DATA) | ((uint16_t)inb(PIC2_DATA) << 8));
 }
+
+void pic_disable(void) {
+    outb(PIC1_DATA, 0xFF);
+    outb(PIC2_DATA, 0xFF);
+    extern void serial_write(const char*);
+    serial_write("[pic] Legacy 8259 PICs successfully disabled.\n");
+}

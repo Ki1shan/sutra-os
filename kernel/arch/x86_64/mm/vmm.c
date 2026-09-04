@@ -8,8 +8,13 @@
  */
 
 #include "vmm.h"
+#include "../../../include/spinlock.h"
 #include "../../../mm/pmm.h"
 #include "../../../drivers/serial.h"
+#include "../../../proc/thread.h"
+#include "../../../proc/process.h"
+#include "../../../include/cpu_local.h" /* v0.8 SMP: the active address space is PER-CPU */
+#include "../cpu/gdt.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -24,12 +29,29 @@
 #define VMM_TEST_VA       0xFFFFFF0000000000ULL
 #define VMM_TEST_SENTINEL 0xBADC0FFEE0DDF00DULL
 
-static uint64_t *g_pml4_virt; /* dereferenceable pointer to the active PML4 */
-static uint64_t  g_pml4_phys;
+/*
+ * v0.8 SMP: THE KERNEL/BOOT address space — the template, not "the active
+ * one". Before SMP these two variables tried to be both, and
+ * vmm_switch_address_space() overwrote them on every CR3 load. With two CPUs
+ * running two different processes there is no such thing as "the" active PML4:
+ * vmm_get_active_pml4_virt() would hand CPU A a pointer to CPU B's page
+ * tables, so a mapping request would be authored into the wrong process's
+ * address space. The live address space is per-CPU state (cpu_local
+ * ->active_cr3 / ->active_pml4_virt); these stay pinned to the boot PML4 and
+ * are only ever read.
+ *
+ * That also makes vmm_new_address_space()'s kernel-half clone correct BY
+ * CONSTRUCTION rather than by transitivity: it copies from the kernel
+ * template instead of from whichever address space happened to be loaded.
+ */
+static uint64_t *g_kernel_pml4_virt; /* dereferenceable pointer to the KERNEL PML4 */
+static uint64_t  g_kernel_pml4_phys;
 
 /* One-shot demand-fault expectation for the self-test (page-aligned;
  * 0 = nothing expected, so every real fault stays fatal). */
 static volatile uint64_t g_expected_fault_page;
+static spinlock_t vmm_lock = {0};
+
 
 static inline uint64_t read_cr3(void)
 {
@@ -145,6 +167,7 @@ static uint64_t *next_table(uint64_t *table, uint64_t index, int create,
 
     if (entry & VMM_PRESENT) {
         if (entry & VMM_HUGE) {
+            extern void serial_write(const char*); serial_write("VMM_HUGE!!\n");
             return NULL; /* large page here: not a sub-table (4 KiB only) */
         }
         return table_virt(entry);
@@ -156,6 +179,8 @@ static uint64_t *next_table(uint64_t *table, uint64_t index, int create,
 
     void *frame = physical_page_alloc();
     if (frame == NULL) {
+        extern void serial_write(const char *);
+        serial_write("NEXT_TABLE_PMM_NULL\n");
         return NULL; /* PMM exhausted */
     }
     uint64_t phys = (uint64_t)(uintptr_t)frame;
@@ -167,16 +192,125 @@ static uint64_t *next_table(uint64_t *table, uint64_t index, int create,
     return nt;
 }
 
+uint64_t vmm_new_address_space(void)
+{
+    void *frame = physical_page_alloc();
+    if (frame == NULL) return 0;
+    uint64_t phys = (uint64_t)(uintptr_t)frame;
+    uint64_t *pml4 = (uint64_t *)pmm_phys_to_virt(phys);
+    zero_frame(pml4);
+    
+    /* Copy the kernel half (indices 256 to 511) from the KERNEL PML4 — see
+     * the g_kernel_pml4_virt comment. The shared higher half is what keeps
+     * every kernel stack mapped across a mid-interrupt CR3 switch, which is
+     * the property the whole SMP scheduler stands on. */
+    for (int i = 256; i < 512; i++) {
+        pml4[i] = g_kernel_pml4_virt[i];
+    }
+    return phys;
+}
+
+void vmm_destroy_address_space(uint64_t pml4_phys)
+{
+    if (pml4_phys == 0) return;
+    uint64_t *pml4 = (uint64_t *)pmm_phys_to_virt(pml4_phys);
+    
+    for (int i = 0; i < 256; i++) {
+        if (pml4[i] & VMM_PRESENT) {
+            uint64_t *pdpt = table_virt(pml4[i]);
+            for (int j = 0; j < 512; j++) {
+                if (pdpt[j] & VMM_PRESENT) {
+                    uint64_t *pd = table_virt(pdpt[j]);
+                    for (int k = 0; k < 512; k++) {
+                        if (pd[k] & VMM_PRESENT) {
+                            uint64_t *pt = table_virt(pd[k]);
+                            for (int m = 0; m < 512; m++) {
+                                if (pt[m] & VMM_PRESENT) {
+                                    physical_page_free((void *)(uintptr_t)vmm_entry_phys(pt[m]));
+                                }
+                            }
+                            physical_page_free((void *)(uintptr_t)vmm_entry_phys(pd[k]));
+                        }
+                    }
+                    physical_page_free((void *)(uintptr_t)vmm_entry_phys(pdpt[j]));
+                }
+            }
+            physical_page_free((void *)(uintptr_t)vmm_entry_phys(pml4[i]));
+        }
+    }
+    physical_page_free((void *)(uintptr_t)pml4_phys);
+}
+
+void vmm_switch_address_space(uint64_t pml4_phys)
+{
+    /* v0.8 SMP: record what THIS CPU just loaded, in this CPU's own slot. */
+    struct cpu_local *cpu = get_cpu_local();
+    if (cpu) {
+        cpu->active_cr3 = pml4_phys;
+        cpu->active_pml4_virt = (uint64_t *)pmm_phys_to_virt(pml4_phys);
+    }
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(pml4_phys) : "memory");
+}
+
+uint64_t *vmm_get_active_pml4_virt(void)
+{
+    /* The address space live in the CALLING CPU's CR3. The kernel PML4 is the
+     * fallback for the early-boot window before cpu_local exists (where it is
+     * also the truth, since CR3 still holds the boot PML4). */
+    struct cpu_local *cpu = get_cpu_local();
+    if (cpu && cpu->active_pml4_virt) {
+        return cpu->active_pml4_virt;
+    }
+    return g_kernel_pml4_virt;
+}
+
+/*
+ * v0.8 SMP: publish the address space this CPU booted into. Must run on each
+ * AP before anything calls vmm_get_active_pml4_virt() on it (lapic_init,
+ * ioapic_init, sys_mmap_fb, vmm_service_page_fault, ...) — otherwise an AP
+ * would fall back to the kernel template while its CR3 pointed elsewhere.
+ */
+void vmm_cpu_init(void)
+{
+    struct cpu_local *cpu = get_cpu_local();
+    if (cpu == NULL) {
+        return;
+    }
+    cpu->active_cr3 = read_cr3() & VMM_ADDR_MASK;
+    cpu->active_pml4_virt = (uint64_t *)pmm_phys_to_virt(cpu->active_cr3);
+}
+
+void arch_thread_switch(struct thread *next)
+{
+    if (next && next->owner) {
+        /* Compare against THIS CPU's CR3. Against a global, CPU B switching
+         * to process P would leave CPU A believing it had also switched, and
+         * A would then skip a CR3 load it genuinely needed — running P's
+         * thread on Q's page tables. */
+        struct cpu_local *cpu = get_cpu_local();
+        uint64_t active = cpu ? cpu->active_cr3 : g_kernel_pml4_phys;
+        if (next->owner->cr3 != 0 && next->owner->cr3 != active) {
+            vmm_switch_address_space(next->owner->cr3);
+        }
+
+        uint64_t stack_top = (uint64_t)(uintptr_t)next->stack_base + next->stack_size;
+        stack_top &= ~0xFULL;
+        tss_set_rsp0(stack_top);
+    }
+}
 void vmm_init(void)
 {
-    g_pml4_phys = read_cr3() & VMM_ADDR_MASK;
-    g_pml4_virt = (uint64_t *)pmm_phys_to_virt(g_pml4_phys);
+    g_kernel_pml4_phys = read_cr3() & VMM_ADDR_MASK;
+    g_kernel_pml4_virt = (uint64_t *)pmm_phys_to_virt(g_kernel_pml4_phys);
     g_expected_fault_page = 0;
 
+    /* The BSP is running in exactly this address space right now. */
+    vmm_cpu_init();
+
     serial_write("[vmm] adopting active address space: CR3 PML4 phys=");
-    serial_write_hex64(g_pml4_phys);
+    serial_write_hex64(g_kernel_pml4_phys);
     serial_write(", HHDM alias=");
-    serial_write_hex64((uint64_t)(uintptr_t)g_pml4_virt);
+    serial_write_hex64((uint64_t)(uintptr_t)g_kernel_pml4_virt);
     serial_write("\n");
 
     /* v0.4 F-F: turn on NX enforcement before any NX mapping is authored. Safe
@@ -185,43 +319,42 @@ void vmm_init(void)
     vmm_enable_nx();
 }
 
-int vmm_map(uint64_t virt, uint64_t phys, uint64_t flags)
+int vmm_map(uint64_t *pml4_virt, uint64_t virt, uint64_t phys, uint64_t flags)
 {
-    /*
-     * Intermediate tables must be present+writable, and must also carry
-     * USER whenever the leaf is a user page — otherwise the CPU denies a
-     * ring-3 access even though the leaf PTE permits it. OR-in the leaf's
-     * USER bit so the whole path down agrees.
-     */
+    uint64_t lock_flags = spin_lock_irqsave(&vmm_lock);
     uint64_t inter = VMM_WRITE | (flags & VMM_USER);
 
-    uint64_t *pdpt = next_table(g_pml4_virt, vmm_pml4_index(virt), 1, inter);
-    if (pdpt == NULL) return 0;
+    uint64_t *pdpt = next_table(pml4_virt, vmm_pml4_index(virt), 1, inter);
+    if (pdpt == NULL) { spin_unlock_irqrestore(&vmm_lock, lock_flags); return 0; }
     uint64_t *pd = next_table(pdpt, vmm_pdpt_index(virt), 1, inter);
-    if (pd == NULL) return 0;
+    if (pd == NULL) { spin_unlock_irqrestore(&vmm_lock, lock_flags); return 0; }
     uint64_t *pt = next_table(pd, vmm_pd_index(virt), 1, inter);
-    if (pt == NULL) return 0;
+    if (pt == NULL) { spin_unlock_irqrestore(&vmm_lock, lock_flags); return 0; }
 
     pt[vmm_pt_index(virt)] = vmm_make_entry(phys, flags | VMM_PRESENT);
     invlpg(virt);
+    spin_unlock_irqrestore(&vmm_lock, lock_flags);
     return 1;
 }
 
-int vmm_unmap(uint64_t virt)
+int vmm_unmap(uint64_t *pml4_virt, uint64_t virt)
 {
-    uint64_t *pdpt = next_table(g_pml4_virt, vmm_pml4_index(virt), 0, 0);
-    if (pdpt == NULL) return 0;
+    uint64_t lock_flags = spin_lock_irqsave(&vmm_lock);
+    uint64_t *pdpt = next_table(pml4_virt, vmm_pml4_index(virt), 0, 0);
+    if (pdpt == NULL) { spin_unlock_irqrestore(&vmm_lock, lock_flags); return 0; }
     uint64_t *pd = next_table(pdpt, vmm_pdpt_index(virt), 0, 0);
-    if (pd == NULL) return 0;
+    if (pd == NULL) { spin_unlock_irqrestore(&vmm_lock, lock_flags); return 0; }
     uint64_t *pt = next_table(pd, vmm_pd_index(virt), 0, 0);
-    if (pt == NULL) return 0;
+    if (pt == NULL) { spin_unlock_irqrestore(&vmm_lock, lock_flags); return 0; }
 
     uint64_t idx = vmm_pt_index(virt);
     if (!(pt[idx] & VMM_PRESENT)) {
+        spin_unlock_irqrestore(&vmm_lock, lock_flags);
         return 0;
     }
     pt[idx] = 0;
     invlpg(virt);
+    spin_unlock_irqrestore(&vmm_lock, lock_flags);
     return 1;
 }
 
@@ -232,29 +365,32 @@ int vmm_unmap(uint64_t virt)
  * without touching anything, so a caller can distinguish "re-protected" from
  * "there was nothing mapped to protect".
  */
-int vmm_protect(uint64_t virt, uint64_t flags)
+int vmm_protect(uint64_t *pml4_virt, uint64_t virt, uint64_t flags)
 {
-    uint64_t *pdpt = next_table(g_pml4_virt, vmm_pml4_index(virt), 0, 0);
-    if (pdpt == NULL) return 0;
+    uint64_t lock_flags = spin_lock_irqsave(&vmm_lock);
+    uint64_t *pdpt = next_table(pml4_virt, vmm_pml4_index(virt), 0, 0);
+    if (pdpt == NULL) { spin_unlock_irqrestore(&vmm_lock, lock_flags); return 0; }
     uint64_t *pd = next_table(pdpt, vmm_pdpt_index(virt), 0, 0);
-    if (pd == NULL) return 0;
+    if (pd == NULL) { spin_unlock_irqrestore(&vmm_lock, lock_flags); return 0; }
     uint64_t *pt = next_table(pd, vmm_pd_index(virt), 0, 0);
-    if (pt == NULL) return 0;
+    if (pt == NULL) { spin_unlock_irqrestore(&vmm_lock, lock_flags); return 0; }
 
     uint64_t idx = vmm_pt_index(virt);
     uint64_t entry = pt[idx];
     if (!(entry & VMM_PRESENT)) {
+        spin_unlock_irqrestore(&vmm_lock, lock_flags);
         return 0; /* nothing mapped here to re-permission */
     }
 
     pt[idx] = vmm_make_entry(vmm_entry_phys(entry), flags | VMM_PRESENT);
     invlpg(virt);
+    spin_unlock_irqrestore(&vmm_lock, lock_flags);
     return 1;
 }
 
-uint64_t vmm_translate(uint64_t virt)
+uint64_t vmm_translate(uint64_t *pml4_virt, uint64_t virt)
 {
-    uint64_t *pdpt = next_table(g_pml4_virt, vmm_pml4_index(virt), 0, 0);
+    uint64_t *pdpt = next_table(pml4_virt, vmm_pml4_index(virt), 0, 0);
     if (pdpt == NULL) return VMM_NOT_MAPPED;
     uint64_t *pd = next_table(pdpt, vmm_pdpt_index(virt), 0, 0);
     if (pd == NULL) return VMM_NOT_MAPPED;
@@ -275,14 +411,14 @@ uint64_t vmm_translate(uint64_t virt)
  * needs the flag bits (PRESENT/USER), not only the frame. 0 is an
  * unambiguous "no usable leaf": a real present entry always has bit 0 set.
  */
-static uint64_t leaf_entry(uint64_t va)
+static uint64_t leaf_entry(uint64_t *pml4_virt, uint64_t va)
 {
-    uint64_t *pdpt = next_table(g_pml4_virt, vmm_pml4_index(va), 0, 0);
-    if (pdpt == NULL) return 0;
+    uint64_t *pdpt = next_table(pml4_virt, vmm_pml4_index(va), 0, 0);
+    if (pdpt == NULL) { extern void serial_write(const char*); serial_write("PDPT NULL\n"); return 0; }
     uint64_t *pd = next_table(pdpt, vmm_pdpt_index(va), 0, 0);
-    if (pd == NULL) return 0;
+    if (pd == NULL) { extern void serial_write(const char*); serial_write("PD NULL\n"); return 0; }
     uint64_t *pt = next_table(pd, vmm_pd_index(va), 0, 0);
-    if (pt == NULL) return 0;
+    if (pt == NULL) { extern void serial_write(const char*); serial_write("PT NULL\n"); return 0; }
     return pt[vmm_pt_index(va)];
 }
 
@@ -303,17 +439,20 @@ static uint64_t leaf_entry(uint64_t va)
 static int range_all_leaves_ok(uint64_t va, uint64_t len, uint64_t required)
 {
     uint64_t first, last;
-    int r = user_range_pages(va, len, &first, &last);
-    if (r == 0) return 1; /* empty range: vacuously ok (checks nothing) */
-    if (r < 0)  return 0; /* address-space wrap: never wholly valid */
+    int rc = user_range_pages(va, len, &first, &last);
+    if (rc <= 0) {
+        return rc == 0 ? 1 : 0;
+    }
 
-    for (uint64_t page = first; ; page += VMM_PAGE_SIZE) {
+    for (uint64_t page = first; page <= last; page += VMM_PAGE_SIZE) {
         /* leaf_entry() yields 0 for an absent/huge page, which satisfies no
-         * non-zero mask — so unmapped, huge, and supervisor pages all fail. */
-        if (!vmm_leaf_ok(leaf_entry(page), required)) {
+         * non-zero mask. */
+        if (!vmm_leaf_ok(leaf_entry(vmm_get_active_pml4_virt(), page), required)) {
             return 0;
         }
-        if (page == last) break;
+        if (page == last) {
+            break;
+        }
     }
     return 1;
 }
@@ -352,7 +491,7 @@ int vmm_service_page_fault(uint64_t fault_addr, uint64_t error_code)
      * read deterministic). */
     zero_frame((uint64_t *)pmm_phys_to_virt(phys));
 
-    if (!vmm_map(page, phys, VMM_PRESENT | VMM_WRITE)) {
+    if (!vmm_map(vmm_get_active_pml4_virt(), page, phys, VMM_PRESENT | VMM_WRITE)) {
         physical_page_free(frame);
         return 0;
     }
@@ -370,7 +509,7 @@ void vmm_selftest(void)
     /* The target PML4 slot must be empty, or we'd risk building tables into
      * a region something else already owns. Check the entry directly rather
      * than via translate() (which can't distinguish "absent" from "huge"). */
-    if (g_pml4_virt[vmm_pml4_index(VMM_TEST_VA)] & VMM_PRESENT) {
+    if (vmm_get_active_pml4_virt()[vmm_pml4_index(VMM_TEST_VA)] & VMM_PRESENT) {
         serial_write("[vmm] FAIL: target PML4 slot already present — aborting self-test\n");
         return;
     }
@@ -383,7 +522,7 @@ void vmm_selftest(void)
     }
     uint64_t p1 = (uint64_t)(uintptr_t)f1;
 
-    if (!vmm_map(VMM_TEST_VA, p1, VMM_PRESENT | VMM_WRITE)) {
+    if (!vmm_map(vmm_get_active_pml4_virt(), VMM_TEST_VA, p1, VMM_PRESENT | VMM_WRITE)) {
         serial_write("[vmm] FAIL: vmm_map() returned 0 (PMM exhausted building tables)\n");
         physical_page_free(f1);
         return;
@@ -400,13 +539,13 @@ void vmm_selftest(void)
                  ? " (MATCH: the MMU walked our PTE)\n"
                  : " (MISMATCH: FAIL)\n");
 
-    uint64_t tr = vmm_translate(VMM_TEST_VA);
+    uint64_t tr = vmm_translate(vmm_get_active_pml4_virt(), VMM_TEST_VA);
     serial_write("[vmm] phase1: translate -> ");
     serial_write_hex64(tr);
     serial_write(tr == p1 ? " (MATCH)\n" : " (MISMATCH: FAIL)\n");
 
-    int unmapped = vmm_unmap(VMM_TEST_VA);
-    uint64_t tr_after = vmm_translate(VMM_TEST_VA);
+    int unmapped = vmm_unmap(vmm_get_active_pml4_virt(), VMM_TEST_VA);
+    uint64_t tr_after = vmm_translate(vmm_get_active_pml4_virt(), VMM_TEST_VA);
     serial_write("[vmm] phase1: unmap ret=");
     serial_write_dec64((uint64_t)unmapped);
     serial_write(", translate-after-unmap ");
@@ -429,9 +568,9 @@ void vmm_selftest(void)
     /* Clean up the demand-mapped data frame (intermediate tables are left in
      * place — a fixed ~12 KiB of page-table structure for this slot; the
      * self-test runs once at boot). */
-    uint64_t p2 = vmm_translate(VMM_TEST_VA);
+    uint64_t p2 = vmm_translate(vmm_get_active_pml4_virt(), VMM_TEST_VA);
     if (p2 != VMM_NOT_MAPPED) {
-        vmm_unmap(VMM_TEST_VA);
+        vmm_unmap(vmm_get_active_pml4_virt(), VMM_TEST_VA);
         physical_page_free((void *)(uintptr_t)p2);
     }
 

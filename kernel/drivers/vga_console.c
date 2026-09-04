@@ -1,3 +1,5 @@
+#include "../include/spinlock.h"
+static spinlock_t vga_lock = SPINLOCK_INIT;
 /*
  * kernel/drivers/vga_console.c
  *
@@ -236,6 +238,7 @@ void vga_console_write(const char *str)
     if (!console_usable) {
         return; /* framebuffer unavailable — serial remains the source of truth */
     }
+    uint64_t flags = spin_lock_irqsave(&vga_lock);
 
     for (const char *c = str; *c != '\0'; c++) {
         if (*c == '\n') {
@@ -255,4 +258,20 @@ void vga_console_write(const char *str)
         draw_glyph(get_glyph(*c), cursor_x, cursor_y);
         cursor_x += FONT_WIDTH * FONT_SCALE;
     }
+    spin_unlock_irqrestore(&vga_lock, flags);
 }
+
+void vga_console_get_framebuffer(uint64_t *phys_addr, uint64_t *width, uint64_t *height, uint64_t *pitch, uint64_t *bpp) {
+    if (!console_usable || !fb) {
+        if (phys_addr) *phys_addr = 0;
+        return;
+    }
+    // Convert the virtual HHDM address back to a physical address so it can be mapped into user-space
+    extern uint64_t pmm_virt_to_phys(const void *);
+    if (phys_addr) *phys_addr = pmm_virt_to_phys(fb->address);
+    if (width) *width = fb->width;
+    if (height) *height = fb->height;
+    if (pitch) *pitch = fb->pitch;
+    if (bpp) *bpp = fb->bpp;
+}
+

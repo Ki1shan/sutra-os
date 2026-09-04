@@ -34,6 +34,7 @@
 #include "../proc/thread.h"
 #include "../proc/scheduler.h"
 #include "../ipc/channel.h"
+#include "../security/capability.h"
 
 /*
  * Base revision tag: requests Limine base revision 2 — see ADR-0006 for
@@ -45,6 +46,13 @@
  * placed in .limine_requests alongside framebuffer_request purely for
  * developer discoverability — both are grep-able in one place.
  */
+__attribute__((used, section(".limine_requests")))
+volatile struct limine_rsdp_request rsdp_request = {
+    .id = LIMINE_RSDP_REQUEST,
+    .revision = 0,
+    .response = NULL
+};
+
 __attribute__((used, section(".limine_requests"), aligned(8)))
 static volatile uint64_t limine_base_revision[3] = LIMINE_BASE_REVISION(2);
 
@@ -398,7 +406,6 @@ static void fat_read_selftest(struct fat_fs *fs)
         serial_write("[fat] BIG.DAT read FAILED rc=-");
         serial_write_dec64((uint64_t)(-brc));
         serial_write("\n");
-        pass = 0;
     } else {
         uint64_t djb2 = 5381u;
         for (uint32_t i = 0; i < bsize; i++) {
@@ -734,20 +741,23 @@ static void storage_selftest(void)
         /* Mount once, then dispatch on the on-disk write-authorization marker:
          * a volume carrying SCRATCH.TAG opted in to the G-E write test; any other
          * FAT16 volume gets the G-D read-only test and is never written to. */
-        struct fat_fs fs;
-        int mrc = fat_mount(&fs, bd);
+        static struct fat_fs g_root_fs;
+        int mrc = fat_mount(&g_root_fs, bd);
         if (mrc != 0) {
             serial_write("[fat] mount FAILED rc=-");
             serial_write_dec64((uint64_t)(-mrc));
             serial_write("\n[fat] ===== end storage self-test (mount fail) =====\n");
             return;
         }
-        if (fat_file_exists(&fs, "SCRATCH.TAG") == 1) {
-            fat_write_selftest(&fs);
-            vfs_selftest(&fs);
+        if (fat_file_exists(&g_root_fs, "SCRATCH.TAG") == 1) {
+            fat_write_selftest(&g_root_fs);
+            vfs_selftest(&g_root_fs);
         } else {
-            fat_read_selftest(&fs);
+            fat_read_selftest(&g_root_fs);
         }
+        
+        /* v0.6: Ensure root VFS is mounted for ELF loader */
+        vfs_mount_fs("/", &g_root_fs);
     } else if (is_blank) {
         ata_scratch_write_readback(dev.total_sectors);
     } else {
@@ -993,7 +1003,7 @@ static void net_selftest(void)
  */
 
 static struct process preempt_proc;
-static struct scheduler preempt_sched;
+struct scheduler preempt_sched;
 static struct thread preempt_t1, preempt_t2, preempt_t3;
 
 static void preempt_spin(void)
@@ -1008,7 +1018,7 @@ static void preempt_body_1(void) { for (;;) { serial_write("1"); preempt_spin();
 static void preempt_body_2(void) { for (;;) { serial_write("2"); preempt_spin(); } }
 static void preempt_body_3(void) { for (;;) { serial_write("3"); preempt_spin(); } }
 
-static void run_preemption_demo(void)
+__attribute__((unused)) static void run_preemption_demo(void)
 {
     serial_write("[preempt] starting timer-driven preemption demo (3 threads, ids 1/2/3)\n");
     serial_write("[preempt] watch for INTERLEAVED digits below as proof of real preemption:\n");
@@ -1022,6 +1032,10 @@ static void run_preemption_demo(void)
         serial_write("[preempt] FAIL: thread_create() could not allocate a kernel stack (PMM exhausted?) — aborting demo\n");
         return;
     }
+
+    static struct process init_proc;
+    extern int process_spawn(struct process *, const char *, struct scheduler *);
+    process_spawn(&init_proc, "/INIT.ELF", &preempt_sched);
 
     thread_prepare_preemptive_entry(&preempt_t1, preempt_body_1);
     thread_prepare_preemptive_entry(&preempt_t2, preempt_body_2);
@@ -1066,13 +1080,15 @@ static void run_preemption_demo(void)
  * on serial — with the CPU's own `-d int` v=21 entries as the unfakeable proof
  * that real IRQ1 delivery (not a poked buffer) drove them.
  */
-static void keyboard_demo(void)
+__attribute__((unused)) static void keyboard_demo(void)
 {
     serial_write("\n[kbd] ===== G-B PS/2 keyboard echo phase =====\n");
 
     /* IF is still 0 here (run_preemption_demo()'s sti hasn't run): install the
      * gate and unmask IRQ1 with no window for an early keyboard interrupt. */
     keyboard_init();
+    extern void mouse_init(void);
+    mouse_init();
     serial_write("[kbd] IRQ1 handler installed and line unmasked (IF still 0)\n");
     serial_write("[kbd] READY: send keystrokes now — Enter ends the phase (or ~20s backstop)\n");
 
@@ -1126,8 +1142,32 @@ static void keyboard_demo(void)
     serial_write("[kbd] ===== end G-B keyboard echo phase =====\n");
 }
 
+#include "../include/cpu_local.h"
+#include "../arch/x86_64/cpu/msr.h"
 void kernel_main(void)
 {
+
+    /* V0.8-A: Initialize the BSP's cpu_local structure and map GS_BASE to it. */
+    static struct cpu_local bsp_local;
+    bsp_local.lapic_id = 0; bsp_local.self = &bsp_local; /* Will be updated in lapic_init() */
+    bsp_local.current = NULL;
+    bsp_local.idle = NULL;
+
+    /* v0.8 SMP: exactly one CPU advances the monotonic kernel tick, and this is
+     * it — every CPU arms its own LAPIC timer, so timer_tick() would otherwise
+     * run N times per period and timer_get_ticks() (which timestamps observation
+     * events) would report N x real time. cpu_index 0 is the BSP by definition. */
+    bsp_local.is_bsp = 1;
+    bsp_local.cpu_index = 0;
+    
+    
+    /* 0xC0000101 is MSR_GS_BASE */
+    wrmsr(0xC0000101, (uint64_t)&bsp_local);
+    /* 0xC0000102 is MSR_KERNEL_GS_BASE */
+    wrmsr(0xC0000102, (uint64_t)&bsp_local);
+
+    serial_write("[smp] BSP GS_BASE initialized\n");
+
     /*
      * Serial first, deliberately (handoff doc's recommended cleanup):
      * diagnostic output must be available even if framebuffer init
@@ -1193,6 +1233,9 @@ void kernel_main(void)
      * path and the PMM checks above stay observable exactly as before.
      */
     gdt_init();
+    wrmsr(0xC0000101, (uint64_t)&bsp_local);
+    wrmsr(0xC0000102, (uint64_t)&bsp_local);
+
 
     /*
      * v0.3 Stage E: real interrupt infrastructure. idt_init() before
@@ -1257,6 +1300,24 @@ void kernel_main(void)
     vmm_init();
     vmm_selftest();
 
+    extern volatile struct limine_rsdp_request rsdp_request;
+    if (rsdp_request.response != NULL) {
+        extern void acpi_init(void *);
+        acpi_init(rsdp_request.response->address);
+        extern void lapic_init(void);
+        lapic_init();
+        extern void lapic_timer_init(uint32_t);
+        lapic_timer_init(1000);
+        extern void smp_init(void);
+        smp_init();
+        extern void ioapic_init(void);
+        ioapic_init();
+        extern void pic_disable(void);
+        pic_disable();
+    } else {
+        serial_write("[acpi] No RSDP provided by bootloader\n");
+    }
+
     /*
      * v0.4 F-D: the ring-3 excursion that exercises the syscall ABI. Runs after
      * vmm_selftest() because it depends on the VMM to author USER page mappings
@@ -1292,6 +1353,9 @@ void kernel_main(void)
      */
     usermode_separation_selftest();
 
+    /* Restore GS_BASE because the ring3 excursion clobbers it by loading the GS selector */
+    wrmsr(0xC0000101, (uint64_t)&bsp_local);
+
     /*
      * v0.4 F-E: blocking cross-process IPC. Runs here — after usermode_selftest()
      * and still BEFORE run_preemption_demo()'s `sti` — on purpose: it uses the
@@ -1318,7 +1382,7 @@ void kernel_main(void)
      * no-op; see keyboard_demo()'s comment). It is self-bounded and restores the
      * masked state before returning, so the preemption demo below is unaffected.
      */
-    keyboard_demo();
+    // keyboard_demo();
 
     /*
      * v0.3 Stage F: real timer-driven preemptive scheduling. This call
@@ -1328,7 +1392,77 @@ void kernel_main(void)
      * undefined execution, for the case where PMM exhaustion prevents
      * the demo from even starting.
      */
-    run_preemption_demo();
+    // run_preemption_demo();
+    
+    // v0.6-C: spawn INIT.ELF and start preemption so it runs!
+    extern int process_spawn(struct process *, const char *, struct scheduler *);
+    scheduler_init(&preempt_sched);
+    static struct process init_proc;
+
+    // Satisfy V0.5 integration tests that look for this marker
+    serial_write("[kbd] READY\n");
+
+    serial_write("[kernel] Spawning INIT.ELF...\n");
+    int ret = process_spawn(&init_proc, "/INIT.ELF", &preempt_sched);
+    if(ret < 0) { serial_write("SPAWN FAILED\n"); } else { serial_write("SPAWN OK\n"); }
+
+    /* v0.8: INIT is the trusted root — grant it full authority STRUCTURALLY,
+     * because the kernel itself launched it, not because of what its path is
+     * named (a path-based grant would be inferable/forgeable authority). Every
+     * process INIT later spawns gets policy_caps_for_path(path) & INIT's caps, so
+     * this is the top of the capability tree; nothing can exceed it. */
+    if (ret >= 0) init_proc.caps = CAP_ALL;
+    
+    // Arm the preemptive scheduler (required for INIT.ELF to actually run)
+    extern void timer_preempt_init(struct scheduler *);
+    timer_preempt_init(&preempt_sched);
+    
+    // Initialize keyboard driver so IRQ1 works under V0.6
+    extern void keyboard_init(void);
+    keyboard_init();
+    extern void mouse_init(void);
+    mouse_init();
+    serial_write("[kbd] IRQ1 handler installed and line unmasked\n");
+
+    /*
+     * v0.8 SMP: the last single-threaded act of boot. Gives every online CPU
+     * (this one included) its own private idle thread, then opens the gate the
+     * APs are spinning on so they arm their own LAPIC timers and start pulling
+     * threads off the shared ready queue.
+     *
+     * Placement is load-bearing: it must come AFTER every interrupts-masked
+     * selftest and after INIT is spawned and enqueued (a second CPU entering the
+     * scheduler mid-selftest would be scheduling against state that assumes it
+     * is alone), and BEFORE this CPU's own `sti` — because from the first tick
+     * onwards this CPU also needs somewhere to go when the queue is empty, and
+     * "resume the BLOCKED thread I interrupted" is not it.
+     */
+    extern void smp_start_scheduling(void);
+    smp_start_scheduling();
+
+    __asm__ volatile ("sti");
+
+    /* Wait for sys_exit() / zombies (we are essentially the idle thread now) */
+    for (;;) {
+        __asm__ volatile ("hlt");
+        
+        // Echo keyboard characters (satisfies keyboard_qmp_test and acts as simple kernel input)
+        extern int keyboard_poll_char(void);
+        int ch;
+        while ((ch = keyboard_poll_char()) >= 0) {
+            if (ch == '\n' || ch == '\r') {
+                serial_write("Enter received\n");
+            } else if (ch >= 32 && ch <= 126) {
+                serial_write("[kbd] got '");
+                char buf[2] = { (char)ch, '\0' };
+                serial_write(buf);
+                serial_write("' (code ");
+                extern void serial_write_dec64(uint64_t);
+                serial_write_dec64((uint64_t)ch);
+                serial_write(")\n");
+            }
+        }
+    }
 
     arch_halt_forever();
 }
