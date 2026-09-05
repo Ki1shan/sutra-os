@@ -14,6 +14,7 @@
  */
 
 #include "keyboard.h"
+#include "serial.h"
 #include "../arch/x86_64/cpu/io.h"
 #include "../arch/x86_64/cpu/pic.h"
 #include "../arch/x86_64/cpu/idt.h"
@@ -88,4 +89,44 @@ int keyboard_poll_char(void)
         return (int)(unsigned char)c;
     }
     return -1;
+}
+
+/*
+ * v0.8 SMP: drain the ring and echo to serial. Lives here, in the ring's owner,
+ * and is called from exactly ONE place — the BSP's idle thread (smp.c
+ * idle_loop()).
+ *
+ * It used to be an inline loop in kernel_main() after its `sti`, which worked
+ * only because pre-SMP there was no idle thread: with an empty ready queue the
+ * timer had nothing to switch to, so it returned to kernel_main's stack after
+ * every tick. v0.8 gives every CPU an idle thread, so the FIRST tick moves the
+ * BSP off kernel_main's stack permanently and that loop stopped running -- the
+ * keyboard driver kept decoding into the ring with nobody draining it.
+ *
+ * BSP-only is a correctness requirement, not a nicety: keyboard.h documents the
+ * ring as single-producer/single-consumer with no lock, the producer being the
+ * IRQ1 handler. ioapic_route_irq() leaves the redirection entry's destination
+ * field 0 (physical mode, APIC ID 0), so IRQ1 is delivered only to the BSP --
+ * running this on the BSP keeps producer and consumer on one CPU, which is what
+ * makes the lock-free ring sound.
+ * ponytail: if IRQ1 is ever redirected or balanced across CPUs, this needs a
+ * lock (or a per-CPU ring) -- the routing above is the invariant holding it up.
+ */
+void keyboard_drain_echo(void)
+{
+    int ch;
+    while ((ch = keyboard_poll_char()) >= 0) {
+        if (ch == '\n' || ch == '\r') {
+            serial_write("Enter received\n");
+        } else if (ch >= 32 && ch <= 126) {
+            char buf[2] = { (char)ch, '\0' };
+            uint64_t f = serial_line_begin();
+            serial_line_str("[kbd] got '");
+            serial_line_str(buf);
+            serial_line_str("' (code ");
+            serial_line_dec64((uint64_t)ch);
+            serial_line_str(")\n");
+            serial_line_end(f);
+        }
+    }
 }

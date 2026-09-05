@@ -1442,26 +1442,19 @@ void kernel_main(void)
 
     __asm__ volatile ("sti");
 
-    /* Wait for sys_exit() / zombies (we are essentially the idle thread now) */
+    /*
+     * v0.8 SMP: this loop runs for a few milliseconds at most. The first LAPIC
+     * tick after the gate opened switches this CPU's RSP onto a thread the
+     * scheduler picked (INIT if it was enqueued, otherwise this CPU's idle
+     * thread) and never comes back to kernel_main's stack — so anything written
+     * here is boot-window-only code, not "the idle loop".
+     *
+     * The keyboard drain that used to be here consequently stopped running; it
+     * now lives in the BSP's idle thread (smp.c idle_loop() ->
+     * keyboard_drain_echo()), which the scheduler does resume.
+     */
     for (;;) {
         __asm__ volatile ("hlt");
-        
-        // Echo keyboard characters (satisfies keyboard_qmp_test and acts as simple kernel input)
-        extern int keyboard_poll_char(void);
-        int ch;
-        while ((ch = keyboard_poll_char()) >= 0) {
-            if (ch == '\n' || ch == '\r') {
-                serial_write("Enter received\n");
-            } else if (ch >= 32 && ch <= 126) {
-                serial_write("[kbd] got '");
-                char buf[2] = { (char)ch, '\0' };
-                serial_write(buf);
-                serial_write("' (code ");
-                extern void serial_write_dec64(uint64_t);
-                serial_write_dec64((uint64_t)ch);
-                serial_write(")\n");
-            }
-        }
     }
 
     arch_halt_forever();

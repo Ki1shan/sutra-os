@@ -101,4 +101,11 @@ void keyboard_init(void);
  */
 int keyboard_poll_char(void);
 
+/*
+ * Drains the ring and echoes each character to serial. Call from the BSP ONLY
+ * (smp.c idle_loop() is the one caller) — see keyboard.c for why the ring's
+ * lock-free single-consumer contract depends on that.
+ */
+void keyboard_drain_echo(void);
+
 #endif /* BUDDY_KEYBOARD_H */

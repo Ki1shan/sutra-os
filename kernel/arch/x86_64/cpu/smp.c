@@ -23,6 +23,7 @@
 #include "smp.h"
 #include "lapic.h"
 #include "../../../drivers/serial.h"
+#include "../../../drivers/keyboard.h"
 #include "../../../mm/pmm.h"
 #include "../include/cpu_local.h"
 #include "../../../proc/thread.h"
@@ -302,6 +303,15 @@ static void idle_loop(void)
      * reached before a pending interrupt is taken. */
     for (;;) {
         __asm__ volatile ("sti; hlt");
+
+        /* The kernel's only keyboard consumer. This is where kernel_main's
+         * post-`sti` poll loop used to sit; v0.8 moves the BSP off that stack on
+         * its first tick, so the drain has to live in a thread the scheduler
+         * actually resumes. BSP-only keeps the lock-free ring single-consumer —
+         * see keyboard.c. */
+        if (get_cpu_local()->is_bsp) {
+            keyboard_drain_echo();
+        }
     }
 }
 
