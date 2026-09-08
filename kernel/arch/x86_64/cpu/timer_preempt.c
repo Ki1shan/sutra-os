@@ -81,6 +81,15 @@ uint64_t timer_preempt_decide_core(struct scheduler *s, uint64_t current_rsp)
     if (me != NULL) {
         me->preempt_rsp = current_rsp;
 
+        /*
+         * v0.8 Phase 7: the ONE place CPU time is measured. This tick was consumed
+         * by `me`, whoever we end up switching to below — including the next == NULL
+         * case, where `me` keeps running and the tick is still genuinely its own.
+         * Unlocked on purpose: this CPU owns `me` for the whole window (on_cpu == 1
+         * excludes every other CPU, see thread.h), so there is exactly one writer.
+         */
+        me->ticks++;
+
         if (me->state == THREAD_RUNNING) {
             me->state = THREAD_READY;
         }

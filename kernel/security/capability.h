@@ -39,12 +39,25 @@
 #define CAP_OBS       (1ULL << 4)  /* SYS_OBS_POLL (observation ring)               */
 #define CAP_FS_READ   (1ULL << 5)  /* SYS_FILE_OPEN / READ / CLOSE                   */
 #define CAP_FS_WRITE  (1ULL << 6)  /* SYS_FILE_WRITE                                 */
+/*
+ * CAP_AI: may move frames over the AI host bridge (SYS_AI_SEND 17, SYS_AI_RECV
+ * 18). Deliberately its OWN bit and NOT in CAP_BASELINE: reaching the model is a
+ * distinct authority from anything an ordinary program does, so no process gains
+ * it by default — only a policy row grants it. Note what this bit is NOT: it does
+ * not authorize any ACTION the model proposes. A frame carrying "write this file"
+ * still travels the normal path — ai_validate_action() in ring 3, then the
+ * per-syscall capability check here — so an /AI_SVC.ELF holding CAP_AI but not
+ * CAP_FS_WRITE cannot write a file no matter what the model emits. "AI-generated
+ * intent is never itself authorization" is enforced by that separation.
+ */
+#define CAP_AI        (1ULL << 7)  /* SYS_AI_SEND / SYS_AI_RECV (host bridge)        */
+#define CAP_INPUT     (1ULL << 8)  /* SYS_READ_EVENT (keyboard/mouse)                */
 
 /* Full authority of the trusted root process (the kernel-spawned INIT). Granted
  * structurally in kernel_main (not via the path policy): INIT is trusted because
  * the kernel itself launched it, not because of what its path is named. */
 #define CAP_ALL       (CAP_CONSOLE | CAP_PROC | CAP_FB | CAP_IPC | CAP_OBS | \
-                       CAP_FS_READ | CAP_FS_WRITE)
+                       CAP_FS_READ | CAP_FS_WRITE | CAP_AI | CAP_INPUT)
 
 /* Baseline authority a user-spawned process gets by DEFAULT policy: a normal app
  * may talk to the console, use IPC, poll observation, and READ files — but may

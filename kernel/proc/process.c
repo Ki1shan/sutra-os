@@ -19,7 +19,27 @@ void process_init(struct process *p, const char *name)
      * as the other's and one process would never be reaped. Same fix, same
      * reason, as thread.c's next_thread_id. */
     p->id = __atomic_fetch_add(&next_process_id, 1, __ATOMIC_SEQ_CST);
-    p->name = name;
+
+    /*
+     * v0.8 Phase 7: COPY the name, do not alias it. sys_spawn's path buffer is on
+     * its own kernel stack, so `p->name = name` left every spawned process holding
+     * a pointer into a stack frame that was gone by the time the syscall returned.
+     * No reader existed, so it never corrupted anything — but SYS_PROC_STAT is a
+     * reader, and the fix belongs here, not in the reader. Bounded, always
+     * NUL-terminated, truncates rather than failing (report-only field).
+     * Hand-rolled loop: process.c is freestanding kernel code AND host-test code,
+     * so it depends on no string.h.
+     */
+    unsigned i = 0;
+    if (name) {
+        for (; i + 1u < PROC_NAME_MAX && name[i] != '\0'; i++) {
+            p->name[i] = name[i];
+        }
+    }
+    for (; i < PROC_NAME_MAX; i++) {
+        p->name[i] = '\0'; /* zero the tail too: this struct is copied out to userspace */
+    }
+
     p->threads = NULL;
     p->thread_count = 0;
     p->caps = 0; /* v0.8: least privilege by default — the spawner (kernel_main for INIT, or sys_spawn via policy) grants authority explicitly; nothing is inferred. */

@@ -204,9 +204,59 @@ static inline int vfs_resolve(const struct vfs_mount *mounts, int n,
     return best;
 }
 
-/* First free slot in an open-handle table, or -1 if full. */
-static inline int vfs_fd_alloc(const struct vfs_file *files, int n)
+/*
+ * v0.8 Phase 7: resolve `path` to a DIRECTORY (a mount root), not a file.
+ *
+ * Deliberately a separate function rather than a flag on vfs_resolve(): that one
+ * returns -1 for an empty remainder precisely because a mount root names no FILE,
+ * which is the correct answer for open/read/write and the wrong one for listing.
+ * Folding both meanings into one function would have made "" mean two things
+ * depending on a caller-supplied mode, which is how a path bug becomes a security
+ * bug in a filesystem layer.
+ *
+ * Longest-prefix match as usual, then the remainder must be EMPTY (the mount root
+ * itself) or a lone "/" that the prefix did not already consume. Anything else is
+ * either a file name or a subdirectory, and FAT16-root-only has no subdirectories,
+ * so it is -1 — an honest error, not an empty listing.
+ *
+ * Returns the mount index, or -1. Pure — no I/O; the caller owns the mount array.
+ */
+static inline int vfs_resolve_dir(const struct vfs_mount *mounts, int n,
+                                  const char *path)
 {
+    if (!path || path[0] == '\0') {
+        return -1;
+    }
+    int best = -1, best_len = -1;
+    const char *best_rem = 0;
+    for (int i = 0; i < n; i++) {
+        if (!mounts[i].used) {
+            continue;
+        }
+        int pl = vfs_prefix_len(path, mounts[i].prefix);
+        if (pl > best_len) {
+            best_len = pl;
+            best     = i;
+            best_rem = path + pl;
+        }
+    }
+    if (best < 0) {
+        return -1;
+    }
+    /* "/" mounted at "/" leaves "", and "/." is NOT accepted: this filesystem has
+     * no directory entries, so there is no "." to resolve and pretending otherwise
+     * would invent structure that does not exist. */
+    if (best_rem[0] == '\0') {
+        return best;
+    }
+    if (best_rem[0] == '/' && best_rem[1] == '\0') {
+        return best;            /* trailing slash on the mount root */
+    }
+    return -1;                  /* a file name, or a subdirectory we do not have */
+}
+
+/* First free slot in an open-handle table, or -1 if full. */
+static inline int vfs_fd_alloc(const struct vfs_file *files, int n){
     for (int i = 0; i < n; i++) {
         if (!files[i].used) {
             return i;
@@ -253,5 +303,21 @@ int vfs_close(int fd);
 
 /* Seek read handle `fd` to `offset`. */
 int vfs_seek(int fd, uint32_t offset);
+
+/*
+ * v0.8 Phase 7: enumerate the directory `path` (a mount root — see
+ * vfs_resolve_dir), invoking `cb(ctx, name, size)` once per real file entry. Drives
+ * the existing fat_list_root(); no new FAT parsing.
+ *
+ * Returns the number of entries reported (>= 0), VFS_EINVAL if `path` does not
+ * resolve to a mounted directory or `cb` is NULL, or VFS_EIO if the underlying FAT
+ * read failed. An unmounted or unreadable volume therefore yields a real ERROR, not
+ * the empty listing that would let a caller conclude "the disk is empty".
+ *
+ * The callback runs with the VFS lock HELD, so it must not call back into the VFS.
+ * The one caller (sys_dir_list) only appends to a caller-owned staging buffer.
+ */
+int vfs_list(const char *path,
+             void (*cb)(void *ctx, const char *name, uint32_t size), void *ctx);
 
 #endif /* BUDDY_FS_VFS_H */

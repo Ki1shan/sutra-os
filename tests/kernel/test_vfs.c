@@ -198,6 +198,38 @@ static void test_pure_logic(void)
     m2[0].used = 0;   /* now no "/" mount, only "/a/" */
     CHECK(vfs_resolve(m2, (int)VFS_MAX_MOUNTS, "/x.txt", NULL) == -1,
           "path matching no used mount is rejected");
+
+    /*
+     * v0.8 Phase 7: vfs_resolve_dir — the directory half, which exists because
+     * vfs_resolve() correctly REFUSES the mount root ("/" names no file) and that
+     * is the one path a listing has to accept. Every "-1" below is what makes
+     * SYS_DIR_LIST return a real error instead of an empty listing, so a caller can
+     * never read "the directory is empty" out of "that is not a directory".
+     */
+    CHECK(vfs_resolve_dir(m, (int)VFS_MAX_MOUNTS, "/") == 0,
+          "resolve_dir: the mount root IS a directory (mount 0)");
+    CHECK(vfs_resolve_dir(m, (int)VFS_MAX_MOUNTS, "/HELLO.TXT") == -1,
+          "resolve_dir: a file name is not a directory");
+    CHECK(vfs_resolve_dir(m, (int)VFS_MAX_MOUNTS, "/sub/") == -1,
+          "resolve_dir: a subdirectory does not exist on FAT16-root-only");
+    CHECK(vfs_resolve_dir(m, (int)VFS_MAX_MOUNTS, "/.") == -1,
+          "resolve_dir: no fabricated '.' entry — this filesystem has none");
+    CHECK(vfs_resolve_dir(m, (int)VFS_MAX_MOUNTS, "") == -1,
+          "resolve_dir: empty path rejected");
+    CHECK(vfs_resolve_dir(m, (int)VFS_MAX_MOUNTS, NULL) == -1,
+          "resolve_dir: NULL path rejected");
+
+    struct vfs_mount m3[VFS_MAX_MOUNTS];
+    memset(m3, 0, sizeof(m3));
+    CHECK(vfs_resolve_dir(m3, (int)VFS_MAX_MOUNTS, "/") == -1,
+          "resolve_dir: nothing mounted -> a real error, NOT an empty directory");
+
+    m3[0].used = 1; strcpy(m3[0].prefix, "/");
+    m3[1].used = 1; strcpy(m3[1].prefix, "/a/");
+    CHECK(vfs_resolve_dir(m3, (int)VFS_MAX_MOUNTS, "/a/") == 1,
+          "resolve_dir: longest-prefix picks the deeper mount for its own root");
+    CHECK(vfs_resolve_dir(m3, (int)VFS_MAX_MOUNTS, "/a") == -1,
+          "resolve_dir: /a without the slash is a FILE name under /, not a mount root");
 }
 
 /* ---- part 2: ranged-read arithmetic over the real image ---- */

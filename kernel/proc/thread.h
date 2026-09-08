@@ -134,6 +134,25 @@ struct thread {
      */
     int on_cpu;
     int on_rq;
+
+    /*
+     * v0.8 Phase 7: real CPU accounting — the count of preemption timer ticks this
+     * thread was the running thread for. Incremented in exactly one place,
+     * timer_preempt_decide_core() (timer_preempt.c), by the CPU that took the tick
+     * on the thread it interrupted. NO LOCK, deliberately and safely: that CPU is
+     * the thread's owner for the whole window (on_cpu == 1, so per the flags above
+     * no other CPU may run or queue it), so this is a single-writer field.
+     *
+     * Readers (SYS_PROC_STAT) are report-only and take a plain relaxed read: a tick
+     * landing mid-snapshot yields a count one off, which is what "sampled while
+     * running" honestly means. It is never used for any scheduling or security
+     * decision, so there is nothing to make consistent at higher cost.
+     *
+     * This is the ONLY source of per-thread CPU time in the system. It is a real
+     * measurement — if the preemption timer is not running, it stays 0 rather than
+     * being estimated from anything.
+     */
+    uint64_t ticks;
 };
 
 /*

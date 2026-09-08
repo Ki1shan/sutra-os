@@ -63,7 +63,7 @@ int main(void)
     CHECK(cap_required_for_syscall(3)  == CAP_PROC,     "SYS_WAIT needs CAP_PROC");
     CHECK(cap_required_for_syscall(4)  == CAP_FB,       "SYS_MMAP_FB needs CAP_FB");
     CHECK(cap_required_for_syscall(5)  == CAP_FB,       "SYS_GET_FB_INFO needs CAP_FB");
-    CHECK(cap_required_for_syscall(6)  == CAP_FB,       "SYS_READ_EVENT needs CAP_FB");
+    CHECK(cap_required_for_syscall(6)  == CAP_INPUT,    "SYS_READ_EVENT needs CAP_INPUT");
     CHECK(cap_required_for_syscall(7)  == CAP_FB,       "SYS_SHM_CREATE needs CAP_FB");
     CHECK(cap_required_for_syscall(8)  == CAP_FB,       "SYS_SHM_MAP needs CAP_FB");
     CHECK(cap_required_for_syscall(9)  == CAP_IPC,      "SYS_IPC_SEND needs CAP_IPC");
@@ -74,6 +74,15 @@ int main(void)
     CHECK(cap_required_for_syscall(14) == CAP_FS_WRITE, "SYS_FILE_WRITE needs CAP_FS_WRITE");
     CHECK(cap_required_for_syscall(15) == CAP_FS_READ,  "SYS_FILE_CLOSE needs CAP_FS_READ");
     CHECK(cap_required_for_syscall(16) == 0,            "SYS_YIELD needs nothing");
+    CHECK(cap_required_for_syscall(17) == CAP_AI,       "SYS_AI_SEND needs CAP_AI");
+    CHECK(cap_required_for_syscall(18) == CAP_AI,       "SYS_AI_RECV needs CAP_AI");
+    /* v0.8 Phase 7 self-knowledge. Both reuse an existing bit deliberately: these
+     * assertions are what stop a later "just add CAP_INSPECT" from silently
+     * changing what /AI_SVC.ELF (and every baseline program) is allowed to do. */
+    CHECK(cap_required_for_syscall(19) == CAP_OBS,      "SYS_PROC_STAT needs CAP_OBS");
+    CHECK(cap_required_for_syscall(20) == CAP_FS_READ,  "SYS_DIR_LIST needs CAP_FS_READ");
+    CHECK((CAP_BASELINE & CAP_OBS) == CAP_OBS && (CAP_BASELINE & CAP_FS_READ) == CAP_FS_READ,
+          "both bits are already in CAP_BASELINE: Phase 5 policy is unchanged");
     CHECK(cap_required_for_syscall(60) == 0,            "SYS_EXIT needs nothing");
     CHECK(cap_required_for_syscall(0)  == 0,            "unknown syscall 0 needs nothing (dispatcher -ENOSYS)");
     CHECK(cap_required_for_syscall(99) == 0,            "unknown syscall 99 needs nothing (dispatcher -ENOSYS)");
@@ -84,6 +93,35 @@ int main(void)
     CHECK(policy_caps_for_path("/PRIV.ELF")  == (CAP_BASELINE | CAP_PROC), "trusted path elevated to baseline+PROC");
     CHECK((policy_caps_for_path("/PRIV.ELF") & CAP_PROC) != 0, "trusted path actually holds CAP_PROC");
     CHECK((policy_caps_for_path("/CHILD.ELF") & CAP_PROC) == 0, "baseline path does NOT hold CAP_PROC");
+
+    /* Phase 7: the AI bridge is authority no program gets by accident. Each of
+     * these is a security claim about the policy table, not a style preference. */
+    CHECK((CAP_BASELINE & CAP_AI) == 0,
+          "CAP_AI is NOT in CAP_BASELINE (no program reaches the model by default)");
+    CHECK((CAP_ALL & CAP_AI) != 0, "CAP_ALL includes CAP_AI (INIT is trusted)");
+    CHECK((policy_caps_for_path("/CHILD.ELF") & CAP_AI) == 0,
+          "an ordinary path holds no CAP_AI");
+    CHECK((policy_caps_for_path("/PRIV.ELF") & CAP_AI) == 0,
+          "the pre-existing trusted path was NOT silently granted CAP_AI");
+    CHECK(policy_caps_for_path("/AI_SVC.ELF") ==
+          (CAP_BASELINE | CAP_AI | CAP_FS_WRITE | CAP_PROC | CAP_FB),
+          "/AI_SVC.ELF gets exactly the declared AI-service set");
+    CHECK((policy_caps_for_path("/AI_SVC.ELF") & ~CAP_ALL) == 0,
+          "the AI service's grant claims no bit outside CAP_ALL");
+    /*
+     * Phase 7 originally had AI_SVC.ELF equal to CAP_ALL (8 bits).
+     * Now that CAP_INPUT has been minted (the 9th bit), the AI service does NOT
+     * hold it, meaning we finally have fine-grained isolation between the AI
+     * and the keyboard.
+     */
+    CHECK(policy_caps_for_path("/AI_SVC.ELF") == (CAP_ALL & ~CAP_INPUT),
+          "the AI service's ceiling is CAP_ALL EXCEPT CAP_INPUT: fine-grained isolation is real");
+    /* The AI service is powerful, not omnipotent: spawned by a baseline parent it
+     * gains nothing, because sys_spawn intersects with the parent's own caps. */
+    CHECK((policy_caps_for_path("/AI_SVC.ELF") & CAP_BASELINE) == CAP_BASELINE,
+          "a baseline parent spawning /AI_SVC.ELF confers only baseline (no CAP_AI)");
+    CHECK((policy_caps_for_path("/AI_SVC.ELF") & CAP_BASELINE & CAP_AI) == 0,
+          "and specifically not the bridge");
 
     /* -------- 3. enforcement predicate -------- */
     /* Baseline subject: held caps allowed, missing caps denied. */
@@ -97,10 +135,16 @@ int main(void)
     CHECK(!allowed(CAP_BASELINE, 3),  "baseline DENIED SYS_WAIT (lacks CAP_PROC)");
     CHECK(!allowed(CAP_BASELINE, 4),  "baseline DENIED SYS_MMAP_FB (lacks CAP_FB)");
     CHECK(!allowed(CAP_BASELINE, 14), "baseline DENIED SYS_FILE_WRITE (lacks CAP_FS_WRITE)");
+    CHECK(!allowed(CAP_BASELINE, 17), "baseline DENIED SYS_AI_SEND (lacks CAP_AI)");
+    CHECK(!allowed(CAP_BASELINE, 18), "baseline DENIED SYS_AI_RECV (lacks CAP_AI)");
+    /* Holding the bridge is not holding the actions a model might ask for. */
+    CHECK(allowed(CAP_BASELINE | CAP_AI, 17),  "CAP_AI alone is enough for the bridge");
+    CHECK(!allowed(CAP_BASELINE | CAP_AI, 14), "but CAP_AI does NOT confer SYS_FILE_WRITE");
+    CHECK(!allowed(CAP_BASELINE | CAP_AI, 2),  "and CAP_AI does NOT confer SYS_SPAWN");
 
     /* All-caps subject (INIT): every dispatched syscall allowed. */
-    for (uint64_t s = 1; s <= 16; s++) {
-        CHECK(allowed(CAP_ALL, s), "CAP_ALL may issue every syscall 1..16");
+    for (uint64_t s = 1; s <= 18; s++) {
+        CHECK(allowed(CAP_ALL, s), "CAP_ALL may issue every syscall 1..18");
     }
     CHECK(allowed(CAP_ALL, 60), "CAP_ALL may SYS_EXIT");
 
@@ -108,6 +152,7 @@ int main(void)
     CHECK(!allowed(0, 1),  "zero-caps DENIED SYS_WRITE");
     CHECK(!allowed(0, 9),  "zero-caps DENIED SYS_IPC_SEND");
     CHECK(!allowed(0, 12), "zero-caps DENIED SYS_FILE_OPEN");
+    CHECK(!allowed(0, 17), "zero-caps DENIED SYS_AI_SEND");
     CHECK(allowed(0, 16),  "zero-caps may still SYS_YIELD");
     CHECK(allowed(0, 60),  "zero-caps may still SYS_EXIT");
 

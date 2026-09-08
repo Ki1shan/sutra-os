@@ -18,9 +18,25 @@
 
 struct thread; /* forward-declared — see thread.h; avoids a circular include */
 
+/*
+ * Storage for a process's name, INCLUDING the NUL. Sized to hold any path the
+ * loader can actually open: FAT16 root-only 8.3 means at most "/NAMEXXXX.EXT" —
+ * 1 + 12 = 13 characters. 16 keeps the struct field aligned and leaves room.
+ */
+#define PROC_NAME_MAX 16u
+
 struct process {
     uint64_t id;
-    const char *name; /* debug-only, never parsed/interpreted */
+    /*
+     * v0.8 Phase 7: COPIED, not aliased. It used to be a `const char *` the
+     * caller had to keep alive, and sys_spawn (syscall.c) passed its own 128-byte
+     * STACK buffer — so every spawned process's name was a dangling pointer the
+     * moment that syscall returned. Nothing dereferenced it, which is the only
+     * reason it never corrupted anything; SYS_PROC_STAT is the first reader, so
+     * the lifetime is fixed at the root rather than worked around at the reader.
+     * Still debug/report-only: never parsed, never used for any decision.
+     */
+    char name[PROC_NAME_MAX];
     struct thread *threads; /* head of this process's owned-thread list (intrusive, via thread->proc_next — NOT thread->next, which is the scheduler's ready-queue field; see thread.h) */
     uint64_t thread_count;
     uint64_t cr3; /* physical address of the PML4 */
@@ -28,10 +44,11 @@ struct process {
 };
 
 /*
- * Assigns the next unique process ID, stores name (NOT copied — caller
- * must keep it valid for the process's lifetime; v0.3 has no dynamic
- * string storage and no reason to add one for a debug-only field),
- * initializes an empty thread list.
+ * Assigns the next unique process ID, COPIES up to PROC_NAME_MAX-1 bytes of
+ * name into the struct (always NUL-terminated; a longer name is truncated, not
+ * rejected — it is a report-only field and truncating it must never fail a
+ * spawn), and initializes an empty thread list. A NULL name yields "".
+ * caps starts at 0: least privilege, granted explicitly by the caller.
  */
 void process_init(struct process *p, const char *name);
 

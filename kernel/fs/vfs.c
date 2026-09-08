@@ -362,3 +362,33 @@ int vfs_seek(int fd, uint32_t offset)
     spin_unlock_irqrestore(&g_vfs_lock, lf);
     return r;
 }
+
+static int vfs_list_locked(const char *path,
+                           void (*cb)(void *ctx, const char *name, uint32_t size),
+                           void *ctx)
+{
+    if (!path || !cb) {
+        return VFS_EINVAL;
+    }
+    int mi = vfs_resolve_dir(g_mounts, (int)VFS_MAX_MOUNTS, path);
+    if (mi < 0) {
+        return VFS_EINVAL;      /* not a mounted directory — a real error */
+    }
+    /* fat_list_root returns the entry count, or -1 if a directory sector could not
+     * be read. Propagate the failure instead of reporting a short/empty listing:
+     * "the disk is empty" and "the disk did not answer" must not look alike. */
+    int n = fat_list_root(g_mounts[mi].fs, cb, ctx);
+    if (n < 0) {
+        return VFS_EIO;
+    }
+    return n;
+}
+
+int vfs_list(const char *path,
+             void (*cb)(void *ctx, const char *name, uint32_t size), void *ctx)
+{
+    uint64_t lf = spin_lock_irqsave(&g_vfs_lock);
+    int r = vfs_list_locked(path, cb, ctx);
+    spin_unlock_irqrestore(&g_vfs_lock, lf);
+    return r;
+}

@@ -19,6 +19,7 @@
 #include "../drivers/keyboard.h"
 #include "../drivers/ata.h"
 #include "../drivers/rtl8139.h"
+#include "../drivers/ai_bridge.h"
 #include "../net/net.h"
 #include "../fs/block.h"
 #include "../fs/fat.h"
@@ -1423,6 +1424,19 @@ void kernel_main(void)
     extern void mouse_init(void);
     mouse_init();
     serial_write("[kbd] IRQ1 handler installed and line unmasked\n");
+
+    /*
+     * v0.8 Phase 7: probe the AI host bridge (COM2). This only initialises and
+     * PROBES a UART — it starts no model, spawns nothing, and does not touch
+     * COM1. If no second serial port is attached (the normal case for every
+     * existing integration test), ai_bridge_present() stays 0 and SYS_AI_SEND/
+     * RECV return -ENODEV; boot is otherwise identical. Reported either way so
+     * the log states which world this boot is in rather than leaving it implicit.
+     */
+    ai_bridge_init();
+    serial_write(ai_bridge_present()
+                 ? "[ai] host bridge: COM2 present (0x2F8), frames enabled\n"
+                 : "[ai] host bridge: no COM2 attached — SYS_AI_* return -ENODEV\n");
 
     /*
      * v0.8 SMP: the last single-threaded act of boot. Gives every online CPU

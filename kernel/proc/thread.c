@@ -26,6 +26,7 @@ void thread_init(struct thread *t, struct process *owner,
     t->proc_next = NULL;
     t->on_cpu = 0; /* v0.8 SMP: not live on any CPU, not queued anywhere yet */
     t->on_rq = 0;
+    t->ticks = 0;  /* v0.8 Phase 7: real CPU accounting starts at a measured zero */
 
     /*
      * rsp starts at the top of the stack (stacks grow downward on

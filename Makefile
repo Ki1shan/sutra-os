@@ -18,10 +18,21 @@ ISO_ROOT    := $(BUILD_DIR)/iso_root
 # level (CR0/CR4), so any such instruction faults. Do not remove these
 # flags without also implementing real FPU/SSE context management,
 # which is out of scope until a future milestone actually needs it.
+# -MMD -MP: permanent and load-bearing, for the same class of reason as the
+# -mno-sse flags above. Without header dependencies, editing a .h recompiled
+# NOTHING, and this kernel links objects that share struct layouts across
+# translation units. v0.8 Phase 7 hit exactly that: process.h's `name` field
+# changed from a pointer to an inline array, moving `cr3` by 8 bytes;
+# process.c was rebuilt, vmm.c was not, and arch_thread_switch() read
+# `thread_count` (== 1) as `cr3` and executed `mov $1, %cr3` — an instant,
+# silent, deterministic death with no compiler or linker diagnostic anywhere.
+# A stale-object ABI mismatch cannot be caught by any test that runs on the
+# resulting binary, so it is prevented here instead.
 CFLAGS  := -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
            -mno-red-zone -mcmodel=kernel -m64 \
            -mno-sse -mno-sse2 -mno-mmx -mno-80387 \
            -Wall -Wextra -std=gnu11 -O2 -g \
+           -MMD -MP \
            -Ikernel/include
 
 LDFLAGS := -nostdlib -nostartfiles -static -no-pie \
@@ -38,6 +49,8 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/drivers/ata.c \
              kernel/drivers/pci.c \
              kernel/drivers/rtl8139.c \
+             kernel/drivers/ai_frame.c \
+             kernel/drivers/ai_bridge.c \
              kernel/fs/fat.c \
              kernel/fs/vfs.c \
              kernel/mm/pmm.c \
@@ -56,6 +69,7 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/arch/x86_64/cpu/ioapic.c \
              kernel/arch/x86_64/cpu/smp.c \
              kernel/proc/process.c \
+             kernel/proc/procstat.c \
              kernel/proc/thread.c \
              kernel/proc/scheduler.c \
              kernel/proc/spawn.c \
@@ -75,6 +89,37 @@ ASM_SOURCES := kernel/arch/x86_64/boot/entry.asm \
 C_OBJECTS   := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SOURCES))
 ASM_OBJECTS := $(patsubst %.asm,$(BUILD_DIR)/%.o,$(ASM_SOURCES))
 OBJECTS     := $(C_OBJECTS) $(ASM_OBJECTS)
+
+# The header dependencies -MMD generated on the previous build. Missing on a
+# clean tree, which is correct: everything is compiled anyway. `-include` (not
+# `include`) so a first build does not fail on their absence. The user ELVES
+# get the same treatment; their .d files land in $(BUILD_DIR) so `clean`
+# removes them with everything else and the source tree stays clean.
+# -MF needs its directory to exist before any recipe runs, and the user ELF
+# rules do not create $(BUILD_DIR) themselves. One parse-time mkdir covers all
+# of them.
+# -MF needs its directory to exist before any recipe runs, and the user ELF
+# rules do not create $(BUILD_DIR) themselves. One parse-time mkdir covers all
+# of them.
+$(shell mkdir -p $(BUILD_DIR))
+
+-include $(C_OBJECTS:.o=.d)
+
+# Every user/*.elf is compiled in ONE step (sources straight to ELF), so there is
+# no object file to hang a .d on: gcc's -MMD writes one file per translation unit
+# and none of them names the ELF, so the dependency file would silently cover only
+# whichever source happened to be compiled last. Instead every user payload depends
+# on every user header. Over-approximate on purpose — a missed header dependency
+# ships a STALE ELF onto the FAT16 image (the same failure mode the kernel's -MMD
+# note describes), and rebuilding one of these takes under a second.
+#
+# Adding a new user/*.elf rule below? Add it to this list too.
+USER_HEADERS   := $(wildcard user/*.h)
+USER_ELVES_ALL := user/init.elf user/child.elf user/sutra_test.elf \
+                  user/sutra_observer.elf user/ipc_recv.elf user/ipc_init.elf \
+                  user/cap_child.elf user/cap_init.elf user/ai_loop.elf \
+                  user/ai_svc.elf user/ai_init.elf
+$(USER_ELVES_ALL): $(USER_HEADERS)
 
 KERNEL_ELF := $(BUILD_DIR)/kernel.elf
 ISO        := $(BUILD_DIR)/buddy-os.iso
@@ -114,10 +159,15 @@ $(BUILD_DIR)/%.o: %.asm
 $(KERNEL_ELF): $(OBJECTS) kernel/arch/x86_64/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(OBJECTS)
 
+# Header dependencies for these are declared as explicit prerequisites near
+# USER_ELVES_ALL above, not with -MMD: see the comment there for why a one-step
+# source-to-ELF compile cannot use a dependency file.
 USER_CFLAGS = -nostdlib -ffreestanding -O2 -Wall -Wextra -static -fno-pic -fno-pie -mno-red-zone -mcmodel=large -mno-sse -mno-sse2 -mno-mmx -msoft-float
 
+# $^ is not usable in these recipes: the header prerequisites above would land on
+# the gcc command line as inputs. Sources are named explicitly instead.
 user/init.elf: user/init.c bg_wallpaper.bgra.o
-	$(CC) $(USER_CFLAGS) -o $@ $^
+	$(CC) $(USER_CFLAGS) -o $@ user/init.c bg_wallpaper.bgra.o
 
 iso: all
 	@test -d $(LIMINE_DIR) || { \
@@ -174,6 +224,18 @@ test:
 		tests/kernel/test_process_reap.c \
 		kernel/mm/pmm.c kernel/proc/process.c kernel/proc/thread.c tests/kernel/mock_spinlock.c
 	$(BUILD_DIR)/test_process_reap
+	# Phase 7 step 7: the arithmetic behind SYS_PROC_STAT. Every number the AI is
+	# told about running processes comes out of procstat_fill, so state derivation,
+	# tick summing and the copied-out record layout are checked against REAL
+	# process/thread structs built by the real process.c/thread.c. Sanitizers ON:
+	# this record is copied to userspace, so "no field is left uninitialised" is a
+	# security property, not a style preference.
+	gcc -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
+		-Ikernel/include -o $(BUILD_DIR)/test_procstat \
+		tests/kernel/test_procstat.c \
+		kernel/proc/procstat.c kernel/proc/process.c kernel/proc/thread.c \
+		kernel/mm/pmm.c tests/kernel/mock_spinlock.c
+	$(BUILD_DIR)/test_procstat
 	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_context_switch_host \
 		tests/kernel/test_context_switch_host.c \
 		tests/kernel/context_switch_host_verify.S
@@ -215,6 +277,30 @@ test:
 	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_capability \
 		tests/kernel/test_capability.c kernel/security/capability.c
 	$(BUILD_DIR)/test_capability
+	# Phase 7: the AST/schema boundary that guards every AI-originated action.
+	# Sanitizers are ON for this one: "the decoder never reads outside the frame"
+	# is a security claim, so it is machine-checked, not asserted in a comment.
+	gcc -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
+		-Ikernel/include -o $(BUILD_DIR)/test_ai_ast \
+		tests/kernel/test_ai_ast.c user/ai_ast.c
+	$(BUILD_DIR)/test_ai_ast
+	# Phase 7: the tool registry. Links the REAL kernel capability map, so a
+	# tool declaring caps its syscalls do not need (or missing ones they do)
+	# fails here rather than at runtime. Handlers come from a stub, which is
+	# what makes "every registered tool has an implementation" a link error.
+	gcc -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
+		-Ikernel/include -o $(BUILD_DIR)/test_ai_tools \
+		tests/kernel/test_ai_tools.c tests/kernel/stub_ai_exec.c \
+		user/ai_tools.c user/ai_ast.c kernel/security/capability.c
+	$(BUILD_DIR)/test_ai_tools
+	# Phase 7: the kernel-side framer — the ONLY AI-path code inside the kernel.
+	# Includes both the kernel header and the userspace schema header and fails if
+	# the two sets of constants ever drift. Sanitizers ON: "never writes past its
+	# buffer, whatever the stream claims" is the whole point of the file.
+	gcc -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
+		-Ikernel/include -o $(BUILD_DIR)/test_ai_frame \
+		tests/kernel/test_ai_frame.c kernel/drivers/ai_frame.c user/ai_ast.c
+	$(BUILD_DIR)/test_ai_frame
 	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_devices \
 		tests/kernel/test_devices.c
 	$(BUILD_DIR)/test_devices
@@ -250,9 +336,19 @@ test:
 	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_net \
 		tests/kernel/test_net.c
 	$(BUILD_DIR)/test_net
+	# Phase 7: the HOST half of the AI bridge. Standard-library python3 only, so it
+	# runs in this suite rather than beside it: it pins the wire codec against bytes
+	# the C encoder really produced, enforces the System Contract hash, and proves
+	# model text can only reach the OS through parse_action().
+	python3 -m ai.tests.test_bridge
 
 clean:
 	rm -rf $(BUILD_DIR)
+	# The user payloads are generated too (every user/*.elf has a rule above and
+	# *.elf is gitignored — none is a committed binary). Leaving them behind made
+	# `make clean` a half-clean: the ELF stayed newer than its sources, so nothing
+	# rebuilt it and the FAT16 image kept shipping the previous build.
+	rm -f user/*.elf
 
 
 # bg_wallpaper.bgra is a generated asset, not a committed blob: regenerate it
@@ -299,6 +395,27 @@ user/cap_child.elf: user/cap_child.c
 	$(CC) $(USER_CFLAGS) -o $@ $<
 
 user/cap_init.elf: user/cap_init.c
+	$(CC) $(USER_CFLAGS) -o $@ $<
+
+# Phase 7 step-4 AI-bridge exit-criterion payload (see tests/integration/
+# v0.8_ai_test.py). Used as INIT.ELF: encodes a real schema frame with ai_encode(),
+# sends it over SYS_AI_SEND, and decodes what SYS_AI_RECV hands back. Links
+# user/ai_ast.c — the SAME encoder/decoder the host tests run, no guest-only copy.
+user/ai_loop.elf: user/ai_loop.c user/ai_ast.c
+	$(CC) $(USER_CFLAGS) -o $@ user/ai_loop.c user/ai_ast.c
+
+# Phase 7 step-5 AI SERVICE (see tests/integration/v0.8_ai_service_test.py).
+# ai_svc.elf is the real service: it links the SAME registry (ai_tools.c), the SAME
+# schema (ai_ast.c) and the SAME Phase 6 library (sutra.c) the host tests use, plus
+# ai_exec.c — the real syscall-issuing handlers, which exist only here (the host
+# test links tests/kernel/stub_ai_exec.c in their place).
+# ai_init.elf is the launcher used as INIT.ELF so the service is SPAWNED, giving it
+# policy-derived capabilities instead of INIT's structural CAP_ALL.
+user/ai_svc.elf: user/ai_service.c user/ai_exec.c user/ai_tools.c user/ai_ast.c user/sutra.c
+	$(CC) $(USER_CFLAGS) -o $@ user/ai_service.c user/ai_exec.c user/ai_tools.c \
+		user/ai_ast.c user/sutra.c
+
+user/ai_init.elf: user/ai_init.c
 	$(CC) $(USER_CFLAGS) -o $@ $<
 
 # Aggregate: build every userspace payload.

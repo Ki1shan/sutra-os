@@ -60,9 +60,12 @@ void obs_emit(uint32_t type, uint32_t pid, uint64_t data1, uint64_t data2) {
 #include "../mm/pmm.h"
 #include "../mm/uaccess.h"
 #include "../../../proc/process.h"
+#include "../../../proc/procstat.h"
 #include "../../../proc/scheduler.h"
 #include "../../../proc/thread.h"
 #include "../../../drivers/serial.h"
+#include "../../../drivers/ai_bridge.h"
+#include "../../../drivers/ai_frame.h"
 #include "../../../include/cpu_local.h"
 #include "../../../security/capability.h"
 #include <stdint.h>
@@ -224,6 +227,7 @@ static int64_t sys_spawn(uint64_t upath)
 {
     char path[128];
     if (copy_from_user((uint8_t*)path, upath, 128) != 0) { // lazy copy
+        serial_write("sys_spawn returns EFAULT\n");
         return -(int64_t)BUDDY_EFAULT;
     }
     path[127] = '\0';
@@ -243,6 +247,7 @@ static int64_t sys_spawn(uint64_t upath)
 
     if (process_spawn(p, path, &preempt_sched) != 0) {
         physical_page_free((void *)(uintptr_t)pmm_virt_to_phys(p));
+        serial_write("sys_spawn returns EBADF because process_spawn failed\n");
         return -(int64_t)BUDDY_EBADF;
     }
 
@@ -267,6 +272,9 @@ static int64_t sys_spawn(uint64_t upath)
 
     log_kv2_line("[lifecycle] spawn pid=", pid, " free_before=", free_before);
 
+    serial_write("sys_spawn returns pid ");
+    serial_write_dec64(pid);
+    serial_write("\n");
     return (int64_t)pid;
 }
 
@@ -732,6 +740,194 @@ static int64_t sys_file_close(uint64_t fd) {
     return vfs_close(fd);
 }
 
+/* ---- v0.8 Phase 7: the AI host bridge ------------------------------------
+ * The kernel's whole involvement in the AI path: move a byte range across the
+ * ring boundary and hand it to a UART. Nothing here looks at what a frame says
+ * — not the kind, not the opcode, not the arguments. ai_frame.c reads exactly
+ * two fields (magic, body_len) to find frame boundaries and bounds-checks the
+ * length before storing a byte; everything else is ring 3's to validate. A
+ * compromised model runtime on the host therefore reaches no kernel parsing
+ * logic, only this length-checked copy.
+ *
+ * One kernel staging buffer, guarded by ai_syscall_lock rather than sized per
+ * caller: a 4 KiB stack buffer per direction would be most of a kernel stack,
+ * and this path is polled by one service process, not a hot path.
+ * ponytail: single shared staging buffer + one lock; give it a per-process
+ * buffer if a second AI-capable process ever exists.
+ */
+static spinlock_t ai_syscall_lock = SPINLOCK_INIT;
+static uint8_t ai_xfer_buf[AIF_FRAME_MAX];
+
+static int64_t sys_ai_send(uint64_t ubuf, uint64_t len) {
+    if (len == 0 || len > AIF_FRAME_MAX) return -(int64_t)BUDDY_EINVAL;
+    if (!ai_bridge_present())            return -(int64_t)BUDDY_ENODEV;
+
+    uint64_t flags = spin_lock_irqsave(&ai_syscall_lock);
+    /* copy_from_user validates the WHOLE range against the page tables before
+     * touching a byte, so a ring-3 pointer cannot steer this into kernel memory. */
+    if (copy_from_user(ai_xfer_buf, ubuf, len) != 0) {
+        spin_unlock_irqrestore(&ai_syscall_lock, flags);
+        return -(int64_t)BUDDY_EFAULT;
+    }
+    int32_t sent = ai_bridge_send(ai_xfer_buf, (uint32_t)len);
+    spin_unlock_irqrestore(&ai_syscall_lock, flags);
+
+    if (sent < 0)                return -(int64_t)BUDDY_ENODEV;
+    if ((uint64_t)sent != len)   return -(int64_t)BUDDY_EIO;  /* never claim a full write */
+    obs_emit(5 /* AI_FRAME_TX */, 0, len, 0);
+    return sent;
+}
+
+static int64_t sys_ai_recv(uint64_t ubuf, uint64_t cap) {
+    if (cap == 0 || cap > AIF_FRAME_MAX) return -(int64_t)BUDDY_EINVAL;
+    if (!ai_bridge_present())            return -(int64_t)BUDDY_ENODEV;
+
+    /* The lock is held across copy_to_user here, unlike sys_obs_poll — and for a
+     * reason, not by oversight. obs_poll releases obs_lock first because obs_lock
+     * is taken from the fault path itself. This lock is not: copy_to_user
+     * VALIDATES the whole destination range against the page tables before
+     * touching a byte (uaccess.c), and that validation takes no lock and cannot
+     * fault, so nothing is nested and nothing can invert. Holding it is what
+     * makes the shared staging buffer safe without a second 4 KiB copy. */
+    uint64_t flags = spin_lock_irqsave(&ai_syscall_lock);
+    int32_t got = ai_bridge_recv(ai_xfer_buf, (uint32_t)cap);
+    int64_t ret;
+    if (got == 0) {
+        ret = 0;                                    /* nothing yet: poll again  */
+    } else if (got == -1) {
+        ret = -(int64_t)BUDDY_ENODEV;
+    } else if (got == -2) {
+        ret = -(int64_t)BUDDY_EMSGSIZE;             /* frame dropped, said so   */
+    } else if (copy_to_user(ubuf, ai_xfer_buf, (uint64_t)got) != 0) {
+        ret = -(int64_t)BUDDY_EFAULT;               /* frame lost; caller sees it */
+    } else {
+        ret = got;
+    }
+    spin_unlock_irqrestore(&ai_syscall_lock, flags);
+
+    if (ret > 0) obs_emit(6 /* AI_FRAME_RX */, 0, (uint64_t)ret, 0);
+    return ret;
+}
+
+/* ---- v0.8 Phase 7: real self-knowledge (SYS_PROC_STAT, SYS_DIR_LIST) ------
+ *
+ * Both are report-only and both exist for one reason: so the AI path can answer
+ * "what is running?" and "what is on the disk?" from the kernel's own tables
+ * instead of from a plausible-sounding guess. Before them, user/ai_tools.c had to
+ * register system.inspect and workspace.list as UNIMPLEMENTED — the honest state
+ * for a tool with no syscall behind it.
+ *
+ * One shared staging buffer under its own lock, the same trade (and the same
+ * reasoning) as ai_xfer_buf above: the alternative is kilobytes of kernel stack
+ * per call, and neither of these is a hot path — the AI service asks once per
+ * OBSERVE. Sized in RECORDS so the cap is a stated number rather than a division.
+ * ponytail: 32 processes / 2 KiB of names per call is the reported ceiling; a
+ * caller that needs more gets a truncated (never a fabricated) answer, and the
+ * upgrade path is a cursor argument, not a bigger buffer.
+ *
+ * Lock order: stat_syscall_lock -> proc_lock (sys_proc_stat) and
+ * stat_syscall_lock -> g_vfs_lock (sys_dir_list). Both are one-way — nothing in
+ * the process tables, the scheduler or the VFS ever reaches back for
+ * stat_syscall_lock, because these two functions are its only users — so no cycle
+ * with the existing proc_lock -> scheduler->lock -> pmm_lock chain is reachable.
+ */
+#define PROCSTAT_MAX_RECORDS 32u
+#define DIRLIST_STAGE_BYTES  2048u
+
+static spinlock_t stat_syscall_lock = SPINLOCK_INIT;
+static struct proc_stat_rec procstat_buf[PROCSTAT_MAX_RECORDS];
+static char dirlist_buf[DIRLIST_STAGE_BYTES];
+
+static int64_t sys_proc_stat(uint64_t ubuf, uint64_t cap) {
+    if (cap < PROC_STAT_REC_SIZE) return -(int64_t)BUDDY_EINVAL;
+
+    uint64_t want = cap / PROC_STAT_REC_SIZE;
+    if (want > PROCSTAT_MAX_RECORDS) want = PROCSTAT_MAX_RECORDS;
+
+    uint64_t sflags = spin_lock_irqsave(&stat_syscall_lock);
+
+    /*
+     * proc_lock guards g_processes[] AND every entry's thread list against a
+     * concurrent sys_spawn/sys_exit/reap on another CPU. procstat_fill() walks that
+     * thread list, so the walk must be inside the section — a reap freeing a thread
+     * struct mid-walk is exactly the race. The copy_to_user is deliberately OUTSIDE
+     * it: it is the one step that touches user page tables, and proc_lock is held
+     * across scheduler_unblock() in SYS_EXIT, so nesting a third lock under it here
+     * would create an ordering to get wrong for no gain. Snapshot then copy — the
+     * same shape as sys_obs_poll, for the same reason.
+     */
+    uint64_t n = 0;
+    uint64_t pflags = spin_lock_irqsave(&proc_lock);
+    for (uint64_t pid = 0; pid < 64 && n < want; pid++) {
+        if (g_processes[pid] == NULL) {
+            continue; /* free slot, or already reaped: not a live process */
+        }
+        procstat_fill(&procstat_buf[n], g_processes[pid]);
+        n++;
+    }
+    spin_unlock_irqrestore(&proc_lock, pflags);
+
+    int64_t ret = (int64_t)(n * PROC_STAT_REC_SIZE);
+    if (n > 0 && copy_to_user(ubuf, procstat_buf, (uint64_t)ret) != 0) {
+        ret = -(int64_t)BUDDY_EFAULT;
+    }
+    spin_unlock_irqrestore(&stat_syscall_lock, sflags);
+    return ret;
+}
+
+/* fat_list_root's callback. Appends "NAME\0" while it fits; once it does not, it
+ * stops appending and records the overflow so the syscall reports fewer entries
+ * rather than a truncated final name. */
+struct dirlist_sink { char *buf; uint32_t cap; uint32_t used; };
+
+static void dirlist_append(void *ctx, const char *name, uint32_t size) {
+    struct dirlist_sink *s = (struct dirlist_sink *)ctx;
+    (void)size; /* sizes come from sys_file_open — one source of truth (syscall.h) */
+
+    uint32_t len = 0;
+    while (name[len] != '\0') len++;
+    if (len == 0 || s->used + len + 1u > s->cap) {
+        return; /* full: stop cleanly, never emit a partial name */
+    }
+    for (uint32_t i = 0; i < len; i++) s->buf[s->used + i] = name[i];
+    s->buf[s->used + len] = '\0';
+    s->used += len + 1u;
+}
+
+static int64_t sys_dir_list(uint64_t upath, uint64_t ubuf, uint64_t cap) {
+    if (cap == 0) return -(int64_t)BUDDY_EINVAL;
+
+    char path[SYSCALL_DIRPATH_MAX];
+    if (copy_from_user(path, upath, SYSCALL_DIRPATH_MAX) != 0) {
+        return -(int64_t)BUDDY_EFAULT;
+    }
+    path[SYSCALL_DIRPATH_MAX - 1] = '\0';
+
+    uint64_t sflags = spin_lock_irqsave(&stat_syscall_lock);
+    struct dirlist_sink sink = {
+        dirlist_buf,
+        (cap < DIRLIST_STAGE_BYTES) ? (uint32_t)cap : DIRLIST_STAGE_BYTES,
+        0
+    };
+    /* vfs_list takes the VFS lock itself and calls back with it held; the callback
+     * above only writes this stack-owned sink, so nothing re-enters the VFS. */
+    int rc = vfs_list(path, dirlist_append, &sink);
+
+    int64_t ret;
+    if (rc < 0) {
+        /* A real error, never an empty listing: -EINVAL for "not a mounted
+         * directory", -EIO for "the volume did not read". A caller must be able to
+         * tell those apart from "the directory is genuinely empty" (ret 0). */
+        ret = (rc == VFS_EIO) ? -(int64_t)BUDDY_EIO : -(int64_t)BUDDY_EINVAL;
+    } else if (sink.used > 0 && copy_to_user(ubuf, dirlist_buf, sink.used) != 0) {
+        ret = -(int64_t)BUDDY_EFAULT;
+    } else {
+        ret = (int64_t)sink.used;
+    }
+    spin_unlock_irqrestore(&stat_syscall_lock, sflags);
+    return ret;
+}
+
 /* Per-syscall serial tracing. Off by default: at 1 it prints an entry line for
  * every single syscall (which floods the log — e.g. the compositor's poll loop
  * issues tens of thousands), plus the SYS_EXIT GS-base dump. Flip to 1 only when
@@ -852,6 +1048,18 @@ int syscall_dispatch(struct syscall_frame *f)
         return SYSCALL_RESUME;
     case 15: // SYS_FILE_CLOSE
         f->rax = (uint64_t)sys_file_close(f->rdi);
+        return SYSCALL_RESUME;
+    case SYS_AI_SEND: // 17: rdi=buf, rsi=len. Requires CAP_AI (checked above).
+        f->rax = (uint64_t)sys_ai_send(f->rdi, f->rsi);
+        return SYSCALL_RESUME;
+    case SYS_AI_RECV: // 18: rdi=buf, rsi=cap. Non-blocking; 0 means "poll again".
+        f->rax = (uint64_t)sys_ai_recv(f->rdi, f->rsi);
+        return SYSCALL_RESUME;
+    case SYS_PROC_STAT: // 19: rdi=buf, rsi=byte cap. Requires CAP_OBS (checked above).
+        f->rax = (uint64_t)sys_proc_stat(f->rdi, f->rsi);
+        return SYSCALL_RESUME;
+    case SYS_DIR_LIST: // 20: rdi=path, rsi=buf, rdx=byte cap. Requires CAP_FS_READ.
+        f->rax = (uint64_t)sys_dir_list(f->rdi, f->rsi, f->rdx);
         return SYSCALL_RESUME;
     case SYS_EXIT: {
 

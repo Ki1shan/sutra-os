@@ -55,6 +55,66 @@
  * path before then — see kernel_main.c's mixing hazard note). */
 #define SYS_YIELD 16ULL
 
+/* ---- v0.8 Phase 7: the AI host bridge (COM2). ---------------------------
+ * SUTRA's model runs on the HOST; these two calls move opaque frames to and
+ * from it. The kernel does not parse, interpret, or trust a frame's contents —
+ * see kernel/drivers/ai_bridge.h for why the transport lives here and the
+ * meaning lives in ring 3. Both require CAP_AI, which CAP_BASELINE does not
+ * include, so no ordinary program can reach the model.
+ *
+ *   SYS_AI_SEND (17): rdi=buf, rsi=len. Returns bytes written, or negative:
+ *                     -EINVAL (len 0 or > AIF_FRAME_MAX), -EFAULT (bad buffer),
+ *                     -ENODEV (no COM2 attached), -EIO (short write).
+ *   SYS_AI_RECV (18): rdi=buf, rsi=cap. Returns frame length, 0 if no frame is
+ *                     ready (poll again), or negative: -EINVAL, -EFAULT,
+ *                     -ENODEV, -EMSGSIZE (a frame arrived too big for cap).
+ * Non-blocking by design: ring 3 polls and yields, so the framer only ever
+ * advances inside a syscall and never at interrupt time. */
+#define SYS_AI_SEND 17ULL
+#define SYS_AI_RECV 18ULL
+
+/* ---- v0.8 Phase 7: real self-knowledge for the AI path -------------------
+ * The AI must be able to describe the machine it is running on WITHOUT anything
+ * inventing the answer on its behalf. These two calls are the kernel's honest
+ * reply to "what is running?" and "what is on the disk?" — before them, the
+ * registry had to carry workspace.list and system.inspect as UNIMPLEMENTED,
+ * because a tool whose syscall does not exist cannot be given a real answer and
+ * must not be given a fabricated one.
+ *
+ * Both are report-only: neither changes any kernel state, and neither is used for
+ * any scheduling or security decision. Both go through the SAME dispatcher
+ * capability check as everything else (capability.c):
+ *
+ *   SYS_PROC_STAT (19): rdi=buf, rsi=byte capacity. Requires CAP_OBS.
+ *                       Copies out an array of `struct proc_stat_rec`
+ *                       (kernel/proc/procstat.h, PROC_STAT_REC_SIZE bytes each),
+ *                       one per LIVE process in the kernel's own process table,
+ *                       and returns the number of BYTES written. Returns
+ *                       -EINVAL (rsi smaller than one record), -EFAULT (buffer
+ *                       not user-writable). A truncating capacity is NOT an
+ *                       error: as many whole records as fit are returned, so a
+ *                       caller can discover the real count by growing its buffer
+ *                       rather than by trusting a number the kernel guessed.
+ *   SYS_DIR_LIST  (20): rdi=path, rsi=buf, rdx=byte capacity. Requires
+ *                       CAP_FS_READ. Writes NUL-terminated "NAME\0" entries,
+ *                       each followed by nothing else, for the directory `path`
+ *                       (a mount root — this filesystem is FAT16-root-only, so
+ *                       any subdirectory path is -EINVAL, never an empty list),
+ *                       and returns the number of BYTES written. Errors:
+ *                       -EINVAL (bad/oversized path, or not a mounted
+ *                       directory), -EFAULT, -EIO (the volume did not read).
+ *                       Sizes are deliberately NOT returned here: sys_file_open
+ *                       already reports a file's size, and duplicating it would
+ *                       create a second source of truth to keep in agreement.
+ */
+#define SYS_PROC_STAT 19ULL
+#define SYS_DIR_LIST  20ULL
+
+/* Upper bound on a SYS_DIR_LIST path, including the NUL. A guard on the
+ * copy_from_user staging buffer, not a filesystem limit: mount prefixes are at
+ * most VFS_PREFIX_MAX and the only real argument is "/". */
+#define SYSCALL_DIRPATH_MAX 64ULL
+
 /* The only file descriptor F-D understands: standard output -> serial. */
 #define SYSCALL_STDOUT_FD 1ULL
 
@@ -81,9 +141,12 @@
  * ABI is defined correctly so the guard paths are real, not decorative. */
 #define BUDDY_EPERM  1  /* operation not permitted: caller lacks the required capability (v0.8) */
 #define BUDDY_EBADF  9  /* bad file descriptor (fd != stdout) */
+#define BUDDY_EIO    5  /* device accepted fewer bytes than asked (v0.8 AI bridge) */
+#define BUDDY_ENODEV 19 /* device absent: no COM2 attached to the AI bridge (v0.8) */
 #define BUDDY_EFAULT 14 /* buffer not entirely in ring-3-accessible memory */
 #define BUDDY_EINVAL 22 /* invalid argument (e.g. length past SYSCALL_WRITE_MAX) */
 #define BUDDY_ENOSYS 38 /* unknown syscall number */
+#define BUDDY_EMSGSIZE 90 /* a whole frame arrived but the caller's buffer is smaller */
 
 /* ---- v0.4 F-F: page-fault error-code bits (Intel SDM Vol.3 §4.7) -------- */
 /* The 32-bit error code the CPU pushes for a #PF. Defined here because F-F's

@@ -16,6 +16,12 @@ typedef struct {
 #define OBS_EV_PROCESS_CREATE 2
 #define OBS_EV_PROCESS_EXIT 3
 #define OBS_EV_FILE_OPEN 4
+/* v0.8 Phase 7: a frame crossed the AI host bridge. data1 = its length in bytes.
+ * The CONTENT is deliberately not observable here — the kernel never parsed it
+ * (see kernel/drivers/ai_bridge.h), so the event records that a frame moved and
+ * how big it was, which is what an audit needs, and nothing it cannot know. */
+#define OBS_EV_AI_FRAME_TX 5
+#define OBS_EV_AI_FRAME_RX 6
 
 int obs_poll(obs_event_t *ev);
 

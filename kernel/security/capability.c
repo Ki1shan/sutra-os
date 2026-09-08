@@ -22,7 +22,7 @@ uint64_t cap_required_for_syscall(uint64_t sysno)
     case 3:  return CAP_PROC;      /* SYS_WAIT                        */
     case 4:  return CAP_FB;        /* SYS_MMAP_FB                     */
     case 5:  return CAP_FB;        /* SYS_GET_FB_INFO                 */
-    case 6:  return CAP_FB;        /* SYS_READ_EVENT                  */
+    case 6:  return CAP_INPUT;     /* SYS_READ_EVENT                  */
     case 7:  return CAP_FB;        /* SYS_SHM_CREATE                  */
     case 8:  return CAP_FB;        /* SYS_SHM_MAP                     */
     case 9:  return CAP_IPC;       /* SYS_IPC_SEND                    */
@@ -32,6 +32,16 @@ uint64_t cap_required_for_syscall(uint64_t sysno)
     case 13: return CAP_FS_READ;   /* SYS_FILE_READ                   */
     case 14: return CAP_FS_WRITE;  /* SYS_FILE_WRITE                  */
     case 15: return CAP_FS_READ;   /* SYS_FILE_CLOSE (fd you opened)  */
+    case 17: return CAP_AI;        /* SYS_AI_SEND (host bridge)       */
+    case 18: return CAP_AI;        /* SYS_AI_RECV (host bridge)       */
+    /* v0.8 Phase 7 self-knowledge. Both reuse an EXISTING bit rather than minting
+     * one, because each is the same KIND of authority as the call it sits beside:
+     * reading the process table is observation, listing a directory is filesystem
+     * reading. Both bits are already in CAP_BASELINE, so this deliberately does not
+     * change what any program is allowed to do — including /AI_SVC.ELF, whose
+     * policy row needs no edit. Phase 5 is untouched by design. */
+    case 19: return CAP_OBS;       /* SYS_PROC_STAT (process table)   */
+    case 20: return CAP_FS_READ;   /* SYS_DIR_LIST  (directory names) */
     default: return 0;             /* 16 YIELD, 60 EXIT, unknown      */
     }
 }
@@ -57,6 +67,33 @@ static const struct { const char *path; uint64_t caps; } g_policy[] = {
     /* A policy-trusted helper: allowed to manage processes (spawn/wait) on top of
      * the baseline. Demonstrates per-path elevation is real, not decorative. */
     { "/PRIV.ELF", CAP_BASELINE | CAP_PROC },
+    /*
+     * The AI service (Phase 7). It needs the bridge (CAP_AI); it needs to
+     * actually PERFORM the tools it dispatches — writing files, spawning builds
+     * (CAP_FS_WRITE, CAP_PROC); and it needs the framebuffer, because SUTRA
+     * Vision reads real pixels and `system.screen` is a registered tool whose
+     * declared requirement is CAP_FB. Every bit here is one a registered tool
+     * demands; none is speculative.
+     *
+     * The sharp edge, stated rather than hidden: capability granularity is
+     * per-syscall-class (see capability.h), so CAP_FB also covers SYS_READ_EVENT
+     * — input events. The AI service therefore *could* read input, though no
+     * registered tool exposes that, so nothing the model emits can reach it; only
+     * the service's own trusted code could. Narrowing this needs a separate
+     * CAP_INPUT bit, which is the upgrade path, not a Phase 7 change.
+     *
+     * And the blunt consequence of that granularity: with only 8 bits in existence,
+     * the union of what the registered tools demand is numerically CAP_ALL. Read
+     * this row as "full authority of a trusted service, bounded per syscall", not
+     * as fine-grained isolation of the AI from the rest of the machine — it is not
+     * that yet, and test_capability.c asserts the identity so the claim cannot rot
+     * into a comfortable one.
+     *
+     * This row is a CEILING, not a grant of whatever a model asks for: every
+     * action still passes ai_validate_action() in ring 3 and then the per-syscall
+     * check in syscall_dispatch.
+     */
+    { "/AI_SVC.ELF", CAP_BASELINE | CAP_AI | CAP_FS_WRITE | CAP_PROC | CAP_FB },
 };
 
 uint64_t policy_caps_for_path(const char *path)

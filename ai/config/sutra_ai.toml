@@ -1,0 +1,35 @@
+# ai/config/sutra_ai.toml — SUTRA AI host-bridge configuration.
+#
+# Phase 7 ships with NO model. `model.path` is empty on purpose: the bridge then
+# selects `NullAdapter`, and every request fails with a real MODEL_UNAVAILABLE that
+# travels the same wire path a real backend's answer will use. Phase 9 sets a path
+# and adds the backend that can load it; nothing else in this file changes.
+#
+# Filling `model.path` in now does NOT enable inference — no runtime backend is
+# built in this phase, and the bridge says exactly that rather than pretending.
+
+[model]
+path    = ""        # absolute path to model weights; empty = no model configured
+backend = "auto"    # "auto" resolves to the only backend that exists here: null
+
+[bridge]
+host = "127.0.0.1"
+port = 45571
+
+# The OS tools the bridge invokes to gather context BEFORE reasoning. These are
+# names, not knowledge: each is checked against the registry the OS publishes at
+# session start, and any that this OS did not publish (or did not implement, or
+# that takes arguments) is skipped and recorded in the audit log. Zero-argument,
+# read-only introspection tools only — this list must never contain a tool that
+# changes system state, because it runs without the model having asked for it.
+#
+# workspace.list is the working-directory answer (§3): the OS reports the root it
+# really read and the names really in it, so no working directory or file list is
+# ever asserted on the host side. It comes first because a model should know where
+# it is before it reads what has been happening.
+context_tools = ["workspace.list", "system.context"]
+
+[limits]
+deadline_s        = 30.0   # per inference call, honoured by the adapter
+max_output_tokens = 512
+max_turns         = 4      # OBSERVE -> REASON -> ACT -> OBSERVE AGAIN cycles
