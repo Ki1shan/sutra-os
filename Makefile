@@ -129,7 +129,7 @@ DISK_IMG   := $(BUILD_DIR)/disk.img
 # compositor) is what the kernel spawns first; CHILD.ELF is spawned by processes
 # via tool_exec; SUTRA.ELF is the headless audit driver used by the QEMU
 # integration tests. See make_fat_image.py for how they are placed.
-USER_ELVES := user/init.elf user/child.elf user/sutra_test.elf
+USER_ELVES := $(USER_ELVES_ALL)
 
 # Extra flags appended to the QEMU command line for `run`/`run-debug`. Left empty
 # so end users get KVM auto-acceleration and a graphical window by default; set it
@@ -138,7 +138,7 @@ QEMU_EXTRA ?=
 
 .PHONY: all iso clean run run-debug check-toolchain test fat user
 
-all: check-toolchain $(KERNEL_ELF)
+all: check-toolchain $(KERNEL_ELF) $(USER_ELVES)
 
 check-toolchain:
 	@command -v $(CC) >/dev/null 2>&1 || { \
