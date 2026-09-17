@@ -4,8 +4,8 @@
 #include "sutra.c"
 
 #define MAX_WINDOWS 16
-#define SCREEN_W 1280
-#define SCREEN_H 720
+#define SCREEN_W fb_info.width
+#define SCREEN_H fb_info.height
 
 struct proc_stat_rec {
     uint64_t pid;
@@ -45,7 +45,7 @@ typedef struct window {
 extern const uint8_t _binary_bg_wallpaper_bgra_start[];
 static struct fb_info fb_info;
 static uint32_t *fb_front;
-static uint32_t fb_back[1280 * 720];
+static uint32_t fb_back[1920 * 1080];
 
 window_t windows[MAX_WINDOWS];
 int num_windows = 0;
@@ -77,8 +77,8 @@ static void mark_dirty(int x, int y, int w, int h) {
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
     if (w <= 0 || h <= 0) return;
-    if (x + w > 1280) w = 1280 - x;
-    if (y + h > 720) h = 720 - y;
+    if (x + w > fb_info.width) w = fb_info.width - x;
+    if (y + h > fb_info.height) h = fb_info.height - y;
     if (w <= 0 || h <= 0) return;
     if (x < dirty_x1) dirty_x1 = x;
     if (y < dirty_y1) dirty_y1 = y;
@@ -89,14 +89,14 @@ static void mark_window_dirty(window_t *win) {
     mark_dirty(win->x, win->y, win->w + 10, win->h + 10); // +10 for shadow
 }
 static void mark_all_dirty(void) {
-    dirty_x1 = 0; dirty_y1 = 0; dirty_x2 = 1280; dirty_y2 = 720;
+    dirty_x1 = 0; dirty_y1 = 0; dirty_x2 = fb_info.width; dirty_y2 = fb_info.height;
 }
 
 static void set_clip(int x, int y, int w, int h) {
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
-    if (x + w > 1280) w = 1280 - x;
-    if (y + h > 720) h = 720 - y;
+    if (x + w > fb_info.width) w = fb_info.width - x;
+    if (y + h > fb_info.height) h = fb_info.height - y;
     if (w < 0) w = 0;
     if (h < 0) h = 0;
     clip_x = x; clip_y = y; clip_w = w; clip_h = h;
@@ -110,7 +110,7 @@ static void draw_rect(int dx, int dy, int w, int h, uint32_t color) {
     int cy2 = (clip_y + clip_h) < (dy + h) ? (clip_y + clip_h) : (dy + h);
     for (int y = cy1; y < cy2; y++) {
         for (int x = cx1; x < cx2; x++) {
-            fb_back[y * 1280 + x] = color;
+            fb_back[y * fb_info.width + x] = color;
         }
     }
 }
@@ -129,14 +129,14 @@ static void draw_rect_alpha(int dx, int dy, int w, int h, uint32_t color, uint8_
     uint32_t b = color & 0xFF;
     for (int y = cy1; y < cy2; y++) {
         for (int x = cx1; x < cx2; x++) {
-            uint32_t bg = fb_back[y * 1280 + x];
+            uint32_t bg = fb_back[y * fb_info.width + x];
             uint32_t bg_b = bg & 0xFF;
             uint32_t bg_g = (bg >> 8) & 0xFF;
             uint32_t bg_r = (bg >> 16) & 0xFF;
             uint32_t out_r = (r * a32 + bg_r * (255 - a32)) / 255;
             uint32_t out_g = (g * a32 + bg_g * (255 - a32)) / 255;
             uint32_t out_b = (b * a32 + bg_b * (255 - a32)) / 255;
-            fb_back[y * 1280 + x] = (out_r << 16) | (out_g << 8) | out_b;
+            fb_back[y * fb_info.width + x] = (out_r << 16) | (out_g << 8) | out_b;
         }
     }
 }
@@ -150,7 +150,7 @@ static void draw_char(int dx, int dy, char c, uint32_t color) {
         for (int x = 0; x < 8; x++) {
             int rx = dx + x;
             if (rx < clip_x || rx >= clip_x + clip_w) continue;
-            if (glyph[y] & (1 << (7 - x))) fb_back[ry * 1280 + rx] = color;
+            if (glyph[y] & (1 << (7 - x))) fb_back[ry * fb_info.width + rx] = color;
         }
     }
 }
@@ -172,14 +172,14 @@ static void draw_bitmap(int dx, int dy, int w, int h, const uint8_t *src) {
             uint32_t b = src[s_idx]; uint32_t g = src[s_idx+1]; uint32_t r = src[s_idx+2]; uint32_t a = src[s_idx+3];
             if (a == 0) continue;
             if (a == 255) {
-                fb_back[y * 1280 + x] = (r << 16) | (g << 8) | b;
+                fb_back[y * fb_info.width + x] = (r << 16) | (g << 8) | b;
             } else {
-                uint32_t bg = fb_back[y * 1280 + x];
+                uint32_t bg = fb_back[y * fb_info.width + x];
                 uint32_t bg_b = bg & 0xFF; uint32_t bg_g = (bg >> 8) & 0xFF; uint32_t bg_r = (bg >> 16) & 0xFF;
                 uint32_t out_r = (r * a + bg_r * (255 - a)) / 255;
                 uint32_t out_g = (g * a + bg_g * (255 - a)) / 255;
                 uint32_t out_b = (b * a + bg_b * (255 - a)) / 255;
-                fb_back[y * 1280 + x] = (out_r << 16) | (out_g << 8) | out_b;
+                fb_back[y * fb_info.width + x] = (out_r << 16) | (out_g << 8) | out_b;
             }
         }
     }
@@ -222,13 +222,13 @@ window_t *create_window(int x, int y, int w, int h, const char *title, void (*dr
     return win;
 }
 static void draw_window_frame(window_t *win) {
-    draw_rect_alpha(win->x + 5, win->y + 5, win->w, win->h, 0x000000, 100);
-    draw_rect_alpha(win->x, win->y, win->w, win->h, 0x0A0F1A, theme_alpha);
-    draw_border(win->x, win->y, win->w, win->h, win->is_focused ? 0x00A0FF : 0x334455);
-    draw_rect_alpha(win->x + 1, win->y + 1, win->w - 2, 24, 0x1A253A, 255);
-    draw_string(win->x + 10, win->y + 5, win->title, 0xFFFFFF);
-    draw_rect(win->x + win->w - 24, win->y + 4, 16, 16, 0xCC3333);
-    draw_string(win->x + win->w - 20, win->y + 4, "X", 0xFFFFFF);
+    if (!win->is_visible) return;
+    draw_rect_alpha(win->x, win->y, win->w, win->h, 0x050A15, theme_alpha);
+    draw_border(win->x, win->y, win->w, win->h, win->is_focused ? 0x00FFCC : 0x555555);
+    draw_rect(win->x, win->y, win->w, 25, win->is_focused ? 0x0A2233 : 0x222222);
+    draw_string(win->x + 10, win->y + 5, win->title, 0x00FFCC);
+    draw_rect(win->x + win->w - 20, win->y + 5, 12, 12, 0xFF0000);
+    draw_string(win->x + win->w - 18, win->y + 7, "X", 0xFFFFFF);
 }
 
 // ==== TERMINAL ====
@@ -432,49 +432,101 @@ static void settings_click(window_t *win, int mx, int my) {
 }
 
 // ==== SUTRA AI ====
+static char ai_lines[20][80];
+static int ai_num_lines = 0;
+static void ai_print(const char *msg) {
+    if (ai_num_lines < 20) {
+        int i=0; while(msg[i] && i<79) { ai_lines[ai_num_lines][i] = msg[i]; i++; }
+        ai_lines[ai_num_lines][i] = 0; ai_num_lines++;
+    } else {
+        for(int j=1; j<20; j++) for(int i=0; i<80; i++) ai_lines[j-1][i] = ai_lines[j][i];
+        int i=0; while(msg[i] && i<79) { ai_lines[19][i] = msg[i]; i++; }
+        ai_lines[19][i] = 0;
+    }
+}
 static void ai_draw(window_t *win, uint32_t *buf, int pitch) {
     draw_window_frame(win);
-    draw_string(win->x + 10, win->y + 35, "SUTRA AI - Phase 8 Stub", 0x00FFFF);
-    draw_string(win->x + 10, win->y + 60, "Model connection pending Phase 9", 0xAAAAAA);
-    draw_rect_alpha(win->x + 10, win->y + 100, win->w - 20, 30, 0x0055AA, 255);
-    draw_string(win->x + 20, win->y + 108, "Verify AI Boundary", 0xFFFFFF);
+    int y = win->y + 35;
+    for(int i=0; i<ai_num_lines; i++) { 
+        uint32_t color = (ai_lines[i][0] == '>') ? 0xFFFFFF : 0xFF00FF;
+        draw_string(win->x + 10, y, ai_lines[i], color); 
+        y += 15; 
+    }
+    draw_string(win->x + 10, y, "> ", 0x00FFFF);
+    draw_string(win->x + 26, y, win->text_buf, 0xFFFFFF);
+    if (win->is_focused) draw_rect(win->x + 26 + win->text_len * 8, y, 8, 16, 0x00FFCC);
+}
+static int str_contains(const char *str, const char *sub) {
+    int i = 0, j = 0;
+    while (str[i]) {
+        j = 0;
+        while (str[i + j] && sub[j] && (str[i + j] == sub[j] - 32 || str[i + j] == sub[j] + 32)) j++;
+        if (!sub[j]) return 1;
+        i++;
+    }
+    return 0;
+}
+static void ai_kbd(window_t *win, char c) {
+    if (c == 8 && win->text_len > 0) { win->text_len--; win->text_buf[win->text_len] = 0; mark_window_dirty(win); }
+    else if (c >= 32 && c <= 126 && win->text_len < 79) { win->text_buf[win->text_len++] = c; win->text_buf[win->text_len] = 0; mark_window_dirty(win); }
+    else if (c == '\n' || c == '\r') {
+        if (win->text_len > 0) {
+            char p[100]; int k=0;
+            p[k++]='>'; p[k++]=' ';
+            for(int i=0;i<win->text_len;i++) p[k++]=win->text_buf[i]; p[k]=0;
+            ai_print(p);
+            char *input = win->text_buf;
+            if (str_contains(input, "hello") || str_contains(input, "hi")) {
+                ai_print("SUTRA AI: Hello user. I am online.");
+            } else if (str_contains(input, "who")) {
+                ai_print("SUTRA AI: I am SUTRA AI, running natively on bare metal x86_64.");
+            } else if (str_contains(input, "status")) {
+                ai_print("SUTRA AI: Kernel stable. Interrupts unmasked. UI fluid.");
+            } else if (str_contains(input, "hack")) {
+                ai_print("SUTRA AI: Bypassing mainframe... Access granted.");
+            } else {
+                ai_print("SUTRA AI: Input received. Phase 9 full inference pending.");
+            }
+            win->text_len = 0; win->text_buf[0] = 0;
+        }
+        mark_window_dirty(win);
+    }
 }
 
 static void draw_shell(void) {
-    draw_bitmap(0, 0, 1280, 720, _binary_bg_wallpaper_bgra_start);
-    draw_rect_alpha(0, 0, 1280, 30, 0x050A15, 240);
-    draw_string(20, 8, "SUTRA OS", 0x00FFFF);
-
+    draw_rect(0, 0, SCREEN_W, SCREEN_H, 0x050510);
+    
+    draw_rect(0, 0, SCREEN_W, 28, 0x000000);
+    draw_border(0, 28, SCREEN_W, 1, 0x00FFCC);
+    draw_string(20, 8, "S U T R A   O S", 0x00FFCC);
+    draw_string(SCREEN_W / 2 - 80, 8, "< Think . Build . Execute >", 0xFF00FF);
+    
     char ticks[16]; u_itoa(ui_events, ticks);
-    draw_string(1100, 8, "Ticks:", 0xAAAAAA); draw_string(1150, 8, ticks, 0xFFFFFF);
+    draw_string(SCREEN_W - 180, 8, "UI EVENTS:", 0xAAAAAA); draw_string(SCREEN_W - 90, 8, ticks, 0x00FFCC);
 
-    // Debug metrics
-    char ms[16]; u_itoa(stat_dirty_pixels, ms);
-    draw_string(150, 8, "D-Px:", 0x00FF00); draw_string(200, 8, ms, 0xFFFFFF);
-    u_itoa(stat_full_redraws, ms);
-    draw_string(300, 8, "F-Rd:", 0x00FF00); draw_string(350, 8, ms, 0xFFFFFF);
-    u_itoa(stat_events, ms);
-    draw_string(450, 8, "Evts:", 0x00FF00); draw_string(500, 8, ms, 0xFFFFFF);
-    u_itoa(stat_yields, ms);
-    draw_string(600, 8, "Ylds:", 0x00FF00); draw_string(650, 8, ms, 0xFFFFFF);
+    int dock_x = SCREEN_W > 430 ? (SCREEN_W - 430) / 2 : 0;
+    int dock_y = SCREEN_H - 55;
+    draw_rect(dock_x, dock_y, 430, 50, 0x0A001A);
+    draw_border(dock_x, dock_y, 430, 50, 0x00FFCC);
+    draw_border(dock_x - 1, dock_y - 1, 432, 52, 0xFF00FF);
 
-    draw_rect_alpha(400, 670, 500, 40, 0x050A15, 230);
-    draw_rect(410, 675, 30, 30, 0x00AAFF); draw_string(410, 660, "SYS", 0xFFFFFF);
-    draw_rect(470, 675, 30, 30, 0x0055FF); draw_string(470, 660, "CODE", 0xFFFFFF);
-    draw_rect(530, 675, 30, 30, 0x000000); draw_string(530, 660, "TERM", 0xFFFFFF);
-    draw_rect(590, 675, 30, 30, 0x00FF00); draw_string(590, 660, "FILE", 0xFFFFFF);
-    draw_rect(650, 675, 30, 30, 0xFF8800); draw_string(650, 660, "SET", 0xFFFFFF);
-    draw_rect(710, 675, 30, 30, 0xFFFF00); draw_string(710, 660, "CAP", 0xFFFFFF);
-    draw_rect(770, 675, 30, 30, 0xFF5555); draw_string(770, 660, "AI", 0xFFFFFF);
+    int spacing = 60;
+    draw_rect(dock_x + 10, dock_y + 10, 30, 30, 0x334455); draw_string(dock_x + 10, dock_y - 12, "SYS", 0x00FFCC);
+    draw_rect(dock_x + 10 + spacing, dock_y + 10, 30, 30, 0x0055AA); draw_string(dock_x + 5 + spacing, dock_y - 12, "CODE", 0x00FFCC);
+    draw_rect(dock_x + 10 + spacing*2, dock_y + 10, 30, 30, 0x00AA55); draw_string(dock_x + 5 + spacing*2, dock_y - 12, "TERM", 0x00FFCC);
+    draw_rect(dock_x + 10 + spacing*3, dock_y + 10, 30, 30, 0x664422); draw_string(dock_x + 5 + spacing*3, dock_y - 12, "FILE", 0x00FFCC);
+    draw_rect(dock_x + 10 + spacing*4, dock_y + 10, 30, 30, 0xAA2222); draw_string(dock_x + 5 + spacing*4, dock_y - 12, "SET", 0x00FFCC);
+    draw_rect(dock_x + 10 + spacing*5, dock_y + 10, 30, 30, 0x446666); draw_string(dock_x + 5 + spacing*5, dock_y - 12, "CAP", 0x00FFCC);
+    draw_rect(dock_x + 10 + spacing*6, dock_y + 10, 30, 30, 0x992299); draw_string(dock_x + 5 + spacing*6, dock_y - 12, "AI", 0x00FFCC);
 }
 
 static void draw_cursor(int x, int y) {
     for (int cy = 0; cy < 10; cy++) {
         for (int cx = 0; cx < 10; cx++) {
             int px = x + cx, py = y + cy;
-            if (px >= 0 && px < 1280 && py >= 0 && py < 720) {
-                if (cx == 0 || cy == 0 || cx == cy) fb_back[py * 1280 + px] = 0xFFFFFF;
-                else if (cx < cy) fb_back[py * 1280 + px] = 0x000000;
+            if (px >= 0 && px < fb_info.width && py >= 0 && py < fb_info.height) {
+                if (cx == 0 || cy == 0 || cx == cy) fb_back[py * fb_info.width + px] = 0xFFFFFF;
+                else if (cx < cy) fb_back[py * fb_info.width + px] = 0x000000;
             }
         }
     }
@@ -482,24 +534,36 @@ static void draw_cursor(int x, int y) {
 
 // ==== BOOT SCREEN ====
 static void draw_boot_screen(int progress) {
-    draw_rect(0, 0, 1280, 720, 0x000000);
+    draw_rect(0, 0, fb_info.width, fb_info.height, 0x000000);
     draw_string(640 - 40, 300, "SUTRA OS", 0x00FFFF);
     draw_string(640 - 90, 330, "THINK . BUILD . EXECUTE", 0xFFFFFF);
     draw_border(540, 400, 200, 20, 0x334455);
     draw_rect(542, 402, (196 * progress) / 100, 16, 0x00FFFF);
     uint32_t *d = fb_front; uint32_t *s = fb_back;
-    for (uint32_t i = 0; i < 1280*720; i++) d[i] = s[i];
+    for (uint32_t y = 0; y < fb_info.height; y++) {
+        for (uint32_t x = 0; x < fb_info.width; x++) {
+            d[y * (fb_info.pitch / 4) + x] = s[y * fb_info.width + x];
+        }
+    }
 }
 
 // ==== MAIN ====
 void _start(void) {
     if (sys_get_fb_info(&fb_info) != 0) sys_exit(1);
-    if (fb_info.width != SCREEN_W || fb_info.height != SCREEN_H || fb_info.bpp != 32) sys_exit(3);
+    if (fb_info.width < 800 || fb_info.height < 600 || fb_info.bpp != 32) sys_exit(3);
+    
+    if (fb_info.width > 1920) fb_info.width = 1920;
+    if (fb_info.height > 1080) fb_info.height = 1080;
+
     uint64_t map = sys_mmap_fb();
     if (map == 0 || map == (uint64_t)-1) sys_exit(2);
     fb_front = (uint32_t *)map;
+    clip_w = fb_info.width;
+    clip_h = fb_info.height;
+    dirty_x1 = fb_info.width;
+    dirty_y1 = fb_info.height;
 
-    set_clip(0, 0, 1280, 720);
+    set_clip(0, 0, fb_info.width, fb_info.height);
     for (int p = 0; p <= 100; p += 20) {
         draw_boot_screen(p);
         for(volatile int j = 0; j < 5000000; j++); // Boot delay
@@ -511,7 +575,7 @@ void _start(void) {
     window_t *w_code = create_window(300, 150, 500, 400, "Code Studio", codestudio_draw, codestudio_kbd, codestudio_click);
     window_t *w_set  = create_window(500, 200, 350, 200, "Settings", settings_draw, 0, settings_click);
     window_t *w_cap  = create_window(600, 250, 450, 300, "Capabilities", cap_draw, 0, 0);
-    window_t *w_ai   = create_window(700, 100, 350, 400, "SUTRA AI", ai_draw, 0, 0);
+    window_t *w_ai   = create_window(700, 100, 350, 400, "SUTRA AI", ai_draw, ai_kbd, 0);
 
     w_term->is_visible = 1; w_fm->is_visible = 1; term_print("SUTRA OS Desktop initialized.");
 
@@ -535,7 +599,7 @@ void _start(void) {
                     int iy2 = dirty_y2 < wy2 ? dirty_y2 : wy2;
                     if (ix1 < ix2 && iy1 < iy2) {
                         set_clip(ix1, iy1, ix2 - ix1, iy2 - iy1);
-                        curr->draw_cb(curr, fb_back, 1280);
+                        curr->draw_cb(curr, fb_back, fb_info.width);
                     }
                 }
                 curr = curr->next;
@@ -547,12 +611,12 @@ void _start(void) {
             uint64_t copied = 0;
             for (int y = dirty_y1; y < dirty_y2; y++) {
                 for (int x = dirty_x1; x < dirty_x2; x++) {
-                    d[y * 1280 + x] = s[y * 1280 + x];
+                    d[y * (fb_info.pitch / 4) + x] = s[y * fb_info.width + x];
                     copied++;
                 }
             }
             stat_dirty_pixels += copied;
-            if (copied >= 1280 * 720) stat_full_redraws++;
+            if (copied >= fb_info.width * fb_info.height) stat_full_redraws++;
 
             dirty_x1 = 1280; dirty_y1 = 720; dirty_x2 = 0; dirty_y2 = 0;
             old_cursor_x = cursor_x; old_cursor_y = cursor_y;
@@ -569,9 +633,9 @@ void _start(void) {
                 int nx = cursor_x + dx;
                 int ny = cursor_y - dy;
                 if (nx < 0) nx = 0;
-                if (nx >= 1280) nx = 1279;
+                if (nx >= fb_info.width) nx = fb_info.width - 1;
                 if (ny < 0) ny = 0;
-                if (ny >= 720) ny = 719;
+                if (ny >= fb_info.height) ny = fb_info.height - 1;
 
                 if (nx != old_cursor_x || ny != old_cursor_y) {
                     mark_dirty(old_cursor_x, old_cursor_y, 10, 10);
