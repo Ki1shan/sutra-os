@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "target": {
+    "triple": "x86_64-elf",
+    "gcc": "x86_64-elf-gcc",
+    "ld": "x86_64-elf-gcc",
+    "objcopy": "x86_64-elf-objcopy"
+  },
+  "cross_versions": {
+    "gcc": "14.2.0",
+    "binutils": "2.43.1"
+  },
+  "vm_tools": {
+    "gcc": "gcc (Debian 15.3.0-2) 15.3.0",
+    "nasm": "NASM version 3.01",
+    "qemu-system-x86_64": "QEMU emulator version 11.0.3 (Debian 1:11.0.3+ds-2)",
+    "mformat": "mformat (GNU mtools) 4.0.49",
+    "python3": "Python 3.14.6"
+  }
+}

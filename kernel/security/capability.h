@@ -52,12 +52,32 @@
  */
 #define CAP_AI        (1ULL << 7)  /* SYS_AI_SEND / SYS_AI_RECV (host bridge)        */
 #define CAP_INPUT     (1ULL << 8)  /* SYS_READ_EVENT (keyboard/mouse)                */
+/*
+ * CAP_NET: network egress — SYS_SOCKET/CONNECT/SEND/RECV/DNS_RESOLVE/CLOSE
+ * (30-35). Its OWN bit and deliberately NOT in CAP_BASELINE: reaching off the
+ * machine is a distinct, exfiltration-sensitive authority (exactly like CAP_AI),
+ * so no ordinary program gets it by default — only a policy row grants it. Before
+ * this bit existed the net syscalls were ungated (cap 0), i.e. every process could
+ * open sockets; minting CAP_NET closes that hole. INIT holds it via CAP_ALL.
+ */
+#define CAP_NET       (1ULL << 9)  /* SYS_SOCKET..SYS_SOCKET_CLOSE (30-35)           */
+/*
+ * CAP_POWER: halt the whole machine — SYS_POWEROFF (40). Its OWN bit and
+ * deliberately NOT in CAP_BASELINE: powering off is a system-wide, denial-of-
+ * service-shaped authority no ordinary program should hold, so before this bit
+ * existed SYS_POWEROFF was ungated (cap 0) and any ring-3 process could halt the
+ * box. INIT holds it via CAP_ALL. It is pointedly withheld from /AI_SVC.ELF (see
+ * the policy row): the AI service must never be able to power off the machine —
+ * "AI-generated intent is never itself authorization" applies most sharply here.
+ */
+#define CAP_POWER     (1ULL << 10) /* SYS_POWEROFF (40)                             */
 
 /* Full authority of the trusted root process (the kernel-spawned INIT). Granted
  * structurally in kernel_main (not via the path policy): INIT is trusted because
  * the kernel itself launched it, not because of what its path is named. */
 #define CAP_ALL       (CAP_CONSOLE | CAP_PROC | CAP_FB | CAP_IPC | CAP_OBS | \
-                       CAP_FS_READ | CAP_FS_WRITE | CAP_AI | CAP_INPUT)
+                       CAP_FS_READ | CAP_FS_WRITE | CAP_AI | CAP_INPUT | CAP_NET | \
+                       CAP_POWER)
 
 /* Baseline authority a user-spawned process gets by DEFAULT policy: a normal app
  * may talk to the console, use IPC, poll observation, and READ files — but may

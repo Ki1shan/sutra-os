@@ -64,10 +64,13 @@ void obs_emit(uint32_t type, uint32_t pid, uint64_t data1, uint64_t data2) {
 #include "../../../proc/scheduler.h"
 #include "../../../proc/thread.h"
 #include "../../../drivers/serial.h"
+#include "../../../drivers/rtc.h"
 #include "../../../drivers/ai_bridge.h"
 #include "../../../drivers/ai_frame.h"
 #include "../../../include/cpu_local.h"
 #include "../../../security/capability.h"
+#include "../../../net/socket.h"
+#include "timer.h"
 #include <stdint.h>
 
 /*
@@ -223,6 +226,7 @@ static struct thread *g_waiter[64]; /* parent thread blocked in sys_wait(pid); w
  */
 static spinlock_t proc_lock = SPINLOCK_INIT;
 
+extern void vga_fill_rect(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 static int64_t sys_spawn(uint64_t upath)
 {
     char path[128];
@@ -242,8 +246,12 @@ static int64_t sys_spawn(uint64_t upath)
 
     /* One physical page backs the process struct (kernel-side HHDM alias).
      * reap_process() frees it once the process has exited and been waited for. */
-    struct process *p = (struct process *)pmm_phys_to_virt((uint64_t)(uintptr_t)physical_page_alloc());
-    if (!p) return -(int64_t)BUDDY_EBADF; // out of memory
+    /* physical_page_alloc() returns physical 0 on OOM, but pmm_phys_to_virt(0)
+     * is the (non-null) HHDM base — so null-check the PHYSICAL result, before
+     * translating, or the OOM guard aliases frame 0 and writes into it. */
+    void *p_phys = physical_page_alloc();
+    if (!p_phys) return -(int64_t)BUDDY_EBADF; // out of memory
+    struct process *p = (struct process *)pmm_phys_to_virt((uint64_t)(uintptr_t)p_phys);
 
     if (process_spawn(p, path, &preempt_sched) != 0) {
         physical_page_free((void *)(uintptr_t)pmm_virt_to_phys(p));
@@ -261,6 +269,7 @@ static int64_t sys_spawn(uint64_t upath)
      * nothing. Authority is explicit; nothing is inferred but the path. */
     struct thread *cur = get_cpu_local()->current;
     uint64_t parent_caps = (cur && cur->owner) ? cur->owner->caps : 0;
+    p->parent = (cur != NULL) ? cur->owner : NULL;
     p->caps = policy_caps_for_path(path) & parent_caps;
 
     obs_emit(2 /* PROCESS_CREATE */, (uint32_t)pid, 0, 0);
@@ -350,6 +359,7 @@ static int64_t sys_write(uint64_t fd, uint64_t ubuf, uint64_t len) {
     kbuf[to_copy] = 0;
     extern void serial_write(const char *);
     serial_write((const char *)kbuf);
+    g_last_write_len = to_copy;
     return to_copy;
 }
 
@@ -418,6 +428,63 @@ static int64_t sys_wait(uint64_t pid, uint64_t u_status) {
     }
     reap_process(pid); /* child is TERMINATED; reap waits for it to be off-CPU */
     return pid; // Return PID to indicate it has exited
+}
+
+static int64_t sys_proc_kill(uint64_t pid)
+{
+    struct thread *cur = get_cpu_local()->current;
+    struct process *owner = cur ? cur->owner : NULL;
+    if (!owner || pid >= 64u) { return -(int64_t)BUDDY_EPERM; }
+
+    uint64_t flags = spin_lock_irqsave(&proc_lock);
+    struct process *target = g_processes[pid];
+    if (!target || target == owner || target->parent != owner ||
+        g_pid_exited[pid] || target->thread_count == 0u) {
+        spin_unlock_irqrestore(&proc_lock, flags);
+        return -(int64_t)BUDDY_EPERM;
+    }
+    target->cancel_code = 143;
+    target->cancel_requested = 1u;
+    struct thread *child = target->threads;
+    if (child && child->state == THREAD_BLOCKED) {
+        extern void scheduler_unblock(struct scheduler *s, struct thread *t);
+        scheduler_unblock(&preempt_sched, child);
+    }
+    spin_unlock_irqrestore(&proc_lock, flags);
+
+    log_kv2_line("[lifecycle] cancel-request pid=", pid, " owner=", owner->id);
+    return 0;
+}
+
+/*
+ * Called from the timer decision path before a cancelled process can be
+ * returned to ring 3. The current thread remains on its own stack until the
+ * scheduler switches away, so reaping still uses on_cpu as its safety barrier.
+ */
+int syscall_cancel_current_if_requested(void)
+{
+    struct thread *me = get_cpu_local()->current;
+    struct process *p = me ? me->owner : NULL;
+    if (!me || !p || !p->cancel_requested) { return 0; }
+
+    int pid = (p->id < 64u) ? (int)p->id : -1;
+    thread_exit(me);
+    if (pid >= 0) {
+        uint64_t flags = spin_lock_irqsave(&proc_lock);
+        g_exit_codes[pid] = p->cancel_code;
+        g_pid_exited[pid] = 1;
+        if (g_waiter[pid]) {
+            extern void scheduler_unblock(struct scheduler *s, struct thread *t);
+            scheduler_unblock(&preempt_sched, g_waiter[pid]);
+            g_waiter[pid] = NULL;
+        }
+        spin_unlock_irqrestore(&proc_lock, flags);
+    }
+        obs_emit(3 /* PROCESS_EXIT */, (pid >= 0) ? (uint32_t)pid : 0u,
+             (uint64_t)(uint32_t)p->cancel_code, 1u);
+    log_kv2_line("[lifecycle] cancel-exit pid=", (pid >= 0) ? (uint64_t)pid : 0u,
+                 " code=", (uint64_t)(uint32_t)p->cancel_code);
+    return 1;
 }
 
 
@@ -539,6 +606,43 @@ static int64_t sys_ipc_recv(uint64_t ch_id, uint64_t ubuf, uint64_t maxlen) {
     }
     return ret;
 }
+
+/*
+ * v0.8 desktop: NON-BLOCKING IPC for poll loops (SYS_IPC_TRY_SEND/RECV = 44/45).
+ *
+ * Why these exist alongside the blocking 9/10: the desktop compositor and the AI
+ * service each run a single event loop that must service several sources (input,
+ * rendering, COM2, IPC) without ever parking on one — a blocking sys_ipc_recv on
+ * an empty channel would freeze the whole loop. These wrap channel.c's ipc_try_*
+ * primitives with waiter=NULL semantics ("attempt only, never park"): full/empty
+ * returns IPC_ERR_WOULDBLOCK (-3) immediately, and a blocked counterparty (a
+ * process still on the blocking 9/10 path) is still woken via scheduler_unblock
+ * inside the primitive. Same CAP_IPC gate as 9/10. No new capability, no new
+ * kernel state — the channel table is shared with the blocking path.
+ */
+static int64_t sys_ipc_try_send(uint64_t ch_id, uint64_t ubuf, uint64_t len) {
+    channels_ensure_init();
+    if (ch_id >= MAX_CHANNELS) return -1;
+    if (len > IPC_MSG_MAX) return -1;
+    uint8_t kbuf[IPC_MSG_MAX];
+    extern int copy_from_user(void *dst, uint64_t src, uint64_t len);
+    if (copy_from_user(kbuf, ubuf, len) != 0) return -1;
+    return ipc_try_send(&g_channels[ch_id], kbuf, (uint32_t)len);
+}
+
+static int64_t sys_ipc_try_recv(uint64_t ch_id, uint64_t ubuf, uint64_t maxlen) {
+    channels_ensure_init();
+    if (ch_id >= MAX_CHANNELS) return -1;
+    uint8_t kbuf[IPC_MSG_MAX];
+    uint32_t cap = maxlen > IPC_MSG_MAX ? IPC_MSG_MAX : (uint32_t)maxlen;
+    int64_t ret = ipc_try_recv(&g_channels[ch_id], kbuf, cap);
+    if (ret > 0) {
+        extern int copy_to_user(uint64_t dst, const void *src, uint64_t len);
+        if (copy_to_user(ubuf, kbuf, ret) != 0) return -1;
+    }
+    return ret;   /* >0 bytes, 0 (never — recv has no empty success), or IPC_ERR_* (<0) */
+}
+extern void vga_fill_rect(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 static int64_t sys_mmap_fb(void) {
     extern void vga_console_get_framebuffer(uint64_t *phys_addr, uint64_t *width, uint64_t *height, uint64_t *pitch, uint64_t *bpp);
     uint64_t phys_addr = 0, width = 0, height = 0, pitch = 0, bpp = 0;
@@ -558,12 +662,18 @@ static int64_t sys_mmap_fb(void) {
     extern int vmm_map(uint64_t *, uint64_t, uint64_t, uint64_t);
     
     uint64_t *pml4 = vmm_get_active_pml4_virt();
-    uint64_t flags = 1 | 2 | 4 | (1ULL << 3) | (1ULL << 4) | (1ULL << 63); // PRESENT | WRITE | USER | PWT | PCD | NX
-    
+    uint64_t flags = 1 | 2 | 4 | (1ULL << 3) | (1ULL << 4) | (1ULL << 9) | (1ULL << 63); // PRESENT | WRITE | USER | PWT | PCD | SHARED | NX
+
     for (uint64_t offset = 0; offset < total_size; offset += 4096) {
-        vmm_map(pml4, virt_addr + offset, phys_addr + offset, flags);
+        if (vmm_map(pml4, virt_addr + offset, phys_addr + offset, flags) == 0) {
+            /* Keep any pre-existing framebuffer mapping intact if this is a
+             * runtime resize. Newly mapped pages are harmless and a later call
+             * can retry; tearing down the old range would make the desktop fault
+             * while it is still rendering the previous mode. */
+            return -(int64_t)4;
+        }
     }
-    
+
     return virt_addr;
 }
 
@@ -582,6 +692,30 @@ static int64_t sys_get_fb_info(uint64_t u_info) {
     extern int copy_to_user(uint64_t dst, const void *src, uint64_t len);
     if (copy_to_user(u_info, &info, sizeof(info)) != 0) return -1;
     return 0;
+}
+
+static int64_t sys_display_poll(void) {
+    extern int vbox_display_poll(void);
+    extern int vbox_display_set_mode(uint32_t width, uint32_t height);
+    extern void vga_console_get_framebuffer(uint64_t *, uint64_t *, uint64_t *,
+                                             uint64_t *, uint64_t *);
+    uint64_t old_phys = 0, old_width = 0, old_height = 0, old_pitch = 0, old_bpp = 0;
+    vga_console_get_framebuffer(&old_phys, &old_width, &old_height, &old_pitch, &old_bpp);
+    int resized = vbox_display_poll();
+    if (resized <= 0) return resized;
+
+    /* sys_mmap_fb remaps the existing physical pages and extends the fixed
+     * userspace view when the new mode needs more rows/columns. */
+    int64_t mapped = (int64_t)sys_mmap_fb();
+    if (mapped < 0) {
+        extern void serial_write(const char *);
+        serial_write("[display] ERROR: framebuffer mapping could not grow after resize\n");
+        if (old_phys && vbox_display_set_mode((uint32_t)old_width,
+                                              (uint32_t)old_height) < 0)
+            serial_write("[display] ERROR: failed to restore prior framebuffer mode\n");
+        return mapped;
+    }
+    return 1;
 }
 
 static int64_t sys_read_event_syscall(uint64_t u_ev) {
@@ -655,15 +789,36 @@ static int64_t sys_shm_map(uint64_t id, uint64_t vaddr) {
 
     if (!used) return -1;
 
+    /* vaddr is a ring-3-supplied virtual address. It MUST be bounded to the user
+     * canonical half before it reaches vmm_map(), which writes leaf PTEs
+     * unconditionally and marks intermediate levels USER — passing a kernel/HHDM
+     * VA would overwrite the kernel's own mappings with attacker-owned,
+     * USER-writable pages (privilege escalation / kernel corruption). Reject an
+     * overflowing or kernel-half span. (sys_mmap_fb uses a fixed user address and
+     * does not need this; this syscall takes the address from userspace.) */
+    #define USER_VA_END 0x0000800000000000ULL  /* top of the ring-3 canonical half */
+    if (region_size == 0) return -1;
+    if (vaddr + region_size < vaddr) return -1;         /* address wrap */
+    if (vaddr + region_size > USER_VA_END) return -1;   /* escapes the user half */
+
     extern uint64_t *vmm_get_active_pml4_virt(void);
     extern int vmm_map(uint64_t *, uint64_t, uint64_t, uint64_t);
+    extern int vmm_unmap(uint64_t *, uint64_t);
     uint64_t *pml4 = vmm_get_active_pml4_virt();
-    uint64_t pte_flags = 1 | 2 | 4 | (1ULL << 63); // PRESENT | WRITE | USER | NX
+    uint64_t pte_flags = 1 | 2 | 4 | (1ULL << 9) | (1ULL << 63); // PRESENT | WRITE | USER | SHARED | NX
 
     for (uint64_t offset = 0; offset < region_size; offset += 4096) {
-        vmm_map(pml4, vaddr + offset, phys_base + offset, pte_flags);
+        if (vmm_map(pml4, vaddr + offset, phys_base + offset, pte_flags) == 0) {
+            /* OOM building an intermediate page table: unwind the PTEs we already
+             * authored so the caller is not left with a half-mapped region, and
+             * report failure. The shm frames themselves stay owned by the region. */
+            for (uint64_t u = 0; u < offset; u += 4096)
+                vmm_unmap(pml4, vaddr + u);
+            return -1;
+        }
     }
     return 0;
+    #undef USER_VA_END
 }
 
 
@@ -703,10 +858,10 @@ static int64_t sys_obs_poll(uint64_t u_ev) {
 }
 
 static int64_t sys_file_open(uint64_t upath, uint32_t flags) {
-    char path[128];
+    char path[SYSCALL_DIRPATH_MAX];
     extern int copy_from_user(void *, uint64_t, uint64_t);
-    if (copy_from_user(path, upath, 128) != 0) return -1;
-    path[127] = 0;
+    if (copy_from_user(path, upath, SYSCALL_DIRPATH_MAX) != 0) return -1;
+    path[SYSCALL_DIRPATH_MAX - 1] = 0;
     int fd = -1;
     int res = vfs_open(path, flags, &fd);
     if (res < 0) return res;
@@ -714,15 +869,34 @@ static int64_t sys_file_open(uint64_t upath, uint32_t flags) {
     return fd;
 }
 
+#define FILE_READ_MAX 4096u
+static uint8_t g_file_read_buf[FILE_READ_MAX];
+static spinlock_t g_file_read_lock = SPINLOCK_INIT;
+
 static int64_t sys_file_read(uint64_t fd, uint64_t ubuf, uint32_t len) {
-    uint8_t kbuf[512];
-    uint32_t to_read = len > 512 ? 512 : len;
-    uint32_t bytes_read = 0;
-    int res = vfs_read(fd, kbuf, to_read, &bytes_read);
-    if (res < 0) return res;
+    uint32_t to_read = len > FILE_READ_MAX ? FILE_READ_MAX : len;
+    uint32_t total = 0;
+    uint64_t flags = spin_lock_irqsave(&g_file_read_lock);
     extern int copy_to_user(uint64_t dst, const void *src, uint64_t len);
-    if (copy_to_user(ubuf, kbuf, bytes_read) != 0) return -1;
-    return bytes_read;
+    while (total < to_read) {
+        uint32_t want = to_read - total;
+        if (want > sizeof(g_file_read_buf)) want = sizeof(g_file_read_buf);
+        uint32_t bytes_read = 0;
+        int res = vfs_read((int)fd, g_file_read_buf, want, &bytes_read);
+        if (res < 0) {
+            spin_unlock_irqrestore(&g_file_read_lock, flags);
+            return total != 0u ? (int64_t)total : res;
+        }
+        if (bytes_read == 0u) break;
+        if (copy_to_user(ubuf + total, g_file_read_buf, bytes_read) != 0) {
+            spin_unlock_irqrestore(&g_file_read_lock, flags);
+            return -1;
+        }
+        total += bytes_read;
+        if (bytes_read < want) break;
+    }
+    spin_unlock_irqrestore(&g_file_read_lock, flags);
+    return total;
 }
 
 static int64_t sys_file_write(uint64_t fd, uint64_t ubuf, uint32_t len) {
@@ -738,6 +912,13 @@ static int64_t sys_file_write(uint64_t fd, uint64_t ubuf, uint32_t len) {
 
 static int64_t sys_file_close(uint64_t fd) {
     return vfs_close(fd);
+}
+
+static int64_t sys_file_seek(uint64_t fd, uint64_t offset) {
+    if (offset > UINT32_MAX) {
+        return -(int64_t)BUDDY_EINVAL;
+    }
+    return vfs_seek((int)fd, (uint32_t)offset);
 }
 
 /* ---- v0.8 Phase 7: the AI host bridge ------------------------------------
@@ -880,18 +1061,23 @@ static int64_t sys_proc_stat(uint64_t ubuf, uint64_t cap) {
  * rather than a truncated final name. */
 struct dirlist_sink { char *buf; uint32_t cap; uint32_t used; };
 
-static void dirlist_append(void *ctx, const char *name, uint32_t size) {
+static void dirlist_append(void *ctx, const char *name, uint32_t size, int is_dir) {
     struct dirlist_sink *s = (struct dirlist_sink *)ctx;
     (void)size; /* sizes come from sys_file_open — one source of truth (syscall.h) */
 
     uint32_t len = 0;
     while (name[len] != '\0') len++;
-    if (len == 0 || s->used + len + 1u > s->cap) {
+    /* A directory entry is emitted with a trailing '/' so the caller (Files app,
+     * shell) can tell folders from files and navigate into them. Reserve room for
+     * that extra byte too. */
+    uint32_t extra = is_dir ? 1u : 0u;
+    if (len == 0 || s->used + len + extra + 1u > s->cap) {
         return; /* full: stop cleanly, never emit a partial name */
     }
     for (uint32_t i = 0; i < len; i++) s->buf[s->used + i] = name[i];
-    s->buf[s->used + len] = '\0';
-    s->used += len + 1u;
+    if (is_dir) s->buf[s->used + len] = '/';
+    s->buf[s->used + len + extra] = '\0';
+    s->used += len + extra + 1u;
 }
 
 static int64_t sys_dir_list(uint64_t upath, uint64_t ubuf, uint64_t cap) {
@@ -928,6 +1114,125 @@ static int64_t sys_dir_list(uint64_t upath, uint64_t ubuf, uint64_t cap) {
     return ret;
 }
 
+/*
+ * SYS_MKDIR (46): rdi = absolute path. Copies the path into a bounded kernel
+ * buffer (never dereferences the ring-3 pointer) and calls vfs_mkdir, which
+ * resolves the parent and journals one directory cluster. The CAP_FS_WRITE check
+ * has already happened at the dispatcher chokepoint — a caller without it never
+ * reaches here. Maps the VFS return to the userspace -errno ABI; a bare 0 is
+ * success, matching sys_file_write's convention. */
+static int64_t sys_mkdir(uint64_t upath) {
+    char path[SYSCALL_DIRPATH_MAX];
+    if (copy_from_user(path, upath, SYSCALL_DIRPATH_MAX) != 0) {
+        return -(int64_t)BUDDY_EFAULT;
+    }
+    path[SYSCALL_DIRPATH_MAX - 1] = '\0';
+
+    int rc = vfs_mkdir(path);
+    switch (rc) {
+    case VFS_OK:     return 0;
+    case VFS_EEXIST: return -(int64_t)17;             /* EEXIST */
+    case VFS_ENOSPC: return -(int64_t)28;             /* ENOSPC */
+    case VFS_EPERM:  return -(int64_t)BUDDY_EPERM;
+    case VFS_ENOTDIR:return -(int64_t)20;             /* ENOTDIR */
+    case VFS_EIO:    return -(int64_t)BUDDY_EIO;
+    default:         return -(int64_t)BUDDY_EINVAL;
+    }
+}
+
+static int64_t sys_unlink(uint64_t upath) {
+    char path[SYSCALL_DIRPATH_MAX];
+    if (copy_from_user(path, upath, SYSCALL_DIRPATH_MAX) != 0) {
+        return -(int64_t)BUDDY_EFAULT;
+    }
+    path[SYSCALL_DIRPATH_MAX - 1] = '\0';
+
+    int rc = vfs_unlink(path);
+    switch (rc) {
+    case VFS_OK:        return 0;
+    case VFS_ENOENT:    return -(int64_t)2;              /* ENOENT */
+    case VFS_ENOTEMPTY: return -(int64_t)39;             /* ENOTEMPTY */
+    case VFS_EFBIG:     return -(int64_t)27;             /* EFBIG (chain > MAX) */
+    case VFS_EPERM:     return -(int64_t)BUDDY_EPERM;
+    case VFS_EIO:       return -(int64_t)BUDDY_EIO;
+    default:            return -(int64_t)BUDDY_EINVAL;
+    }
+}
+
+static int64_t sys_rename(uint64_t uold, uint64_t unew) {
+    char oldp[SYSCALL_DIRPATH_MAX];
+    char newp[SYSCALL_DIRPATH_MAX];
+    if (copy_from_user(oldp, uold, SYSCALL_DIRPATH_MAX) != 0 ||
+        copy_from_user(newp, unew, SYSCALL_DIRPATH_MAX) != 0) {
+        return -(int64_t)BUDDY_EFAULT;
+    }
+    oldp[SYSCALL_DIRPATH_MAX - 1] = '\0';
+    newp[SYSCALL_DIRPATH_MAX - 1] = '\0';
+
+    int rc = vfs_rename(oldp, newp);
+    switch (rc) {
+    case VFS_OK:     return 0;
+    case VFS_ENOENT: return -(int64_t)2;                 /* ENOENT */
+    case VFS_EEXIST: return -(int64_t)17;                /* EEXIST */
+    case VFS_ENOSPC: return -(int64_t)28;                /* ENOSPC */
+    case VFS_EPERM:  return -(int64_t)BUDDY_EPERM;
+    case VFS_EIO:    return -(int64_t)BUDDY_EIO;
+    default:         return -(int64_t)BUDDY_EINVAL;
+    }
+}
+
+static int64_t sys_socket(void) {
+    int fd = net_socket_open();
+    if (fd < 0) return -(int64_t)BUDDY_EINVAL;
+    return fd;
+}
+
+static int64_t sys_connect(uint64_t fd, uint64_t address, uint64_t port) {
+    uint32_t now = (uint32_t)timer_uptime_ms();
+    int res = net_socket_connect((int)fd, (uint32_t)address, (uint16_t)port, now);
+    if (res < 0) return -(int64_t)BUDDY_EINVAL;
+    if (res == 1) return 1; /* Established */
+    return 0; /* Pending */
+}
+
+static int64_t sys_send(uint64_t fd, uint64_t ubuf, uint64_t len) {
+    if (len > 4096) len = 4096;
+    uint8_t kbuf[4096];
+    if (copy_from_user(kbuf, ubuf, len) != 0) return -(int64_t)BUDDY_EFAULT;
+    int res = net_socket_send((int)fd, kbuf, (uint16_t)len);
+    if (res < 0) return -(int64_t)BUDDY_EINVAL;
+    return res;
+}
+
+static int64_t sys_recv(uint64_t fd, uint64_t ubuf, uint64_t cap) {
+    if (cap > 4096) cap = 4096;
+    uint8_t kbuf[4096];
+    int res = net_socket_recv((int)fd, kbuf, (uint16_t)cap);
+    if (res <= 0) return res; /* 0 means try again, < 0 means error */
+    if (copy_to_user(ubuf, kbuf, res) != 0) return -(int64_t)BUDDY_EFAULT;
+    return res;
+}
+
+static int64_t sys_dns_resolve(uint64_t uname, uint64_t uaddr) {
+    char name[256];
+    if (copy_from_user(name, uname, 256) != 0) return -(int64_t)BUDDY_EFAULT;
+    name[255] = '\0';
+    uint32_t addr = 0;
+    uint32_t now = (uint32_t)timer_uptime_ms();
+    int res = net_dns_resolve(name, &addr, now);
+    if (res < 0) return -(int64_t)BUDDY_EINVAL;
+    if (res == 0) {
+        if (copy_to_user(uaddr, &addr, sizeof(addr)) != 0) return -(int64_t)BUDDY_EFAULT;
+        return 1;
+    }
+    return 0; /* pending */
+}
+
+static int64_t sys_socket_close(uint64_t fd) {
+    if (net_socket_close((int)fd) < 0) return -(int64_t)BUDDY_EINVAL;
+    return 0;
+}
+
 /* Per-syscall serial tracing. Off by default: at 1 it prints an entry line for
  * every single syscall (which floods the log — e.g. the compositor's poll loop
  * issues tens of thousands), plus the SYS_EXIT GS-base dump. Flip to 1 only when
@@ -939,7 +1244,8 @@ int syscall_dispatch(struct syscall_frame *f)
 {
     if (f->rax != 11) obs_emit(1 /* SYSCALL */, 0 /* pid */, f->rax, f->rdi);
 
-    if (SYSCALL_TRACE) {
+    extern void vga_fill_rect(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+        if (SYSCALL_TRACE) {
         serial_write("[syscall] entry: number=");
         serial_write_dec64(f->rax);
         serial_write(", from CS=");
@@ -977,6 +1283,7 @@ int syscall_dispatch(struct syscall_frame *f)
                 serial_line_hex64(cp->caps);
                 serial_line_str("\n");
                 serial_line_end(af);
+                obs_emit(7 /* SECURITY_DENIAL */, (uint32_t)cp->id, f->rax, need);
                 f->rax = (uint64_t)(-(int64_t)BUDDY_EPERM);
                 return SYSCALL_RESUME;
             }
@@ -1007,14 +1314,8 @@ int syscall_dispatch(struct syscall_frame *f)
         f->rax = (uint64_t)sys_read_event_syscall(f->rdi);
         return SYSCALL_RESUME;
     case SYS_YIELD: // 16: cooperative CPU-yield hint from ring 3
-        /* The desktop compositor calls this once per render iteration. The
-         * timer-driven preemptive scheduler is already armed for this thread, so
-         * the caller is genuinely time-sliced away on the next tick; we return
-         * success immediately rather than invoking the cooperative
-         * context_switch() from inside the syscall excursion, which would mix the
-         * cooperative and preemptive switch mechanisms on one thread (the
-         * unreconciled hazard called out in kernel_main.c). Wiring a real
-         * cooperative fast-path here is deferred to the scheduler/IPC phase. */
+        /* Process incoming TCP packets asynchronously while userspace is yielding. */
+        net_socket_poll((uint32_t)timer_uptime_ms());
         f->rax = 0;
         return SYSCALL_RESUME;
     case 7: // SYS_SHM_CREATE
@@ -1028,6 +1329,12 @@ int syscall_dispatch(struct syscall_frame *f)
         return SYSCALL_RESUME;
     case 10: // SYS_IPC_RECV
         f->rax = (uint64_t)sys_ipc_recv(f->rdi, f->rsi, f->rdx);
+        return SYSCALL_RESUME;
+    case 44: // SYS_IPC_TRY_SEND (non-blocking; CAP_IPC)
+        f->rax = (uint64_t)sys_ipc_try_send(f->rdi, f->rsi, f->rdx);
+        return SYSCALL_RESUME;
+    case 45: // SYS_IPC_TRY_RECV (non-blocking; CAP_IPC)
+        f->rax = (uint64_t)sys_ipc_try_recv(f->rdi, f->rsi, f->rdx);
         return SYSCALL_RESUME;
 
 
@@ -1049,6 +1356,15 @@ int syscall_dispatch(struct syscall_frame *f)
     case 15: // SYS_FILE_CLOSE
         f->rax = (uint64_t)sys_file_close(f->rdi);
         return SYSCALL_RESUME;
+    case SYS_FILE_SEEK: // 21: absolute read cursor for large model files
+        f->rax = (uint64_t)sys_file_seek(f->rdi, f->rsi);
+        return SYSCALL_RESUME;
+    case SYS_PROC_KILL:
+        f->rax = (uint64_t)sys_proc_kill(f->rdi);
+        return SYSCALL_RESUME;
+    case SYS_UPTIME_MS:
+        f->rax = (uint64_t)timer_uptime_ms();
+        return SYSCALL_RESUME;
     case SYS_AI_SEND: // 17: rdi=buf, rsi=len. Requires CAP_AI (checked above).
         f->rax = (uint64_t)sys_ai_send(f->rdi, f->rsi);
         return SYSCALL_RESUME;
@@ -1061,8 +1377,133 @@ int syscall_dispatch(struct syscall_frame *f)
     case SYS_DIR_LIST: // 20: rdi=path, rsi=buf, rdx=byte cap. Requires CAP_FS_READ.
         f->rax = (uint64_t)sys_dir_list(f->rdi, f->rsi, f->rdx);
         return SYSCALL_RESUME;
+    case SYS_MKDIR: // 46: rdi=path. Requires CAP_FS_WRITE (checked above).
+        f->rax = (uint64_t)sys_mkdir(f->rdi);
+        return SYSCALL_RESUME;
+    case SYS_UNLINK: // 49: rdi=path. Requires CAP_FS_WRITE (checked above).
+        f->rax = (uint64_t)sys_unlink(f->rdi);
+        return SYSCALL_RESUME;
+    case SYS_RENAME: // 50: rdi=old, rsi=new. Requires CAP_FS_WRITE (checked above).
+        f->rax = (uint64_t)sys_rename(f->rdi, f->rsi);
+        return SYSCALL_RESUME;
+    case SYS_SOCKET:
+        f->rax = (uint64_t)sys_socket();
+        return SYSCALL_RESUME;
+    case SYS_CONNECT:
+        f->rax = (uint64_t)sys_connect(f->rdi, f->rsi, f->rdx);
+        return SYSCALL_RESUME;
+    case SYS_SEND:
+        f->rax = (uint64_t)sys_send(f->rdi, f->rsi, f->rdx);
+        return SYSCALL_RESUME;
+    case SYS_RECV:
+        f->rax = (uint64_t)sys_recv(f->rdi, f->rsi, f->rdx);
+        return SYSCALL_RESUME;
+    case SYS_DNS_RESOLVE:
+        f->rax = (uint64_t)sys_dns_resolve(f->rdi, f->rsi);
+        return SYSCALL_RESUME;
+    case SYS_SOCKET_CLOSE:
+        f->rax = (uint64_t)sys_socket_close(f->rdi);
+        return SYSCALL_RESUME;
+    case SYS_NET_STATE:
+        extern int rtl8139_present(void);
+        f->rax = (uint64_t)rtl8139_present();
+        return SYSCALL_RESUME;
+        case 42: {
+        extern uint64_t pmm_total_usable_pages(void);
+        extern uint64_t pmm_free_pages(void);
+        /* f->rdi is an untrusted ring-3 pointer: compute into a kernel-local pair
+         * and push it out via the validated copy, exactly as case 43 does. */
+        uint64_t vals[2];
+        vals[0] = pmm_total_usable_pages() * 4096;
+        vals[1] = pmm_free_pages() * 4096;
+        if (copy_to_user(f->rdi, vals, sizeof(vals)) != 0) { f->rax = (uint64_t)-1; return SYSCALL_RESUME; }
+        f->rax = 0;
+        return SYSCALL_RESUME;
+    }
+    case 41: {
+        /* rtc_read() writes its out-struct through the pointer it is given, so
+         * read into a kernel-local struct and push it out via the validated copy
+         * rather than letting the untrusted f->rdi steer a kernel write (cf. 43).
+         * rtc_read's own 0/-1 return is preserved in f->rax; a stable-read failure
+         * (rc != 0) leaves the user buffer untouched. */
+        struct rtc_time rt = {0};   /* zero the trailing alignment pad: rtc_read
+                                     * writes only the 7 named bytes but sizeof is
+                                     * 8, so byte 7 would otherwise leak uninit
+                                     * kernel stack to userspace. */
+        int rc = rtc_read(&rt);
+        if (rc == 0 && copy_to_user(f->rdi, &rt, sizeof(rt)) != 0) { f->rax = (uint64_t)-1; return SYSCALL_RESUME; }
+        f->rax = (uint64_t)rc;
+        return SYSCALL_RESUME;
+    }
+    case 43: {
+        /* Report-only: CPU brand string from CPUID leaves 0x80000002-4 (48 bytes
+         * + NUL). Reads a CPU-immutable string, mutates no kernel state — same
+         * safety class as 41/42, so cap_required_for_syscall() returns 0 for it.
+         * rdi = user buffer, rsi = capacity. Returns bytes copied (incl. NUL). */
+        uint64_t ubuf = f->rdi;
+        uint64_t cap  = f->rsi;
+        char brand[49];
+        uint32_t eax, ebx, ecx, edx;
+        __asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                          : "a"(0x80000000U));
+        if (eax < 0x80000004U) { f->rax = (uint64_t)-1; return SYSCALL_RESUME; }
+        uint32_t *w = (uint32_t*)brand;
+        for (uint32_t leaf = 0x80000002U; leaf <= 0x80000004U; leaf++) {
+            __asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                              : "a"(leaf));
+            *w++ = eax; *w++ = ebx; *w++ = ecx; *w++ = edx;
+        }
+        brand[48] = 0;
+        /* CPUID often left-pads the brand with spaces; trim leading ones. */
+        char *p = brand; while (*p == ' ') p++;
+        uint64_t len = 0; while (p[len]) len++; len++; /* include NUL */
+        if (len > cap) len = cap;
+        if (len == 0) { f->rax = 0; return SYSCALL_RESUME; }
+        extern int copy_to_user(uint64_t dst, const void *src, uint64_t len);
+        if (copy_to_user(ubuf, p, len) != 0) { f->rax = (uint64_t)-1; return SYSCALL_RESUME; }
+        f->rax = len;
+        return SYSCALL_RESUME;
+    }
+    case 47: {
+        /* Report-only CPU utilisation: {busy_ticks, total_ticks} preempt-tick
+         * counters (see timer_preempt.c cpu_util_read). Monotonic, mutate no
+         * kernel state — same safety class as 41/42/43, so no capability is
+         * required (cap_required_for_syscall default returns 0). rdi = user buf. */
+        extern void cpu_util_read(uint64_t *busy, uint64_t *total);
+        uint64_t vals[2];
+        cpu_util_read(&vals[0], &vals[1]);
+        if (copy_to_user(f->rdi, vals, sizeof(vals)) != 0) { f->rax = (uint64_t)-1; return SYSCALL_RESUME; }
+        f->rax = 0;
+        return SYSCALL_RESUME;
+    }
+    case 48: {
+        /* SYS_DISK_STAT: report-only volume capacity {total_bytes, free_bytes}
+         * from the mounted FAT volume (vfs_statfs). Reads the FAT, mutates no
+         * kernel state — same safety class as 41/42/43/47, so no capability. */
+        extern int vfs_statfs(uint64_t *out_total, uint64_t *out_free);
+        uint64_t vals[2] = {0, 0};
+        if (vfs_statfs(&vals[0], &vals[1]) != 0) { f->rax = (uint64_t)-1; return SYSCALL_RESUME; }
+        if (copy_to_user(f->rdi, vals, sizeof(vals)) != 0) { f->rax = (uint64_t)-1; return SYSCALL_RESUME; }
+        f->rax = 0;
+        return SYSCALL_RESUME;
+    }
+    case SYS_HOST_CURSOR: {
+        /* Report-only: 1 if the host draws the hardware cursor. No capability
+         * (same class as the other report-only stats). */
+        extern int vbox_vmmdev_host_cursor_active(void);
+        f->rax = (uint64_t)(int64_t)vbox_vmmdev_host_cursor_active();
+        return SYSCALL_RESUME;
+    }
+    case SYS_DISPLAY_POLL:
+        f->rax = (uint64_t)sys_display_poll();
+        return SYSCALL_RESUME;
+    case SYS_POWEROFF:
+        extern void acpi_shutdown(void);
+        acpi_shutdown();
+        return SYSCALL_RESUME;
     case SYS_EXIT: {
 
+        extern void vga_fill_rect(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
         if (SYSCALL_TRACE) {
             uint32_t a1, d1, a2, d2;
             __asm__ volatile ("rdmsr" : "=a"(a1), "=d"(d1) : "c"(0xC0000101));

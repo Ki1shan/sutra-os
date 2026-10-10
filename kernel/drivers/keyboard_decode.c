@@ -40,24 +40,36 @@ static const char kbd_map_shifted[128] = {
     /* 0x38 */ 0,    ' ',  0,    0,    0,    0,    0,    0,
 };
 
-char keyboard_decode_scancode(uint8_t make, int shift)
+char keyboard_decode_scancode(uint8_t make, uint32_t modifiers)
 {
     if (make >= 128) {
         return 0; /* break codes / out of range never translate here */
     }
-    return shift ? kbd_map_shifted[make] : kbd_map_unshifted[make];
+    return (modifiers & 1) ? kbd_map_shifted[make] : kbd_map_unshifted[make];
 }
 
-int keyboard_update_shift(int shift_held, uint8_t scancode)
+uint32_t keyboard_update_shift(uint32_t modifiers, uint8_t scancode)
 {
     switch (scancode) {
         case 0x2A: /* left shift, make */
         case 0x36: /* right shift, make */
-            return 1;
+            return modifiers | 1;
         case 0xAA: /* left shift, break (0x2A | 0x80) */
         case 0xB6: /* right shift, break (0x36 | 0x80) */
-            return 0;
+            return modifiers & ~1;
+        case 0x1D: /* left ctrl, make */
+            return modifiers | 2;
+        case 0x9D: /* left ctrl, break */
+            return modifiers & ~2;
+        case 0x38: /* left alt, make */
+            return modifiers | 4;
+        case 0xB8: /* left alt, break */
+            return modifiers & ~4;
+        case 0x5B: /* left GUI (Windows key), make */
+            return modifiers | 8;
+        case 0xDB: /* left GUI, break */
+            return modifiers & ~8;
         default:
-            return shift_held;
+            return modifiers;
     }
 }

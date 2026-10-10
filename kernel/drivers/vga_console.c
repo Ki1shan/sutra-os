@@ -261,8 +261,7 @@ void vga_console_write(const char *str)
     spin_unlock_irqrestore(&vga_lock, flags);
 }
 
-void vga_console_get_framebuffer(uint64_t *phys_addr, uint64_t *width, uint64_t *height, uint64_t *pitch, uint64_t *bpp) {
-    if (!console_usable || !fb) {
+void vga_console_get_framebuffer(uint64_t *phys_addr, uint64_t *width, uint64_t *height, uint64_t *pitch, uint64_t *bpp) {    if (!console_usable || !fb) {
         if (phys_addr) *phys_addr = 0;
         return;
     }
@@ -275,3 +274,145 @@ void vga_console_get_framebuffer(uint64_t *phys_addr, uint64_t *width, uint64_t 
     if (bpp) *bpp = fb->bpp;
 }
 
+/* Adopt a new framebuffer geometry after the display driver reprograms the
+ * video mode (vbox_display_autofit). The LFB physical base does not move on a
+ * VBE Dispi mode-set — only width/height/pitch change — so fb->address stays
+ * valid; we just update the dimensions every drawer reads and recompute the
+ * pixel stride. Called before INIT maps the framebuffer, so userspace lays out
+ * at the new size. No-op if the console never came up. */
+void vga_console_set_mode(uint64_t width, uint64_t height, uint64_t pitch)
+{
+    if (!console_usable || !fb) return;
+    fb->width       = width;
+    fb->height      = height;
+    fb->pitch       = pitch;
+    fb_pixel_stride = (uint32_t)(pitch / 4);
+    serial_write("[vga_console] mode adopted ");
+    serial_write_dec64(width);
+    serial_write("x");
+    serial_write_dec64(height);
+    serial_write(" pitch ");
+    serial_write_dec64(pitch);
+    serial_write("\n");
+}
+
+
+extern const uint8_t _binary_splash_bgra_start[];
+
+void vga_console_draw_splash(void) {
+    if (!fb || !console_usable) return;
+    int splash_w = 1280;
+    int splash_h = 720;
+    int start_x = (fb->width - splash_w) / 2;
+    int start_y = (fb->height - splash_h) / 2;
+    uint32_t *fb_ptr = (uint32_t *)fb->address;
+    const uint32_t *splash_ptr = (const uint32_t *)_binary_splash_bgra_start;
+    for (int y = 0; y < splash_h; y++) {
+        int screen_y = start_y + y;
+        if (screen_y < 0 || screen_y >= (int)fb->height) continue;
+        for (int x = 0; x < splash_w; x++) {
+            int screen_x = start_x + x;
+            if (screen_x < 0 || screen_x >= (int)fb->width) continue;
+            fb_ptr[screen_y * fb_pixel_stride + screen_x] = splash_ptr[y * splash_w + x];
+        }
+    }
+}
+void vga_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
+    if (!fb || !console_usable) return;
+    uint32_t *pixels = (uint32_t *)fb->address;
+    for (uint32_t iy = y; iy < y + h && iy < fb->height; iy++) {
+        for (uint32_t ix = x; ix < x + w && ix < fb->width; ix++) {
+            pixels[iy * fb_pixel_stride + ix] = color;
+        }
+    }
+}
+
+/* ---- v0.8: honest boot-progress screen -------------------------------------
+ * Shares the 8x16 font with INIT (user/font_data.h) and the same baked logo
+ * asset, so when INIT takes over at ~92% the screen does not visibly change
+ * except the bar/percentage advancing. The framebuffer word is XRGB
+ * (0x00RRGGBB) — identical convention to user/init.c's draw_bitmap. */
+#include "../../user/font_data.h"   /* static font_bitmap[128][16] (data only) */
+extern const uint8_t _binary_bootlogo_bgra_start[];
+
+#define BOOT_LOGO_W 340
+#define BOOT_LOGO_H 440
+#define BOOT_LOGO_Y 55
+#define BOOT_BAR_W  460
+#define BOOT_BAR_H  16
+#define BOOT_BAR_Y  560
+
+static void boot_blit_logo(void) {
+    int lx = ((int)fb->width - BOOT_LOGO_W) / 2;
+    const uint8_t *src = _binary_bootlogo_bgra_start;   /* RGBA byte order */
+    uint32_t *px = (uint32_t *)fb->address;
+    for (int y = 0; y < BOOT_LOGO_H; y++) {
+        int sy = BOOT_LOGO_Y + y;
+        if (sy < 0 || sy >= (int)fb->height) continue;
+        for (int x = 0; x < BOOT_LOGO_W; x++) {
+            int sx = lx + x;
+            if (sx < 0 || sx >= (int)fb->width) continue;
+            int i = (y * BOOT_LOGO_W + x) * 4;
+            uint32_t r = src[i], g = src[i+1], b = src[i+2], a = src[i+3];
+            if (a == 0) continue;
+            uint32_t *d = &px[sy * fb_pixel_stride + sx];
+            if (a == 255) { *d = (r << 16) | (g << 8) | b; }
+            else {
+                uint32_t bg = *d, br = (bg>>16)&0xFF, bgc = (bg>>8)&0xFF, bb = bg&0xFF;
+                *d = (((r*a + br*(255-a))/255) << 16)
+                   | (((g*a + bgc*(255-a))/255) << 8)
+                   |  ((b*a + bb*(255-a))/255);
+            }
+        }
+    }
+}
+
+/* One 8x16 shared-font glyph at integer scale (color = 0x00RRGGBB). */
+static void boot_glyph(int dx, int dy, char c, uint32_t color, int scale) {
+    if (c < 0) return;
+    const uint8_t *g = font_bitmap[(int)(unsigned char)c];
+    uint32_t *px = (uint32_t *)fb->address;
+    for (int gy = 0; gy < 16; gy++)
+        for (int gx = 0; gx < 8; gx++)
+            if (g[gy] & (1 << (7 - gx)))
+                for (int sy = 0; sy < scale; sy++)
+                    for (int sx = 0; sx < scale; sx++) {
+                        int rx = dx + gx*scale + sx, ry = dy + gy*scale + sy;
+                        if (rx >= 0 && rx < (int)fb->width && ry >= 0 && ry < (int)fb->height)
+                            px[ry * fb_pixel_stride + rx] = color;
+                    }
+}
+
+static int g_boot_painted = 0;
+
+void vga_boot_progress(int pct) {
+    if (!fb || !console_usable) return;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+
+    if (!g_boot_painted) {
+        uint32_t *px = (uint32_t *)fb->address;
+        for (uint64_t y = 0; y < fb->height; y++)
+            for (uint64_t x = 0; x < fb->width; x++)
+                px[y * fb_pixel_stride + x] = 0x00000000;
+        boot_blit_logo();
+        g_boot_painted = 1;
+    }
+
+    int bx = ((int)fb->width - BOOT_BAR_W) / 2 - 40;
+    vga_fill_rect(bx - 2, BOOT_BAR_Y - 2, BOOT_BAR_W + 4, BOOT_BAR_H + 4, 0x00203040); /* track border */
+    vga_fill_rect(bx, BOOT_BAR_Y, BOOT_BAR_W, BOOT_BAR_H, 0x00081018);                 /* track fill  */
+    int fw = (BOOT_BAR_W * pct) / 100;
+    if (fw > 0) vga_fill_rect(bx, BOOT_BAR_Y, fw, BOOT_BAR_H, 0x0000E5FF);             /* progress    */
+
+    /* "NN%" cyan, scale 2, right of the bar. */
+    char buf[5]; int n = 0; char tmp[4]; int t = 0; int v = pct;
+    if (v == 0) tmp[t++] = '0';
+    while (v > 0) { tmp[t++] = (char)('0' + v % 10); v /= 10; }
+    while (t > 0) buf[n++] = tmp[--t];
+    buf[n++] = '%'; buf[n] = 0;
+    int tx = bx + BOOT_BAR_W + 20, ty = BOOT_BAR_Y - 8;
+    vga_fill_rect(tx, ty, 4 * 8 * 2, 16 * 2, 0x00000000);   /* clear stale digits */
+    for (int k = 0; k < n; k++)
+        boot_glyph(tx + k * 8 * 2, ty, buf[k], 0x0000E5FF, 2);
+}

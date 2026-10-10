@@ -3,6 +3,7 @@ build/
 *.elf
 *.iso
 *.img
+.release-build.sha256
 
 # Generated asset, regenerated deterministically by the Makefile from
 # scripts/gen_wallpaper.py -- never a committed blob (see Makefile: bg_wallpaper.bgra)
@@ -14,3 +15,22 @@ git-history-full.bundle
 # Python bytecode cache (test harnesses import make_fat_image.py)
 __pycache__/
 *.pyc
+
+# Toolchain source + local build trees (~1.5GB; built/fetched, never committed)
+/src/
+/build-binutils/
+/build-gcc/
+
+# Model payload — provisioned by scripts/fetch_model.py; only the pinned
+# MODEL_MANIFEST.json (+ README and test fixtures) belong in git.
+# See ai/model/README.md.
+ai/model/*
+!ai/model/MODEL_MANIFEST.json
+!ai/model/README.md
+!ai/model/tokenizer_fixtures.json
+
+# Logs, editor/patch backups
+*.log
+*.bak
+*.orig
+*.rej

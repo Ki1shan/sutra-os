@@ -22,6 +22,7 @@ typedef struct {
  * how big it was, which is what an audit needs, and nothing it cannot know. */
 #define OBS_EV_AI_FRAME_TX 5
 #define OBS_EV_AI_FRAME_RX 6
+#define OBS_EV_SECURITY_DENIAL 7
 
 int obs_poll(obs_event_t *ev);
 
@@ -53,5 +54,9 @@ int tool_exec(const char *path); // returns PID
 int tool_wait(int pid, int *status);
 int tool_read_file(const char *path, char *buf, uint32_t max_len);
 int tool_write_file(const char *path, const char *buf, uint32_t len);
+
+static inline void sys_poweroff(void) {
+    __asm__ volatile("int $0x80" : : "a"(40));
+}
 
 #endif

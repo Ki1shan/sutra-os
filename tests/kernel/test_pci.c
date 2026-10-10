@@ -93,6 +93,22 @@ static void test_bar_decode(void)
     uint32_t mem_bar_type = 0xFE00000Cu;  /* bits 3:1 = type/prefetch */
     CHECK(!pci_bar_is_io(mem_bar_type), "memory BAR with type bits still not I/O");
     CHECK(pci_bar_mem_base(mem_bar_type) == 0xFE000000u, "memory BAR base ignores type/prefetch bits");
+
+    /* xHCI BAR0 is MMIO of either width, and the driver must bind both.
+     * QEMU's qemu-xhci: 64-bit BAR (type bits [2:1]==10, low nibble 0x4). */
+    uint32_t bar64_lo = 0xFE9C0004u, bar64_hi = 0x00000000u;
+    CHECK(pci_bar_is_mem(bar64_lo), "64-bit xHCI BAR is an MMIO BAR");
+    CHECK(pci_bar_is_mem64(bar64_lo), "QEMU 64-bit BAR: type bits 0x4");
+    CHECK(pci_bar_mem_base_any(bar64_lo, bar64_hi) == 0xFE9C0000u,
+          "64-bit BAR base combines lo&~0xF with hi<<32");
+
+    /* VirtualBox's xHCI: 32-bit MMIO BAR (type bits [2:1]==00). The high dword is
+     * NOT a BAR — mem_base_any must ignore it and keep the base <4 GiB. */
+    uint32_t bar32 = 0xF0200000u;      /* bit0 clear, type bits 00 */
+    CHECK(pci_bar_is_mem(bar32), "32-bit xHCI BAR is an MMIO BAR");
+    CHECK(!pci_bar_is_mem64(bar32), "VirtualBox 32-bit BAR: type bits not 0x4");
+    CHECK(pci_bar_mem_base_any(bar32, 0xDEADBEEFu) == 0xF0200000u,
+          "32-bit BAR base ignores the next dword, stays <4GiB");
 }
 
 int main(void)

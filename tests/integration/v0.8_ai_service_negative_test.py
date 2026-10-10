@@ -18,7 +18,7 @@ Specifically:
     machine) the tool that independently confirms the change. The host learns the
     OS's abilities from the OS, not from a hand-written list on this side, and every
     real result below is then measured against that published contract;
-  * six malformed / illegal frames are REJECTED with the real reason (bad CRC,
+  * seven malformed / illegal frames are REJECTED with the real reason (bad CRC,
     unknown opcode, wrong argument count, wrong argument type, non-printable
     payload, and a non-ACTION kind) and none of them executes anything;
   * real tools run and report real outcomes: fs.exists yes/no, fs.read returning
@@ -83,6 +83,11 @@ SVC_ELF    = 'user/ai_svc.elf'           # -> AI_SVC.ELF (policy caps)
 PRJ_TMP    = '/tmp/sutra_v08_ai_svc.prj'  # staging for ::/SUTRA.PRJ (see PRJ_DATA)
 
 BRIDGE_PORT = int(os.environ.get('SUTRA_AI_SVC_PORT', '45573'))
+# The negative protocol cases still need a provisioned guest key; individual
+# cases supply wrong/malformed tokens themselves.
+os.environ.setdefault('SUTRA_APPROVAL_KEY_HEX',
+                      ('00112233445566778899aabbccddeeff'
+                       '00112233445566778899aabbccddeeff'))
 
 # ---- schema (ai/schema/sutra_ast_v1.md); restated here on purpose so a drift in
 # ---- the C encoder is a test failure rather than a shared mistake.
@@ -131,10 +136,15 @@ SVC_CAPS     = CAP_BASELINE | CAP_AI | CAP_FS_WRITE | CAP_PROC | CAP_FB
 # What the registry must claim it can really do. Stated HERE, so if ai_tools.c ever
 # marked a web/package tool implemented, this test fails instead of believing it.
 EXPECT_IMPLEMENTED = {
-    'fs.read', 'fs.write', 'fs.exists', 'workspace.list',
+    'fs.read', 'fs.write', 'fs.exists', 'fs.edit', 'fs.patch', 'fs.rollback', 'fs.mkdir',
+    'workspace.list',
     'system.observe', 'system.inspect', 'system.screen', 'system.context',
     'process.spawn', 'process.wait',
     'project.detect', 'project.deps',
+    'vcs.inspect', 'process.terminate',
+    'build.invoke', 'test.run', 'build.log', 'diagnostics.capture',
+    'diagnostics.parse', 'static.check', 'format.run', 'debug.run',
+    'artifact.inspect', 'diff.preview',
 }
 EXPECT_CAPS = {
     'fs.read':        CAP_FS_READ,
@@ -157,15 +167,22 @@ EXPECT_CAPS = {
 # frames the OS refuses. '-' means the tool takes no arguments.
 EXPECT_ARGSPEC = {
     'fs.read': 'path,u64',   'fs.write': 'path,str',  'fs.exists': 'path',
+    'fs.edit': 'path,str', 'fs.patch': 'path,str,str',
+    'fs.rollback': 'path', 'fs.mkdir': 'path',
     'workspace.list': '-',   'system.observe': 'u64', 'system.inspect': '-',
     'system.screen': '-',    'system.context': '-',   'process.spawn': 'path',
     'process.wait': 'u64',   'web.search': 'str',     'web.fetch': 'str',
     'web.read': 'str',       'pkg.discover': 'str',   'pkg.install': 'str',
     'pkg.remove': 'str',     'build.invoke': 'str',   'test.run': 'str',
+    'build.log': 'str', 'diagnostics.capture': 'str',
+    'diagnostics.parse': 'path', 'static.check': 'str', 'format.run': 'str',
+    'debug.run': 'str', 'artifact.inspect': 'path',
+    'diff.preview': 'path,str,str', 'vcs.inspect': 'path',
     'project.detect': '-',   'project.deps': '-',     'process.terminate': 'u64',
 }
 
-# The RESULT CONTRACT each tool must publish (6th TOOLS argument, ai_contract_word()):
+# The RESULT CONTRACT each tool must publish (6th TOOLS argument, ai_contract_word());
+# the 7th argument carries packed mutation/resource policy:
 # what its output looks like, which tool independently confirms a change it makes, and
 # which failures are real for it. Only the entries the model's behaviour depends on are
 # pinned by name; the general invariants every row must satisfy are checked separately
@@ -468,13 +485,14 @@ def handshake(br, problems):
         if t['kind'] != K_TOOLS:
             problems.append('tool frame %d was kind=%d, expected TOOLS' % (i, t['kind']))
             break
-        if len(t['args']) != 6:
+        if len(t['args']) != 7:
             problems.append('TOOLS args are %r' % (t['args'],))
             break
         cw = t['args'][5]
         tools[t['args'][0]] = {'opcode': t['opcode'], 'impl': t['args'][1],
                                'caps': t['args'][2], 'summary': t['args'][3],
                                'argspec': t['args'][4],
+                               'policy': t['args'][6],
                                'out': (cw >> CW_OUT_SHIFT) & CW_OUT_MASK,
                                'verify': (cw >> CW_VERIFY_SHIFT) & CW_VERIFY_MASK,
                                'errs': (cw >> CW_ERR_SHIFT) & CW_ERR_MASK}

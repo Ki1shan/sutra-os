@@ -42,6 +42,28 @@ uint64_t cap_required_for_syscall(uint64_t sysno)
      * policy row needs no edit. Phase 5 is untouched by design. */
     case 19: return CAP_OBS;       /* SYS_PROC_STAT (process table)   */
     case 20: return CAP_FS_READ;   /* SYS_DIR_LIST  (directory names) */
+    case 21: return CAP_FS_READ;   /* SYS_FILE_SEEK (read-file cursor)    */
+    case 22: return CAP_PROC;      /* SYS_PROC_KILL (cancel owned child)   */
+    /* v0.8 desktop: non-blocking IPC for poll loops. Same authority KIND as the
+     * blocking 9/10 (they share the channel table), so the same CAP_IPC bit — this
+     * grants no process anything it could not already do over 9/10. */
+    case 44: return CAP_IPC;       /* SYS_IPC_TRY_SEND (non-blocking) */
+    case 45: return CAP_IPC;       /* SYS_IPC_TRY_RECV (non-blocking) */
+    case 46: return CAP_FS_WRITE;  /* SYS_MKDIR (create a directory)  */
+    case 49: return CAP_FS_WRITE;  /* SYS_UNLINK (remove file/empty dir) */
+    case 50: return CAP_FS_WRITE;  /* SYS_RENAME (relink / move)      */
+    case 52: return CAP_FB;        /* SYS_DISPLAY_POLL (resize display) */
+    /* v0.8 Milestone 2: network egress. The net syscalls were previously ungated
+     * (fell to default:0), so any process could open a socket — the same laxity
+     * CAP_AI/CAP_FS_WRITE do not permit. CAP_NET closes that: egress is now an
+     * explicit, per-path authority. INIT holds it via CAP_ALL, /AI_SVC.ELF via its
+     * policy row (web.fetch). All six map to the one bit — egress is egress. */
+    case 30: case 31: case 32:
+    case 33: case 34: case 35: return CAP_NET; /* SOCKET/CONNECT/SEND/RECV/DNS/CLOSE */
+    /* SYS_POWEROFF halts the whole machine. Previously ungated (fell to default:0),
+     * so any ring-3 process could DoS the box with one `int 0x80`. CAP_POWER makes
+     * it explicit: INIT holds it via CAP_ALL, /AI_SVC.ELF pointedly does not. */
+    case 40: return CAP_POWER;     /* SYS_POWEROFF (halt)             */
     default: return 0;             /* 16 YIELD, 60 EXIT, unknown      */
     }
 }
@@ -93,7 +115,7 @@ static const struct { const char *path; uint64_t caps; } g_policy[] = {
      * action still passes ai_validate_action() in ring 3 and then the per-syscall
      * check in syscall_dispatch.
      */
-    { "/AI_SVC.ELF", CAP_BASELINE | CAP_AI | CAP_FS_WRITE | CAP_PROC | CAP_FB },
+    { "/AI_SVC.ELF", CAP_BASELINE | CAP_AI | CAP_FS_WRITE | CAP_PROC | CAP_FB | CAP_NET },
 };
 
 uint64_t policy_caps_for_path(const char *path)

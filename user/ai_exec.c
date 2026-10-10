@@ -29,6 +29,7 @@
 #include "ai_ast.h"
 #include "ai_tools.h"
 #include "sutra.h"
+#include "recycle_bin.h"
 
 /* Syscall numbers (kernel/arch/x86_64/cpu/syscall.h) and VFS open flags
  * (kernel/fs/vfs.h). Duplicated as literals because ring 3 links no kernel
@@ -39,21 +40,35 @@
 #define SC_FILE_CLOSE  15u
 #define SC_PROC_STAT   19u
 #define SC_DIR_LIST    20u
+#define SC_PROC_KILL   22u
+#define SC_MKDIR       46u          /* SYS_MKDIR (syscall.h) — CAP_FS_WRITE */
+#define SC_UNLINK      49u          /* SYS_UNLINK — CAP_FS_WRITE */
+#define SC_RENAME      50u          /* SYS_RENAME — CAP_FS_WRITE */
 #define O_RDONLY       0x01u
 #define O_WRONLY       0x02u
 #define O_CREAT        0x04u
+#define O_REPLACE      0x08u
+#define JOURNAL_PATH   "/SUTRA.JRN"
+#define BACKUP_PATH    "/SUTRA.BAK"
 
 /* fs.read caps its payload well below AI_STR_MAX so a truncation note always
  * fits: reporting 255 bytes and silently dropping the rest is the failure mode
  * this reserve exists to prevent. */
-#define READ_TEXT_MAX  200u
+#define READ_TEXT_MAX  AI_POLICY_READ_MAX_BYTES
 
+#ifdef HOST_TEST
+/* The host proof (tests/kernel/test_ai_fs_read.c) links a byte-exact in-memory
+ * stand-in for the SC_FILE_* opcodes here, so ai_h_fs_read's real windowing code
+ * runs under ASan/UBSan without an actual kernel. int $0x80 would trap on x86_64. */
+int64_t sc(uint64_t n, uint64_t a, uint64_t b, uint64_t c);
+#else
 static inline int64_t sc(uint64_t n, uint64_t a, uint64_t b, uint64_t c)
 {
     int64_t ret;
     __asm__ volatile("int $0x80" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c) : "memory");
     return ret;
 }
+#endif
 
 /*
  * The kernel's VFS codes (kernel/fs/vfs.h) mapped to the tool taxonomy. One
@@ -100,7 +115,27 @@ static int errno_to_ai(int64_t rc)
     }
 }
 
-/* ---- result text builder (bounded by construction) ---- */
+/* The BUDDY_* errno space as reported by SYS_UNLINK / SYS_RENAME and the Bin's
+ * index file I/O (user/recycle_bin.c). Same space as errno_to_ai above, but the
+ * mutators can also see -17 EEXIST (rename onto an existing name), -28 ENOSPC,
+ * and -27 EFBIG (a Bin item whose chain is past the permanent-erase cap — mapped
+ * to NOSPC: "could not free the space"). -1 is again the unambiguous capability
+ * refusal (the write guard on KERNEL/INIT/AI_SVC.ELF, or a missing CAP_FS_WRITE). */
+static int fsmut_to_ai(int64_t rc)
+{
+    switch (rc) {
+    case -1:  return AI_E_DENIED;   /* EPERM: guarded system file / no capability */
+    case -2:  return AI_E_NOENT;    /* ENOENT                                     */
+    case -5:  return AI_E_IO;       /* EIO                                        */
+    case -17: return AI_E_EXISTS;   /* EEXIST: rename destination is taken        */
+    case -27: return AI_E_NOSPC;    /* EFBIG: chain past permanent-erase cap      */
+    case -28: return AI_E_NOSPC;    /* ENOSPC                                     */
+    case -39: return AI_E_INVAL;    /* ENOTEMPTY (rb_purge_tree recurses; leaks up as inval) */
+    default:  return AI_E_INVAL;    /* incl. -22 EINVAL                           */
+    }
+}
+
+
 
 static void out_ch(ai_result_t *r, char c)
 {
@@ -119,6 +154,15 @@ static void out_u64(ai_result_t *r, uint64_t v)
     if (v == 0u) { t[n++] = '0'; }
     while (v > 0u && n < 20) { t[n++] = (char)('0' + (v % 10u)); v /= 10u; }
     while (n > 0) { out_ch(r, t[--n]); }
+}
+
+static void out_hex256(ai_result_t *r, const uint8_t hash[32])
+{
+    static const char hex[] = "0123456789abcdef";
+    for (uint32_t i = 0u; i < 32u; i++) {
+        out_ch(r, hex[hash[i] >> 4]);
+        out_ch(r, hex[hash[i] & 0x0Fu]);
+    }
 }
 
 static void res_begin(ai_result_t *r)
@@ -140,41 +184,292 @@ static uint32_t out_room(const ai_result_t *r)
     return (r->n_out < AI_STR_MAX) ? (uint32_t)(AI_STR_MAX - r->n_out) : 0u;
 }
 
-/* ---- fs.read: PATH, U64 max_bytes -------------------------------------------
- * The schema's string type is printable ASCII only (ai_ast.c rejects anything
- * outside 0x20..0x7E), so a byte a text file may legitimately contain — a
- * newline, a tab, any binary — cannot travel as-is. It is replaced with '.' and
- * the REAL byte count is reported alongside, so a reader can always tell that
- * substitution happened rather than being handed a doctored file quietly. */
+static int path_guard(const char *path)
+{
+    uint32_t len = 0u;
+    if (!path) { return AI_E_INVAL; }
+    while (path[len] && len <= AI_PATH_MAX) { len++; }
+    if (len == 0u || len > AI_PATH_MAX || !ai_path_valid(path, len)) {
+        return AI_E_INVAL;
+    }
+    if ((path[1] == 'S' && path[2] == 'U' && path[3] == 'T' &&
+         path[4] == 'R' && path[5] == 'A' && path[6] == '.' &&
+         path[7] == 'J' && path[8] == 'R' && path[9] == 'N' && path[10] == 0) ||
+        (path[1] == 'S' && path[2] == 'U' && path[3] == 'T' &&
+         path[4] == 'R' && path[5] == 'A' && path[6] == '.' &&
+         path[7] == 'B' && path[8] == 'A' && path[9] == 'K' && path[10] == 0)) {
+        return AI_E_DENIED;
+    }
+    /* The HMAC approval key is never readable through a tool: /AI_KEY.BIN is
+     * denied here, so no fs.read/exists/write can touch it. */
+    if (path[1] == 'A' && path[2] == 'I' && path[3] == '_' &&
+        path[4] == 'K' && path[5] == 'E' && path[6] == 'Y' &&
+        path[7] == '.' && path[8] == 'B' && path[9] == 'I' &&
+        path[10] == 'N' && path[11] == 0) {
+        return AI_E_DENIED;
+    }
+    return AI_E_OK;
+}
+
+typedef struct {
+    uint32_t h[8];
+    uint64_t bits;
+    uint8_t block[64];
+    uint32_t used;
+} sha256_ctx_t;
+
+static uint32_t rotr32(uint32_t v, uint32_t n)
+{
+    return (v >> n) | (v << (32u - n));
+}
+
+static void sha256_compress(sha256_ctx_t *c, const uint8_t *p)
+{
+    static const uint32_t k[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,
+        0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,
+        0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,
+        0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,
+        0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,
+        0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,
+        0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,
+        0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,
+        0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t w[64];
+    for (uint32_t i = 0u; i < 16u; i++) {
+        w[i] = ((uint32_t)p[i * 4u] << 24) |
+               ((uint32_t)p[i * 4u + 1u] << 16) |
+               ((uint32_t)p[i * 4u + 2u] << 8) | p[i * 4u + 3u];
+    }
+    for (uint32_t i = 16u; i < 64u; i++) {
+        uint32_t s0 = rotr32(w[i - 15u], 7u) ^ rotr32(w[i - 15u], 18u) ^
+                      (w[i - 15u] >> 3u);
+        uint32_t s1 = rotr32(w[i - 2u], 17u) ^ rotr32(w[i - 2u], 19u) ^
+                      (w[i - 2u] >> 10u);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+    uint32_t a = c->h[0], b = c->h[1], d = c->h[3], e = c->h[4];
+    uint32_t f = c->h[5], g = c->h[6], h = c->h[7], cc = c->h[2];
+    for (uint32_t i = 0u; i < 64u; i++) {
+        uint32_t s1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + s1 + ch + k[i] + w[i];
+        uint32_t s0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
+        uint32_t maj = (a & b) ^ (a & cc) ^ (b & cc);
+        uint32_t temp2 = s0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = cc; cc = b; b = a; a = temp1 + temp2;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
+    c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
+}
+
+static void sha256_init(sha256_ctx_t *c)
+{
+    static const uint32_t init[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    for (uint32_t i = 0u; i < 8u; i++) { c->h[i] = init[i]; }
+    c->bits = 0u;
+    c->used = 0u;
+}
+
+static void sha256_update(sha256_ctx_t *c, const uint8_t *p, uint32_t n)
+{
+    c->bits += (uint64_t)n * 8u;
+    while (n > 0u) {
+        uint32_t take = 64u - c->used;
+        if (take > n) { take = n; }
+        for (uint32_t i = 0u; i < take; i++) { c->block[c->used + i] = p[i]; }
+        c->used += take; p += take; n -= take;
+        if (c->used == 64u) { sha256_compress(c, c->block); c->used = 0u; }
+    }
+}
+
+static void sha256_final(sha256_ctx_t *c, uint8_t out[32])
+{
+    uint32_t i = c->used;
+    c->block[i++] = 0x80u;
+    while (i < 64u) { c->block[i++] = 0u; }
+    if (c->used >= 56u) {
+        sha256_compress(c, c->block);
+        for (i = 0u; i < 64u; i++) { c->block[i] = 0u; }
+    }
+    for (i = 0u; i < 8u; i++) {
+        c->block[63u - i] = (uint8_t)(c->bits >> (i * 8u));
+    }
+    sha256_compress(c, c->block);
+    for (i = 0u; i < 8u; i++) {
+        out[i * 4u] = (uint8_t)(c->h[i] >> 24);
+        out[i * 4u + 1u] = (uint8_t)(c->h[i] >> 16);
+        out[i * 4u + 2u] = (uint8_t)(c->h[i] >> 8);
+        out[i * 4u + 3u] = (uint8_t)c->h[i];
+    }
+}
+
+static void bytes_hash(const uint8_t *buf, uint32_t len, uint8_t out[32])
+{
+    sha256_ctx_t c;
+    sha256_init(&c);
+    sha256_update(&c, buf, len);
+    sha256_final(&c, out);
+}
+
+static int hash_equal(const uint8_t a[32], const uint8_t b[32])
+{
+    uint8_t diff = 0u;
+    for (uint32_t i = 0u; i < 32u; i++) { diff |= (uint8_t)(a[i] ^ b[i]); }
+    return diff == 0u;
+}
+
+/* fs.read loads the whole file (<= VFS 8192B cap) and slices out the requested
+ * window. Its own buffer + a forward decl of internal_read avoid reordering the
+ * edit-staging block defined lower in this file. 8192 == the cap exactly, which
+ * internal_read handles via its end-of-file probe. */
+#define READ_FILE_MAX 8192u
+static uint8_t g_read_buf[READ_FILE_MAX];
+static int internal_read(const char *path, uint8_t *buf, uint32_t cap,
+                         uint32_t *out_len);
+
+/* Emit one <=READ_TEXT_MAX byte window of `buf` (of `total` bytes) starting at
+ * `off`, then the machine-readable "[bytes OFF..END of TOTAL]" paging tail:
+ * END == TOTAL means fully read. Text bytes (plus \t/\n) pass through; any other
+ * byte is shown as '.' and counted, so bytes are never handed over doctored.
+ * Shared by fs.read and web.fetch so a local file and a fetched page page
+ * identically and neither can quietly truncate or alter what it returns. */
+static void emit_text_window(ai_result_t *r, const uint8_t *buf,
+                             uint32_t total, uint32_t off)
+{
+    if (off > total) { off = total; }
+    uint32_t window = total - off;
+    if (window > READ_TEXT_MAX) { window = READ_TEXT_MAX; }
+    uint32_t end = off + window;
+
+    uint32_t subst = 0u;
+    for (uint32_t i = off; i < end; i++) {
+        uint8_t c = buf[i];
+        if ((c >= 0x20u && c <= 0x7Eu) || c == 0x09u || c == 0x0Au) {
+            out_ch(r, (char)c);
+        } else {
+            out_ch(r, '.'); subst++;
+        }
+    }
+    if (total == 0u) { out_str(r, "(empty file)"); }
+    else if (window == 0u) { out_str(r, "(no bytes at that offset)"); }
+
+    out_str(r, " [bytes "); out_u64(r, off);
+    out_str(r, "..");       out_u64(r, end);
+    out_str(r, " of ");     out_u64(r, total);
+    if (subst) { out_str(r, ", "); out_u64(r, subst); out_str(r, " non-ascii as '.'"); }
+    out_ch(r, ']');
+}
+
+/* ---- fs.read: PATH, U64 offset ----------------------------------------------
+ * A single result carries at most AI_STR_MAX bytes, so one call returns a
+ * bounded WINDOW (<= READ_TEXT_MAX) starting at `offset`, and reports
+ * "[bytes OFF..END of TOTAL]" so the model can page a file larger than one
+ * window by advancing offset until END == TOTAL. offset 0 reads from the start,
+ * so every prior 2-arg fs.read call (which passed 0) is unchanged.
+ *
+ * Text bytes (plus \t/\n) pass through; any other byte is shown as '.' and the
+ * substitution count is reported, so a file is never handed over doctored. The
+ * whole file (<= VFS 8192B cap) is read once into the edit-staging buffer — safe
+ * because tools run one at a time — and the window is sliced out of it. */
 int ai_h_fs_read(const ai_arg_t *a, ai_result_t *r)
 {
     if (!a || !r) { return AI_E_INVAL; }
     res_begin(r);
 
-    uint64_t want = a[1].u;
-    if (want == 0u || want > READ_TEXT_MAX) { want = READ_TEXT_MAX; }
+    int guard = path_guard(a[0].s);
+    if (guard != AI_E_OK) { return fail(r, guard); }
 
-    int64_t fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)a[0].s, O_RDONLY, 0);
-    if (fd < 0) { return fail(r, vfs_to_ai(fd)); }
+    uint32_t total = 0u;
+    int e = internal_read(a[0].s, g_read_buf, READ_FILE_MAX, &total);
+    if (e != AI_E_OK) { return fail(r, e); }
 
-    uint8_t buf[READ_TEXT_MAX];
-    int64_t got = sc(SC_FILE_READ, (uint64_t)fd, (uint64_t)(uintptr_t)buf, want);
-    int64_t cl  = sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
-    if (got < 0) { return fail(r, vfs_to_ai(got)); }
-    if (cl  < 0) { return fail(r, vfs_to_ai(cl)); }
+    uint32_t off = (a[1].u > (uint64_t)total) ? total : (uint32_t)a[1].u;
+    emit_text_window(r, g_read_buf, total, off);
+    return AI_E_OK;
+}
 
-    uint32_t subst = 0u;
-    for (int64_t i = 0; i < got; i++) {
-        uint8_t c = buf[i];
-        if (c >= 0x20u && c <= 0x7Eu) { out_ch(r, (char)c); }
-        else { out_ch(r, '.'); subst++; }
+/* ---- web.fetch: STR url, U64 offset -----------------------------------------
+ * The ONE line that touches the network is web_fetch_raw(); everything else
+ * (scheme/host/path parse, the URL cache, the windowing) is pure and host-tested.
+ * On the guest web_fetch_raw is tls_fetch() — the proven, cert-authenticated
+ * TLS 1.3 client (user/tls.h), fail-closed on any handshake/cert error. Under
+ * HOST_TEST the test links a canned web_fetch_raw so THIS handler's real logic
+ * runs under ASan/UBSan without a network. A fetched page is untrusted DATA
+ * (R12): it is shown through emit_text_window()'s printable/'.' filter and the
+ * same paging note as fs.read, never interpreted, never trusted as instructions. */
+/* The one network line. Its guest body is user/web_fetch.c (the only TU that pulls
+ * in tls.h — its SHA-256 would collide with ai_exec.c's own); the host test links a
+ * canned stand-in. Either way this handler's logic is what runs and is proven. */
+int web_fetch_raw(const char *host, const char *path, char *out, int cap);
+
+/* One-slot URL cache so paging a page past the first 200B window does not
+ * re-fetch (and possibly get different bytes): offset 0, a new URL, or a prior
+ * failed fetch does one real fetch into g_web_body; offset > 0 on the same URL
+ * windows the bytes already held. Tools run one at a time, so no locking. */
+static char     g_web_url[AI_STR_MAX + 1u];
+static uint8_t  g_web_body[READ_FILE_MAX];
+static uint32_t g_web_len;
+static int      g_web_have;
+
+static int web_url_cached(const char *url)
+{
+    if (!g_web_have) { return 0; }
+    uint32_t i = 0u;
+    for (; url[i] && g_web_url[i]; i++) { if (url[i] != g_web_url[i]) { return 0; } }
+    return url[i] == g_web_url[i];   /* both hit NUL together */
+}
+
+int ai_h_web_fetch(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+
+    const char *url = a[0].s;
+    /* scheme: https:// only (case-insensitive; a STR arg is not uppercased).
+     * http:// is unauthenticated and is refused, never silently downgraded. */
+    const char *p = url;
+    static const char sch[8] = { 'h','t','t','p','s',':','/','/' };
+    for (uint32_t i = 0u; i < 8u; i++) {
+        char c = p[i];
+        char lo = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;   /* fold scheme only */
+        if ((i < 5u ? lo : c) != sch[i]) { return fail(r, AI_E_UNSUPPORTED); }
     }
-    if (got == 0) { out_str(r, "(empty file)"); }
-    if (subst) {
-        out_str(r, " [");
-        out_u64(r, subst);
-        out_str(r, " non-ascii byte(s) shown as '.']");
+
+    /* split host (authority) and path out of the URL, bounded */
+    const char *hp = url + 8;
+    char host[128]; uint32_t hi = 0u;
+    while (*hp && *hp != '/' && hi < sizeof(host) - 1u) { host[hi++] = *hp++; }
+    host[hi] = 0;
+    if (hi == 0u) { return fail(r, AI_E_INVAL); }        /* empty host */
+    const char *path = (*hp == '/') ? hp : "/";
+
+    uint64_t off64 = a[1].u;
+
+    if (off64 == 0u || !web_url_cached(url)) {
+        int got = web_fetch_raw(host, path, (char *)g_web_body, (int)READ_FILE_MAX);
+        if (got < 0) { g_web_have = 0; return fail(r, AI_E_IO); }   /* fail-closed */
+        g_web_len = (uint32_t)got;
+        uint32_t i = 0u;
+        for (; url[i] && i < AI_STR_MAX; i++) { g_web_url[i] = url[i]; }
+        g_web_url[i] = 0;
+        g_web_have = 1;
     }
+
+    uint32_t off = (off64 > (uint64_t)g_web_len) ? g_web_len : (uint32_t)off64;
+    emit_text_window(r, g_web_body, g_web_len, off);
     return AI_E_OK;
 }
 
@@ -186,6 +481,8 @@ int ai_h_fs_exists(const ai_arg_t *a, ai_result_t *r)
     if (!a || !r) { return AI_E_INVAL; }
     res_begin(r);
 
+    int guard = path_guard(a[0].s);
+    if (guard != AI_E_OK) { return fail(r, guard); }
     int64_t fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)a[0].s, O_RDONLY, 0);
     if (fd >= 0) {
         (void)sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
@@ -214,6 +511,8 @@ int ai_h_fs_write(const ai_arg_t *a, ai_result_t *r)
     const char *path = a[0].s;
     const char *text = a[1].s;
     uint32_t    len  = a[1].len;
+    int guard = path_guard(path);
+    if (guard != AI_E_OK) { return fail(r, guard); }
     if (len == 0u || len > AI_STR_MAX) { return fail(r, AI_E_INVAL); }
 
     int64_t fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)path, O_CREAT | O_WRONLY, 0);
@@ -254,9 +553,526 @@ int ai_h_fs_write(const ai_arg_t *a, ai_result_t *r)
             return fail(r, AI_E_VERIFY);
         }
     }
+    uint8_t after_hash[32];
+    bytes_hash(back, len, after_hash);
     out_str(r, "wrote ");
     out_u64(r, len);
-    out_str(r, " bytes, verified by re-read");
+    out_str(r, " bytes, verified by re-read after_hash=0x");
+    out_hex256(r, after_hash);
+    return AI_E_OK;
+}
+
+#define EDIT_MAX_BYTES 8192u
+static uint8_t g_edit_before[EDIT_MAX_BYTES];
+static uint8_t g_edit_after[EDIT_MAX_BYTES];
+static uint8_t g_rollback_before[EDIT_MAX_BYTES];
+static uint32_t g_rollback_len;
+static char g_rollback_path[AI_PATH_MAX + 1u];
+static int g_rollback_valid;
+static uint8_t g_rollback_before_hash[32];
+static uint8_t g_rollback_after_hash[32];
+static uint32_t g_rollback_after_len;
+
+static int file_hash(const char *path, uint8_t out_hash[32], uint32_t *out_len)
+{
+    uint8_t chunk[512];
+    sha256_ctx_t sha;
+    sha256_init(&sha);
+    uint32_t total = 0u;
+    int guard = path_guard(path);
+    if (guard != AI_E_OK) { return guard; }
+    int64_t fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)path, O_RDONLY, 0);
+    if (fd < 0) { return vfs_to_ai(fd); }
+    for (;;) {
+        int64_t got = sc(SC_FILE_READ, (uint64_t)fd,
+                          (uint64_t)(uintptr_t)chunk, sizeof(chunk));
+        if (got < 0) {
+            (void)sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+            return vfs_to_ai(got);
+        }
+        if (got == 0) { break; }
+        if (total > EDIT_MAX_BYTES - (uint32_t)got) {
+            (void)sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+            return AI_E_NOSPC;
+        }
+        sha256_update(&sha, chunk, (uint32_t)got);
+        total += (uint32_t)got;
+    }
+    int64_t cl = sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+    if (cl < 0) { return vfs_to_ai(cl); }
+    if (out_hash) { sha256_final(&sha, out_hash); }
+    if (out_len) { *out_len = total; }
+    return AI_E_OK;
+}
+
+static int edit_load(const char *path, uint8_t *buf, uint32_t *out_len)
+{
+    int guard = path_guard(path);
+    if (guard != AI_E_OK) { return guard; }
+    int64_t fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)path, O_RDONLY, 0);
+    if (fd < 0) { return vfs_to_ai(fd); }
+    uint32_t total = 0u;
+    for (;;) {
+        if (total == EDIT_MAX_BYTES) {
+            uint8_t probe;
+            int64_t extra = sc(SC_FILE_READ, (uint64_t)fd,
+                               (uint64_t)(uintptr_t)&probe, 1u);
+            int64_t cl = sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+            if (extra < 0) { return vfs_to_ai(extra); }
+            if (cl < 0) { return vfs_to_ai(cl); }
+            if (extra != 0) { return AI_E_NOSPC; }
+            *out_len = total;
+            return AI_E_OK;
+        }
+        uint32_t ask = EDIT_MAX_BYTES - total;
+        if (ask > 512u) { ask = 512u; }
+        int64_t got = sc(SC_FILE_READ, (uint64_t)fd,
+                         (uint64_t)(uintptr_t)(buf + total), ask);
+        if (got < 0) {
+            (void)sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+            return vfs_to_ai(got);
+        }
+        if (got == 0) { break; }
+        total += (uint32_t)got;
+    }
+    int64_t cl = sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+    if (cl < 0) { return vfs_to_ai(cl); }
+    *out_len = total;
+    return AI_E_OK;
+}
+
+static int edit_commit(const char *path, const uint8_t *buf, uint32_t len)
+{
+    int guard = path_guard(path);
+    if (guard != AI_E_OK) { return guard; }
+    if (len > EDIT_MAX_BYTES) { return AI_E_NOSPC; }
+    int64_t fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)path,
+                    O_WRONLY | O_REPLACE, 0);
+    if (fd < 0) { return vfs_to_ai(fd); }
+    uint32_t off = 0u;
+    while (off < len) {
+        uint32_t n = len - off;
+        if (n > 512u) { n = 512u; }
+        int64_t w = sc(SC_FILE_WRITE, (uint64_t)fd,
+                       (uint64_t)(uintptr_t)(buf + off), n);
+        if (w < 0 || (uint32_t)w != n) {
+            (void)sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+            return w < 0 ? vfs_to_ai(w) : AI_E_IO;
+        }
+        off += n;
+    }
+    int64_t cl = sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+    if (cl < 0) { return vfs_to_ai(cl); }
+    return AI_E_OK;
+}
+
+static int internal_replace(const char *path, const uint8_t *buf, uint32_t len)
+{
+    int64_t fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)path,
+                    O_WRONLY | O_REPLACE, 0);
+    if (fd == -2) {
+        fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)path,
+                O_WRONLY | O_CREAT, 0);
+    }
+    if (fd < 0) { return vfs_to_ai(fd); }
+    uint32_t off = 0u;
+    while (off < len) {
+        uint32_t n = len - off;
+        if (n > 512u) { n = 512u; }
+        int64_t w = sc(SC_FILE_WRITE, (uint64_t)fd,
+                       (uint64_t)(uintptr_t)(buf + off), n);
+        if (w < 0 || (uint32_t)w != n) {
+            (void)sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+            return w < 0 ? vfs_to_ai(w) : AI_E_IO;
+        }
+        off += n;
+    }
+    int64_t cl = sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+    return cl < 0 ? vfs_to_ai(cl) : AI_E_OK;
+}
+
+static int internal_read(const char *path, uint8_t *buf, uint32_t cap,
+                         uint32_t *out_len)
+{
+    int64_t fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)path, O_RDONLY, 0);
+    if (fd < 0) { return vfs_to_ai(fd); }
+    uint32_t total = 0u;
+    for (;;) {
+        if (total == cap) {
+            uint8_t probe;
+            int64_t extra = sc(SC_FILE_READ, (uint64_t)fd,
+                               (uint64_t)(uintptr_t)&probe, 1u);
+            (void)sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+            if (extra < 0) { return vfs_to_ai(extra); }
+            if (extra != 0) { return AI_E_NOSPC; }
+            if (out_len) { *out_len = total; }
+            return AI_E_OK;
+        }
+        uint32_t ask = cap - total;
+        if (ask > 512u) { ask = 512u; }
+        int64_t got = sc(SC_FILE_READ, (uint64_t)fd,
+                         (uint64_t)(uintptr_t)(buf + total), ask);
+        if (got < 0) {
+            (void)sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+            return vfs_to_ai(got);
+        }
+        if (got == 0) { break; }
+        total += (uint32_t)got;
+    }
+    int64_t cl = sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0);
+    if (cl < 0) { return vfs_to_ai(cl); }
+    if (out_len) { *out_len = total; }
+    return AI_E_OK;
+}
+
+/* ---- fs.append: PATH, STR text ----------------------------------------------
+ * fs.write CREATES, fs.edit REPLACES the whole file; fs.append GROWS one. It is
+ * the native way to build a file past a single 255-byte tool argument: the model
+ * emits fs.write for the first chunk, then fs.append for each following one.
+ * Read-modify-write over the create-only/replace FAT backend (kernel/fs/vfs.h):
+ * load the current bytes, concatenate, rewrite, then re-read and hash so the
+ * growth is verified rather than assumed. A missing file is created (append onto
+ * nothing == first write). Ceilings: total size EDIT_MAX_BYTES (8192); appending
+ * to an EXISTING subdirectory file hits the kernel's O_REPLACE-on-subdir gap
+ * (VFS_ENOTSUP), reported honestly, not swallowed. Not journalled — irreversible
+ * like fs.write. */
+int ai_h_fs_append(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+
+    const char *path = a[0].s;
+    const char *text = a[1].s;
+    uint32_t addlen = a[1].len;
+    int guard = path_guard(path);
+    if (guard != AI_E_OK) { return fail(r, guard); }
+    if (addlen == 0u || addlen > AI_STR_MAX) { return fail(r, AI_E_INVAL); }
+
+    /* Current contents — a missing file appends onto nothing. */
+    uint32_t old_len = 0u;
+    int e = internal_read(path, g_edit_before, EDIT_MAX_BYTES, &old_len);
+    if (e == AI_E_NOENT) { old_len = 0u; }
+    else if (e != AI_E_OK) { return fail(r, e); }
+
+    if (addlen > EDIT_MAX_BYTES - old_len) { return fail(r, AI_E_NOSPC); }
+    for (uint32_t i = 0u; i < addlen; i++) {
+        g_edit_before[old_len + i] = (uint8_t)text[i];
+    }
+    uint32_t new_len = old_len + addlen;
+
+    e = internal_replace(path, g_edit_before, new_len);
+    if (e != AI_E_OK) { return fail(r, e); }
+
+    /* VERIFY: re-read the whole file, confirm length and every byte. */
+    uint32_t back_len = 0u;
+    e = internal_read(path, g_edit_after, EDIT_MAX_BYTES, &back_len);
+    if (e != AI_E_OK) {
+        out_str(r, "appended but could not re-read to verify");
+        return fail(r, AI_E_VERIFY);
+    }
+    if (back_len != new_len) {
+        out_str(r, "verify read got ");
+        out_u64(r, back_len);
+        out_str(r, " of ");
+        out_u64(r, new_len);
+        return fail(r, AI_E_VERIFY);
+    }
+    for (uint32_t i = 0u; i < new_len; i++) {
+        if (g_edit_after[i] != g_edit_before[i]) {
+            out_str(r, "verify mismatch at byte ");
+            out_u64(r, i);
+            return fail(r, AI_E_VERIFY);
+        }
+    }
+    uint8_t after_hash[32];
+    bytes_hash(g_edit_after, new_len, after_hash);
+    out_str(r, "appended ");
+    out_u64(r, addlen);
+    out_str(r, " bytes, file now ");
+    out_u64(r, new_len);
+    out_str(r, " bytes, verified by re-read after_hash=0x");
+    out_hex256(r, after_hash);
+    return AI_E_OK;
+}
+#define JOURNAL_SIZE 112u
+#define JOURNAL_MAGIC "SUTRAJ1"
+static uint8_t g_journal[JOURNAL_SIZE];
+static uint8_t g_backup[EDIT_MAX_BYTES];
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int journal_store(uint8_t state, const char *path,
+                         const uint8_t *before, uint32_t before_len,
+                         const uint8_t before_hash[32],
+                         uint32_t after_len, const uint8_t after_hash[32])
+{
+    uint8_t digest[32];
+    uint32_t path_len = 0u;
+    while (path[path_len] && path_len < AI_PATH_MAX) { path_len++; }
+    if (path_len == 0u || path_len > 13u ||
+        before_len > EDIT_MAX_BYTES) { return AI_E_INVAL; }
+    int e = internal_replace(BACKUP_PATH, before, before_len);
+    if (e != AI_E_OK) { return e; }
+    for (uint32_t i = 0u; i < JOURNAL_SIZE; i++) { g_journal[i] = 0u; }
+    for (uint32_t i = 0u; i < 7u; i++) { g_journal[i] = JOURNAL_MAGIC[i]; }
+    g_journal[8] = state;
+    g_journal[9] = (uint8_t)path_len;
+    put32(g_journal + 10u, before_len);
+    put32(g_journal + 14u, after_len);
+    for (uint32_t i = 0u; i < 32u; i++) {
+        g_journal[18u + i] = before_hash[i];
+        g_journal[50u + i] = after_hash[i];
+    }
+    for (uint32_t i = 0u; i < path_len; i++) { g_journal[82u + i] = (uint8_t)path[i]; }
+    bytes_hash(g_journal, 95u, digest);
+    for (uint32_t i = 0u; i < 16u; i++) { g_journal[96u + i] = digest[i]; }
+    return internal_replace(JOURNAL_PATH, g_journal, JOURNAL_SIZE);
+}
+
+static int journal_load(void)
+{
+    uint8_t digest[32];
+    uint32_t n = 0u;
+    int e = internal_read(JOURNAL_PATH, g_journal, JOURNAL_SIZE, &n);
+    if (e != AI_E_OK || n != JOURNAL_SIZE || g_journal[8] != 1u) {
+        return AI_E_UNSUPPORTED;
+    }
+    for (uint32_t i = 0u; i < 7u; i++) {
+        if (g_journal[i] != (uint8_t)JOURNAL_MAGIC[i]) { return AI_E_VERIFY; }
+    }
+    bytes_hash(g_journal, 95u, digest);
+    for (uint32_t i = 0u; i < 16u; i++) {
+        if (digest[i] != g_journal[96u + i]) { return AI_E_VERIFY; }
+    }
+    uint32_t path_len = g_journal[9];
+    uint32_t before_len = get32(g_journal + 10u);
+    uint32_t after_len = get32(g_journal + 14u);
+    if (path_len == 0u || path_len > 13u ||
+        before_len > EDIT_MAX_BYTES || after_len > EDIT_MAX_BYTES) {
+        return AI_E_VERIFY;
+    }
+    for (uint32_t i = 0u; i < path_len; i++) { g_rollback_path[i] = (char)g_journal[82u + i]; }
+    g_rollback_path[path_len] = 0;
+    if (path_guard(g_rollback_path) != AI_E_OK) { return AI_E_VERIFY; }
+    e = internal_read(BACKUP_PATH, g_backup, EDIT_MAX_BYTES, &n);
+    if (e != AI_E_OK || n != before_len) { return AI_E_VERIFY; }
+    bytes_hash(g_backup, n, g_rollback_before_hash);
+    if (!hash_equal(g_rollback_before_hash, g_journal + 18u)) { return AI_E_VERIFY; }
+    for (uint32_t i = 0u; i < 32u; i++) { g_rollback_after_hash[i] = g_journal[50u + i]; }
+    g_rollback_len = before_len;
+    g_rollback_after_len = after_len;
+    uint8_t current[32];
+    uint32_t current_len = 0u;
+    e = file_hash(g_rollback_path, current, &current_len);
+    if (e != AI_E_OK) { return e; }
+    if (current_len == after_len && hash_equal(current, g_rollback_after_hash)) {
+        for (uint32_t i = 0u; i < before_len; i++) { g_rollback_before[i] = g_backup[i]; }
+        g_rollback_valid = 1;
+        return AI_E_OK;
+    }
+    if (current_len == before_len && hash_equal(current, g_rollback_before_hash)) {
+        g_rollback_valid = 0;
+        return AI_E_UNSUPPORTED;
+    }
+    return AI_E_VERIFY;
+}
+
+static int journal_clear(void)
+{
+    uint8_t digest[32];
+    g_journal[8] = 0u;
+    bytes_hash(g_journal, 95u, digest);
+    for (uint32_t i = 0u; i < 16u; i++) { g_journal[96u + i] = digest[i]; }
+    return internal_replace(JOURNAL_PATH, g_journal, JOURNAL_SIZE);
+}
+
+static int edit_verify(const char *path, const uint8_t *want, uint32_t len)
+{
+    uint32_t got = 0u;
+    int e = edit_load(path, g_edit_before, &got);
+    if (e != AI_E_OK || got != len) { return AI_E_VERIFY; }
+    for (uint32_t i = 0u; i < len; i++) {
+        if (g_edit_before[i] != want[i]) { return AI_E_VERIFY; }
+    }
+    return AI_E_OK;
+}
+
+int ai_h_fs_edit(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    if (a[1].len > EDIT_MAX_BYTES) {
+        return fail(r, AI_E_INVAL);
+    }
+    uint32_t old_len = 0u;
+    int e = edit_load(a[0].s, g_edit_before, &old_len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    uint8_t old_hash[32];
+    uint8_t current_hash[32];
+    bytes_hash(g_edit_before, old_len, old_hash);
+    uint32_t current_len = 0u;
+    e = file_hash(a[0].s, current_hash, &current_len);
+    if (e != AI_E_OK || current_len != old_len || !hash_equal(current_hash, old_hash)) {
+        return fail(r, AI_E_VERIFY);
+    }
+    g_rollback_valid = 0;
+    for (uint32_t i = 0u; i < old_len; i++) {
+        g_rollback_before[i] = g_edit_before[i];
+    }
+    uint32_t pi = 0u;
+    while (a[0].s[pi] && pi < AI_PATH_MAX) {
+        g_rollback_path[pi] = a[0].s[pi];
+        pi++;
+    }
+    g_rollback_path[pi] = 0;
+    g_rollback_len = old_len;
+    for (uint32_t i = 0u; i < 32u; i++) { g_rollback_before_hash[i] = old_hash[i]; }
+    bytes_hash((const uint8_t *)a[1].s, a[1].len, g_rollback_after_hash);
+    g_rollback_after_len = a[1].len;
+    e = journal_store(1u, a[0].s, g_edit_before, old_len,
+                      old_hash, a[1].len, g_rollback_after_hash);
+    if (e != AI_E_OK) { return fail(r, e); }
+    e = edit_commit(a[0].s, (const uint8_t *)a[1].s, a[1].len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    e = edit_verify(a[0].s, (const uint8_t *)a[1].s, a[1].len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    g_rollback_valid = 1;
+    out_str(r, "edited=1 bytes=");
+    out_u64(r, a[1].len);
+    out_str(r, " previous_bytes=");
+    out_u64(r, old_len);
+    out_str(r, " before_hash=0x");
+    out_hex256(r, old_hash);
+    out_str(r, " after_hash=0x");
+    out_hex256(r, g_rollback_after_hash);
+    return AI_E_OK;
+}
+
+int ai_h_fs_patch(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    if (a[1].len == 0u || a[1].len > EDIT_MAX_BYTES ||
+        a[2].len > EDIT_MAX_BYTES) {
+        return fail(r, AI_E_INVAL);
+    }
+    uint32_t len = 0u;
+    int e = edit_load(a[0].s, g_edit_before, &len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    uint8_t old_hash[32];
+    uint8_t current_hash[32];
+    bytes_hash(g_edit_before, len, old_hash);
+    uint32_t current_len = 0u;
+    e = file_hash(a[0].s, current_hash, &current_len);
+    if (e != AI_E_OK || current_len != len || !hash_equal(current_hash, old_hash)) {
+        return fail(r, AI_E_VERIFY);
+    }
+    g_rollback_valid = 0;
+    for (uint32_t i = 0u; i < len; i++) {
+        g_rollback_before[i] = g_edit_before[i];
+    }
+    uint32_t pi = 0u;
+    while (a[0].s[pi] && pi < AI_PATH_MAX) {
+        g_rollback_path[pi] = a[0].s[pi];
+        pi++;
+    }
+    g_rollback_path[pi] = 0;
+    g_rollback_len = len;
+    for (uint32_t i = 0u; i < 32u; i++) { g_rollback_before_hash[i] = old_hash[i]; }
+    uint32_t at = EDIT_MAX_BYTES;
+    for (uint32_t i = 0u; i + a[1].len <= len; i++) {
+        uint32_t j = 0u;
+        while (j < a[1].len &&
+               g_edit_before[i + j] == (uint8_t)a[1].s[j]) { j++; }
+        if (j == a[1].len) {
+            at = i;
+            break;
+        }
+    }
+    if (at == EDIT_MAX_BYTES) {
+        out_str(r, "patch=0 reason=old_text_not_found");
+        return fail(r, AI_E_NOENT);
+    }
+    uint32_t new_len = len - a[1].len + a[2].len;
+    if (new_len > EDIT_MAX_BYTES) { return fail(r, AI_E_NOSPC); }
+    for (uint32_t i = 0u; i < at; i++) { g_edit_after[i] = g_edit_before[i]; }
+    for (uint32_t i = 0u; i < a[2].len; i++) {
+        g_edit_after[at + i] = (uint8_t)a[2].s[i];
+    }
+    for (uint32_t i = at + a[2].len; i < new_len; i++) {
+        g_edit_after[i] = g_edit_before[i - a[2].len + a[1].len];
+    }
+    bytes_hash(g_edit_after, new_len, g_rollback_after_hash);
+    g_rollback_after_len = new_len;
+    e = journal_store(1u, a[0].s, g_edit_before, len,
+                      old_hash, new_len, g_rollback_after_hash);
+    if (e != AI_E_OK) { return fail(r, e); }
+    e = edit_commit(a[0].s, g_edit_after, new_len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    e = edit_verify(a[0].s, g_edit_after, new_len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    g_rollback_valid = 1;
+    out_str(r, "patched=1 offset=");
+    out_u64(r, at);
+    out_str(r, " bytes=");
+    out_u64(r, new_len);
+    out_str(r, " before_hash=0x");
+    out_hex256(r, old_hash);
+    out_str(r, " after_hash=0x");
+    out_hex256(r, g_rollback_after_hash);
+    return AI_E_OK;
+}
+
+int ai_h_fs_rollback(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    if (!g_rollback_valid || !g_rollback_path[0]) {
+        int loaded = journal_load();
+        if (loaded != AI_E_OK) { return fail(r, loaded); }
+    }
+    int guard = path_guard(a[0].s);
+    if (guard != AI_E_OK) { return fail(r, guard); }
+    uint32_t i = 0u;
+    while (i < AI_PATH_MAX && a[0].s[i] == g_rollback_path[i]) {
+        if (a[0].s[i] == 0) { break; }
+        i++;
+    }
+    if (i == AI_PATH_MAX || a[0].s[i] != g_rollback_path[i]) {
+        return fail(r, AI_E_INVAL);
+    }
+    uint8_t current_hash[32];
+    uint32_t current_len = 0u;
+    int e = file_hash(g_rollback_path, current_hash, &current_len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    if (current_len != g_rollback_after_len ||
+        !hash_equal(current_hash, g_rollback_after_hash)) {
+        out_str(r, "rollback refused: file changed since verified mutation");
+        return fail(r, AI_E_VERIFY);
+    }
+    e = edit_commit(g_rollback_path, g_rollback_before, g_rollback_len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    e = edit_verify(g_rollback_path, g_rollback_before, g_rollback_len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    e = journal_clear();
+    if (e != AI_E_OK) { return fail(r, e); }
+    g_rollback_valid = 0;
+    out_str(r, "rolled_back=1 bytes=");
+    out_u64(r, g_rollback_len);
+    out_str(r, " before_hash=0x");
+    out_hex256(r, g_rollback_after_hash);
+    out_str(r, " after_hash=0x");
+    out_hex256(r, g_rollback_before_hash);
     return AI_E_OK;
 }
 
@@ -597,6 +1413,50 @@ int ai_h_sys_inspect(const ai_arg_t *a, ai_result_t *r)
     return AI_E_OK;
 }
 
+/* ---- process.poll: U64 pid --------------------------------------------------
+ * The NON-BLOCKING companion to process.wait. process.wait blocks until the
+ * child exits, so an agent that spawns a build cannot both wait for it and keep
+ * working; poll answers "is pid still running?" from the SAME real process table
+ * system.inspect reads (SC_PROC_STAT) and returns at once. It never reaps — the
+ * exit CODE still comes from process.wait, which returns immediately for a child
+ * that has already exited.
+ * ponytail: liveness from SC_PROC_STAT, no new syscall; one-call exit-code
+ * polling would need a non-reaping peek syscall — add that only if an agent ever
+ * needs the code without the wait. Shares g_recs with system.inspect: the service
+ * runs one handler at a time (user/ai_service.c), same reasoning as g_item. */
+int ai_h_proc_poll(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    if (a[0].u >= 64u) { return fail(r, AI_E_INVAL); }   /* kernel's pid ceiling */
+
+    int64_t got = sc(SC_PROC_STAT, (uint64_t)(uintptr_t)g_recs, sizeof(g_recs), 0);
+    if (got < 0) { return fail(r, errno_to_ai(got)); }
+
+    uint32_t n = (uint32_t)((uint64_t)got / REC_SIZE);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *p = &g_recs[i * REC_SIZE];
+        if (rd_u64(p) != a[0].u) { continue; }           /* pid at offset 0 */
+        uint32_t st = rd_u32(&p[REC_OFF_STATE]);
+        out_str(r, "pid=");
+        out_u64(r, a[0].u);
+        out_ch(r, ' ');
+        out_str(r, state_tag(st));
+        /* zombie (4) = exited but not yet reaped; anything else = still alive */
+        out_str(r, st == 4u ? " exited (call process.wait for its status)"
+                            : " running");
+        return AI_E_OK;
+    }
+    /* Not in the returned table. If the kernel filled every slot the pid may be
+     * live but past the window — say so, never guess "reaped". Otherwise it is
+     * genuinely gone (exited+reaped) or was never a child of this service. */
+    out_str(r, "pid=");
+    out_u64(r, a[0].u);
+    out_str(r, (n == REC_MAX) ? " status unknown (table full: past the reported window)"
+                              : " not running (reaped or never a child)");
+    return AI_E_OK;
+}
+
 /* ---- workspace.list ---------------------------------------------------------
  * The REAL contents of the workspace root, via SYS_DIR_LIST: the names the FAT16
  * directory actually holds, in the order the volume stores them. The kernel returns
@@ -608,9 +1468,9 @@ int ai_h_sys_inspect(const ai_arg_t *a, ai_result_t *r)
  * from the file itself, and a second source for the same number is a second thing
  * that can be wrong. One source of truth, per SYS_DIR_LIST's own ABI note.
  *
- * The path is the mount root because that is the entire workspace this filesystem
- * can express — FAT16 here is root-only (kernel/fs/vfs.h), so there is exactly one
- * directory in existence and no project layout to hardcode.
+ * The path is the mount root because that is where "where am I working" starts;
+ * ws_list reports the root's own names (subdirectories are reachable by path via
+ * fs.mkdir/fs.read/fs.write, just not walked recursively here).
  *
  * WORKSPACE / CWD (§3): the answer to "where am I working" is the `root=` field
  * below, and it is printed from the very byte string handed to SC_DIR_LIST — so it
@@ -683,6 +1543,186 @@ int ai_h_ws_list(const ai_arg_t *a, ai_result_t *r)
     return AI_E_OK;
 }
 
+/* ---- fs.glob: PATH dir, STR pattern -----------------------------------------
+ * Lists the names in `dir` (one level, like workspace.list) that match a glob
+ * pattern. Only '*' (any run, incl. empty) and '?' (exactly one byte) are
+ * special; matching is ASCII case-insensitive because FAT16 stores names
+ * upper-case while a model naturally types "*.c". No recursion: a subdirectory's
+ * contents are reached by globbing that subdirectory's own path. Read-only — the
+ * one syscall is SYS_DIR_LIST (CAP_FS_READ), the same source workspace.list uses,
+ * so a name shown here is a name the kernel really returned, filtered, never
+ * invented. Reuses g_names + the out_item staging loop so it truncates and counts
+ * exactly like workspace.list. */
+static char glob_fold(char c) { return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c; }
+
+/* Iterative wildcard match with '*' backtracking (no recursion, no allocation). */
+static int glob_match(const char *pat, const char *nm)
+{
+    const char *star = 0, *ss = 0;
+    while (*nm) {
+        if (*pat == '?' || (*pat && glob_fold(*pat) == glob_fold(*nm))) {
+            pat++; nm++;
+        } else if (*pat == '*') {
+            star = pat++; ss = nm;          /* '*' may still swallow more */
+        } else if (star) {
+            pat = star + 1; nm = ++ss;      /* backtrack: let '*' eat one more */
+        } else {
+            return 0;
+        }
+    }
+    while (*pat == '*') { pat++; }
+    return *pat == 0;
+}
+
+int ai_h_fs_glob(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+
+    /* DIR is a STR, not a PATH, on purpose: "/" (the workspace root, the common
+     * case) has no representation in the PATH grammar — ai_path_valid needs a
+     * name component — so a PATH arg could never carry it. Instead the handler
+     * validates: root passes as-is; any other value must clear path_guard, which
+     * is exactly ai_path_valid + the /AI_KEY.BIN & journal denials the PATH args
+     * get. So a subdir string is held to the same bar, and root is also reachable. */
+    const char *dir = a[0].s;
+    if (!(dir[0] == '/' && dir[1] == 0)) {
+        int guard = path_guard(dir);
+        if (guard != AI_E_OK) { return fail(r, guard); }
+    }
+    const char *pat = a[1].s;
+    if (!pat || pat[0] == 0) { return fail(r, AI_E_INVAL); }
+
+    int64_t got = sc(SC_DIR_LIST, (uint64_t)(uintptr_t)dir,
+                     (uint64_t)(uintptr_t)g_names, sizeof(g_names));
+    if (got < 0) { return fail(r, errno_to_ai(got)); }
+    uint32_t used = (uint32_t)((uint64_t)got > NAMES_MAX ? NAMES_MAX : (uint64_t)got);
+
+    /* count matches first so "+K not shown" is exact, not a guess */
+    uint32_t total = 0u, off = 0u;
+    while (off < used) {
+        uint32_t len = 0u;
+        while (off + len < used && g_names[off + len] != '\0') { len++; }
+        if (off + len >= used) { break; }        /* unterminated tail: stop */
+        if (glob_match(pat, &g_names[off])) { total++; }
+        off += len + 1u;
+    }
+
+    out_str(r, "dir=");
+    out_str(r, dir);
+    out_str(r, " matches=");
+    out_u64(r, total);
+    if (total == 0u) { out_str(r, " (no names match)"); return AI_E_OK; }
+
+    uint32_t shown = 0u; off = 0u;
+    while (off < used && shown < total) {
+        uint32_t len = 0u;
+        while (off + len < used && g_names[off + len] != '\0') { len++; }
+        if (off + len >= used) { break; }
+        if (glob_match(pat, &g_names[off])) {
+            res_begin(&g_item);
+            out_ch(&g_item, ' ');
+            out_ascii(&g_item, &g_names[off], len);
+            if (!out_item(r)) { break; }
+            shown++;
+        }
+        off += len + 1u;
+    }
+    if (shown < total) {
+        out_str(r, " [+"); out_u64(r, total - shown); out_str(r, " not shown]");
+    }
+    if (used + NAME_83_MAX > NAMES_MAX) {
+        out_str(r, " [buf full: may be incomplete]");
+    }
+    return AI_E_OK;
+}
+
+/* ---- fs.grep: PATH file, STR needle, U64 start ------------------------------
+ * Substring search (NOT regex — YAGNI until a real need shows it falls short)
+ * over a file's lines. Reports each matching line as " L<n>: <text>" from the
+ * `start`-th match (0-based), then "[matches START..SHOWN of TOTAL]" so the model
+ * pages many matches the way fs.read pages bytes: advance `start` by SHOWN until
+ * START == TOTAL. Non-text bytes in a shown line become '.' (fs.read's filter) and
+ * the result buffer's own AI_STR_MAX cap truncates a very long line. Read-only:
+ * the whole file (<= VFS 8192B) is read once via internal_read into g_read_buf
+ * (shared with fs.read; tools run one at a time), so a match is grepped from the
+ * file's real bytes, never fabricated. */
+static int line_has(const uint8_t *buf, uint32_t s, uint32_t e,
+                    const char *needle, uint32_t nlen)
+{
+    if (nlen == 0u || e < s || e - s < nlen) { return 0; }
+    for (uint32_t i = s; i + nlen <= e; i++) {
+        uint32_t j = 0u;
+        while (j < nlen && buf[i + j] == (uint8_t)needle[j]) { j++; }
+        if (j == nlen) { return 1; }
+    }
+    return 0;
+}
+
+int ai_h_fs_grep(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+
+    int guard = path_guard(a[0].s);
+    if (guard != AI_E_OK) { return fail(r, guard); }
+    const char *needle = a[1].s;
+    uint32_t nlen = a[1].len;
+    if (!needle || nlen == 0u) { return fail(r, AI_E_INVAL); }
+
+    uint32_t total = 0u;
+    int e = internal_read(a[0].s, g_read_buf, READ_FILE_MAX, &total);
+    if (e != AI_E_OK) { return fail(r, e); }
+
+    uint64_t start = a[2].u;
+
+    /* pass 1: count ALL matching lines, so TOTAL is honest regardless of paging.
+     * A line is [ls, i) split on '\n'; the final byte-run (no trailing \n) counts. */
+    uint32_t nmatch = 0u, ls = 0u;
+    for (uint32_t i = 0u; i <= total; i++) {
+        if (i == total || g_read_buf[i] == '\n') {
+            if (i > ls && line_has(g_read_buf, ls, i, needle, nlen)) { nmatch++; }
+            ls = i + 1u;
+        }
+    }
+
+    out_str(r, "file="); out_str(r, a[0].s);
+    out_str(r, " matches="); out_u64(r, nmatch);
+    if (nmatch == 0u) { out_str(r, " (needle not found)"); return AI_E_OK; }
+
+    /* pass 2: emit matches [start ..] that still fit; stop cleanly on a boundary */
+    uint32_t idx = 0u, shown = 0u, lineno = 0u;
+    ls = 0u;
+    for (uint32_t i = 0u; i <= total; i++) {
+        if (i == total || g_read_buf[i] == '\n') {
+            lineno++;
+            if (i > ls && line_has(g_read_buf, ls, i, needle, nlen)) {
+                if ((uint64_t)idx >= start) {
+                    res_begin(&g_item);
+                    out_ch(&g_item, ' '); out_ch(&g_item, 'L');
+                    out_u64(&g_item, lineno); out_str(&g_item, ": ");
+                    for (uint32_t k = ls; k < i; k++) {
+                        uint8_t c = g_read_buf[k];
+                        out_ch(&g_item, (c >= 0x20u && c <= 0x7Eu) ? (char)c : '.');
+                    }
+                    if (!out_item(r)) { break; }   /* full: tail reports what's left */
+                    shown++;
+                }
+                idx++;
+            }
+            ls = i + 1u;
+        }
+    }
+
+    uint32_t sfrom = (start > (uint64_t)nmatch) ? nmatch : (uint32_t)start;
+    out_str(r, " [matches "); out_u64(r, sfrom);
+    out_str(r, "..");         out_u64(r, sfrom + shown);
+    out_str(r, " of ");       out_u64(r, nmatch);
+    out_ch(r, ']');
+    return AI_E_OK;
+}
+
+
 /* ================ the software-engineering foundation ========================
  * project.detect / project.deps, §4's "ecosystem-independent" requirement taken
  * literally: SUTRA holds NO table of package managers, build systems or project
@@ -699,12 +1739,11 @@ int ai_h_ws_list(const ai_arg_t *a, ai_result_t *r)
  * (out_ascii) instead of being trusted to be clean. Nothing in the file selects a
  * tool, a capability or a path for anything to act on.
  *
- * There is deliberately no build/test RUNNER here. A project that ships a runnable
- * program declares it (`build=/BUILD.ELF`) and the model runs it with the tools that
- * already exist — process.spawn then process.wait, which report a real pid and the
- * program's real exit status. A build.invoke wrapper would add no capability the OS
- * does not already have, so build.invoke and test.run stay UNIMPLEMENTED and say
- * what is genuinely missing (an in-OS toolchain, arguments, captured output).
+ * Build/test execution is deliberately narrow: a project may declare a root-level
+ * ELF (`build=/BUILD.ELF` or `test=/TEST.ELF`), and the typed handlers below run it
+ * through the existing process.spawn/process.wait ABI. There is still no shell,
+ * PATH lookup, argument parsing, output redirection, or in-OS compiler; the model
+ * receives the child's real exit status rather than a fabricated success.
  *
  * ponytail: one read of the first PRJ_MAX bytes, reported when it truncates. No
  * incremental parse, no line limit, no continuation syntax — upgrade path is a
@@ -857,3 +1896,431 @@ int ai_h_proj_deps(const ai_arg_t *a, ai_result_t *r)
     return AI_E_OK;
 }
 
+/* ---- manifest-declared build/test execution -------------------------------
+ * Phase 4 deliberately does not add a shell. The project manifest supplies a
+ * root-level ELF path, and the kernel's existing capability-checked spawn/wait
+ * ABI executes exactly that file with no command parsing, arguments, PATH lookup,
+ * redirection, or host escape. The selector is intentionally only a label
+ * ("default" or "manifest"); it never becomes an executable string. */
+static int selector_ok(const ai_arg_t *a)
+{
+    const char *s = a[0].s;
+    if (!s || a[0].len == 0u) { return 0; }
+    if ((a[0].len == 7u && s[0] == 'd' && s[1] == 'e' && s[2] == 'f' &&
+         s[3] == 'a' && s[4] == 'u' && s[5] == 'l' && s[6] == 't') ||
+        (a[0].len == 8u && s[0] == 'm' && s[1] == 'a' && s[2] == 'n' &&
+         s[3] == 'i' && s[4] == 'f' && s[5] == 'e' && s[6] == 's' &&
+         s[7] == 't')) {
+        return 1;
+    }
+    return 0;
+}
+
+static int manifest_path(uint32_t n, const char *key, char *out, uint32_t cap)
+{
+    uint32_t len = 0u;
+    const char *value = prj_get(n, key, &len);
+    if (!value) { return AI_E_NOENT; }
+    if (len < 5u || len >= cap || value[0] != '/' ||
+        value[len - 4u] != '.' || value[len - 3u] != 'E' ||
+        value[len - 2u] != 'L' || value[len - 1u] != 'F') {
+        return AI_E_INVAL;
+    }
+    for (uint32_t i = 0u; i < len; i++) {
+        uint8_t c = (uint8_t)value[i];
+        if (c < 0x21u || c > 0x7Eu || (i > 0u && c == '/')) {
+            return AI_E_INVAL;
+        }
+        out[i] = (char)c;
+    }
+    out[len] = 0;
+    return AI_E_OK;
+}
+
+static int run_manifest_program(const ai_arg_t *a, ai_result_t *r,
+                                const char *key, const char *kind)
+{
+    uint32_t n = 0u;
+    char path[32];
+    int e;
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    if (!selector_ok(a)) {
+        out_str(r, "selector must be exactly 'default' or 'manifest'; it is not a command");
+        return fail(r, AI_E_INVAL);
+    }
+    e = prj_begin(r, &n);
+    if (e != AI_E_OK) { return e; }
+    e = manifest_path(n, key, path, sizeof(path));
+    if (e != AI_E_OK) {
+        out_str(r, "manifest ");
+        out_str(r, key);
+        out_str(r, "= must be a root-level ELF path");
+        return fail(r, e);
+    }
+
+    int pid = tool_exec(path);
+    if (pid < 0) {
+        out_str(r, kind);
+        out_str(r, " spawn failed for ");
+        out_str(r, path);
+        return fail(r, AI_E_NOENT);
+    }
+    int status = 0;
+    int waited = tool_wait(pid, &status);
+    if (waited < 0) {
+        out_str(r, kind);
+        out_str(r, " wait failed for pid ");
+        out_u64(r, (uint64_t)pid);
+        return fail(r, AI_E_IO);
+    }
+    out_str(r, "result=");
+    out_str(r, kind);
+    out_str(r, " path=");
+    out_str(r, path);
+    out_str(r, " pid=");
+    out_u64(r, (uint64_t)pid);
+    out_str(r, " exit=");
+    out_u64(r, (uint64_t)(uint32_t)status);
+    if (status != 0) {
+        out_str(r, " (program reported failure)");
+        return fail(r, AI_E_VERIFY);
+    }
+    out_str(r, " (program reported success)");
+    return AI_E_OK;
+}
+
+int ai_h_build_invoke(const ai_arg_t *a, ai_result_t *r)
+{
+    return run_manifest_program(a, r, "build", "build");
+}
+
+int ai_h_test_run(const ai_arg_t *a, ai_result_t *r)
+{
+    return run_manifest_program(a, r, "test", "test");
+}
+
+static int manifest_artifact_path(uint32_t n, const char *key,
+                                  char *out, uint32_t cap)
+{
+    uint32_t len = 0u;
+    const char *value = prj_get(n, key, &len);
+    if (!value) { return AI_E_NOENT; }
+    if (len < 2u || len >= cap || value[0] != '/') {
+        return AI_E_INVAL;
+    }
+    for (uint32_t i = 0u; i < len; i++) {
+        uint8_t c = (uint8_t)value[i];
+        if (c < 0x21u || c > 0x7Eu || (i > 0u && c == '/')) {
+            return AI_E_INVAL;
+        }
+        out[i] = (char)c;
+    }
+    out[len] = 0;
+    return AI_E_OK;
+}
+
+static int emit_artifact_text(const char *path, ai_result_t *r)
+{
+    uint32_t len = 0u;
+    int e = edit_load(path, g_edit_before, &len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    out_str(r, "bytes=");
+    out_u64(r, len);
+    out_str(r, " text=");
+    for (uint32_t i = 0u; i < len; i++) {
+        uint8_t c = g_edit_before[i];
+        if (c >= 0x20u && c <= 0x7Eu) {
+            out_ch(r, (char)c);
+        } else if (c == '\n') {
+            out_str(r, "\\n");
+        } else if (c == '\r') {
+            out_str(r, "\\r");
+        } else {
+            out_ch(r, '.');
+        }
+    }
+    return AI_E_OK;
+}
+
+static int manifest_artifact_tool(const ai_arg_t *a, ai_result_t *r,
+                                  const char *key)
+{
+    uint32_t n = 0u;
+    char path[AI_PATH_MAX + 1u];
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    if (!selector_ok(a)) {
+        out_str(r, "selector must be exactly 'default' or 'manifest'");
+        return fail(r, AI_E_INVAL);
+    }
+    int e = prj_begin(r, &n);
+    if (e != AI_E_OK) { return e; }
+    e = manifest_artifact_path(n, key, path, sizeof(path));
+    if (e != AI_E_OK) {
+        out_str(r, "manifest ");
+        out_str(r, key);
+        out_str(r, "= must be a root-level artifact path");
+        return fail(r, e);
+    }
+    return emit_artifact_text(path, r);
+}
+
+int ai_h_build_log(const ai_arg_t *a, ai_result_t *r)
+{
+    return manifest_artifact_tool(a, r, "build_log");
+}
+
+int ai_h_diag_capture(const ai_arg_t *a, ai_result_t *r)
+{
+    return manifest_artifact_tool(a, r, "diagnostics");
+}
+
+int ai_h_diag_parse(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    uint32_t len = 0u;
+    int e = edit_load(a[0].s, g_edit_before, &len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    uint32_t count = 0u;
+    uint32_t first_start = 0u, first_end = 0u;
+    uint32_t i = 0u;
+    while (i < len) {
+        uint32_t line_start = i;
+        while (i < len && g_edit_before[i] != '\n') { i++; }
+        uint32_t line_end = i;
+        uint32_t c1 = line_start;
+        while (c1 < line_end && g_edit_before[c1] != ':') { c1++; }
+        uint32_t c2 = c1 + 1u;
+        while (c2 < line_end && g_edit_before[c2] != ':') { c2++; }
+        uint32_t c3 = c2 + 1u;
+        while (c3 < line_end && g_edit_before[c3] != ':') { c3++; }
+        if (c1 < line_end && c2 < line_end && c3 < line_end) {
+            uint32_t sev = c3 + 1u;
+            while (sev < line_end && g_edit_before[sev] == ' ') { sev++; }
+            if ((sev + 5u <= line_end &&
+                 g_edit_before[sev] == 'e' &&
+                 g_edit_before[sev + 1u] == 'r' &&
+                 g_edit_before[sev + 2u] == 'r' &&
+                 g_edit_before[sev + 3u] == 'o' &&
+                 g_edit_before[sev + 4u] == 'r') ||
+                (sev + 7u <= line_end &&
+                 g_edit_before[sev] == 'w' &&
+                 g_edit_before[sev + 1u] == 'a' &&
+                 g_edit_before[sev + 2u] == 'r' &&
+                 g_edit_before[sev + 3u] == 'n' &&
+                 g_edit_before[sev + 4u] == 'i' &&
+                 g_edit_before[sev + 5u] == 'n' &&
+                 g_edit_before[sev + 6u] == 'g')) {
+                if (count == 0u) {
+                    first_start = line_start;
+                    first_end = line_end;
+                }
+                count++;
+            }
+        }
+        if (i < len) { i++; }
+    }
+    out_str(r, "diagnostics=");
+    out_u64(r, count);
+    if (count != 0u) {
+        out_str(r, " first=");
+        out_ascii(r, (const char *)&g_edit_before[first_start],
+                  first_end - first_start);
+    }
+    return AI_E_OK;
+}
+
+int ai_h_static_check(const ai_arg_t *a, ai_result_t *r)
+{
+    return run_manifest_program(a, r, "analyze", "analyze");
+}
+
+int ai_h_format_run(const ai_arg_t *a, ai_result_t *r)
+{
+    return run_manifest_program(a, r, "format", "format");
+}
+
+int ai_h_debug_run(const ai_arg_t *a, ai_result_t *r)
+{
+    return run_manifest_program(a, r, "debug", "debug");
+}
+
+int ai_h_artifact_info(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    out_str(r, "artifact=");
+    out_str(r, a[0].s);
+    out_ch(r, ' ');
+    return emit_artifact_text(a[0].s, r);
+}
+
+int ai_h_diff_preview(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    uint32_t len = 0u;
+    int e = edit_load(a[0].s, g_edit_before, &len);
+    if (e != AI_E_OK) { return fail(r, e); }
+    uint32_t old_match = len < a[1].len ? len : a[1].len;
+    uint32_t old_at = 0u;
+    while (old_at < old_match &&
+           g_edit_before[old_at] == (uint8_t)a[1].s[old_at]) { old_at++; }
+    if (old_at != len || old_at != a[1].len) {
+        out_str(r, "diff=stale expected_text_does_not_match_current_file");
+        return fail(r, AI_E_VERIFY);
+    }
+    uint32_t common = len < a[2].len ? len : a[2].len;
+    uint32_t at = 0u;
+    while (at < common && g_edit_before[at] == (uint8_t)a[2].s[at]) { at++; }
+    if (at == len && at == a[2].len) {
+        out_str(r, "diff=none bytes=");
+        out_u64(r, len);
+        return AI_E_OK;
+    }
+    out_str(r, "diff=changed offset=");
+    out_u64(r, at);
+    out_str(r, " current_bytes=");
+    out_u64(r, len);
+    out_str(r, " proposed_bytes=");
+    out_u64(r, a[2].len);
+    return AI_E_OK;
+}
+
+int ai_h_fs_mkdir(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+
+    int guard = path_guard(a[0].s);
+    if (guard != AI_E_OK) { return fail(r, guard); }
+
+    int64_t rc = sc(SC_MKDIR, (uint64_t)(uintptr_t)a[0].s, 0, 0);
+    if (rc < 0) {
+        out_str(r, "mkdir failed path=");
+        out_str(r, a[0].s);
+        return fail(r, vfs_to_ai(rc));
+    }
+    /* VERIFY: the new directory must now list, or the create didn't take. */
+    uint8_t names[16];
+    int64_t got = sc(SC_DIR_LIST, (uint64_t)(uintptr_t)a[0].s,
+                     (uint64_t)(uintptr_t)names, sizeof(names));
+    if (got < 0) {
+        out_str(r, "created but could not verify path=");
+        out_str(r, a[0].s);
+        return fail(r, AI_E_VERIFY);
+    }
+    out_str(r, "ok: created directory ");
+    out_str(r, a[0].s);
+    return AI_E_OK;
+}
+
+/* --- delete / rename / Recycle Bin (Phase 2) -------------------------------
+ * The policy (index bookkeeping, id probing, recursive purge) lives in
+ * user/recycle_bin.c; these handlers only enforce the path guard, call it, and
+ * report. path_guard keeps the guarded system files (SUTRA.JRN/.BAK, AI_KEY.BIN)
+ * unreachable; the kernel's own write guard on KERNEL/INIT/AI_SVC.ELF turns any
+ * attempt to delete or rename them into -1 EPERM -> AI_E_DENIED here. */
+int ai_h_fs_delete(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    int guard = path_guard(a[0].s);       /* a[1] is the reason: shown at approval, not used here */
+    if (guard != AI_E_OK) { return fail(r, guard); }
+
+    int rc = rb_delete(a[0].s);
+    if (rc < 0) {
+        out_str(r, "delete failed path=");
+        out_str(r, a[0].s);
+        return fail(r, fsmut_to_ai(rc));
+    }
+    out_str(r, "ok: moved to Recycle Bin (reversible with bin.restore) path=");
+    out_str(r, a[0].s);
+    return AI_E_OK;
+}
+
+int ai_h_fs_rename(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    int g0 = path_guard(a[0].s), g1 = path_guard(a[1].s);
+    if (g0 != AI_E_OK) { return fail(r, g0); }
+    if (g1 != AI_E_OK) { return fail(r, g1); }
+
+    int64_t rc = sc(SC_RENAME, (uint64_t)(uintptr_t)a[0].s,
+                    (uint64_t)(uintptr_t)a[1].s, 0);
+    if (rc < 0) {
+        out_str(r, "rename failed old=");
+        out_str(r, a[0].s);
+        out_str(r, " new=");
+        out_str(r, a[1].s);
+        return fail(r, fsmut_to_ai(rc));
+    }
+    out_str(r, "ok: renamed ");
+    out_str(r, a[0].s);
+    out_str(r, " -> ");
+    out_str(r, a[1].s);
+    return AI_E_OK;
+}
+
+int ai_h_bin_restore(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);                          /* binid is a Bin alias, not a workspace path */
+    int rc = rb_restore(a[0].s);
+    if (rc < 0) {
+        out_str(r, "restore failed binid=");
+        out_str(r, a[0].s);
+        return fail(r, fsmut_to_ai(rc));
+    }
+    out_str(r, "ok: restored Bin item ");
+    out_str(r, a[0].s);
+    out_str(r, " to its original path");
+    return AI_E_OK;
+}
+
+int ai_h_bin_empty(const ai_arg_t *a, ai_result_t *r)
+{
+    (void)a;
+    if (!r) { return AI_E_INVAL; }
+    res_begin(r);
+    int rc = rb_empty();
+    if (rc < 0) {
+        /* Some items were freed; at least one could not be (e.g. too large for a
+         * single permanent-erase pass). Those stay in the Bin, per rb_empty. */
+        out_str(r, "Recycle Bin partially emptied: some items could not be erased and remain in the Bin");
+        return fail(r, fsmut_to_ai(rc));
+    }
+    out_str(r, "ok: Recycle Bin emptied, storage reclaimed");
+    return AI_E_OK;
+}
+
+int ai_h_vcs_inspect(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    uint8_t names[16];
+    int64_t probe = sc(SC_DIR_LIST, (uint64_t)(uintptr_t)"/",
+                       (uint64_t)(uintptr_t)names, sizeof(names));
+    if (probe < 0) { return fail(r, errno_to_ai(probe)); }
+    out_str(r, "vcs=unsupported guest_has_no_git_metadata path=");
+    out_str(r, a[0].s);
+    return fail(r, AI_E_UNSUPPORTED);
+}
+
+int ai_h_proc_terminate(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+    int64_t rc = sc(SC_PROC_KILL, a[0].u, 0, 0);
+    if (rc < 0) {
+        out_str(r, "process_termination=refused pid=");
+        out_u64(r, a[0].u);
+        return fail(r, rc == -1 ? AI_E_DENIED : errno_to_ai(rc));
+    }
+    out_str(r, "process_termination=requested pid=");
+    out_u64(r, a[0].u);
+    return AI_E_OK;
+}

@@ -34,18 +34,42 @@ case "$TARGET" in
         qemu-system-x86_64 -cdrom "$ISO" -serial stdio -no-reboot -no-shutdown -m 256M -s -S
         ;;
     vbox)
-        VM_NAME="buddy-os-v0.1"
-        echo "Configuring VirtualBox VM '$VM_NAME' per docs/development/virtualbox.md ..."
-        VBoxManage showvminfo "$VM_NAME" >/dev/null 2>&1 || {
-            VBoxManage createvm --name "$VM_NAME" --ostype "Other64_x64" --register
-            VBoxManage modifyvm "$VM_NAME" --memory 256 --cpus 1 --firmware bios
-            VBoxManage modifyvm "$VM_NAME" --uart1 0x3F8 4 --uartmode1 file "build/vbox-serial.log"
-            VBoxManage storagectl "$VM_NAME" --name "IDE" --add ide
+        command -v VBoxManage >/dev/null 2>&1 || {
+            command -v VBoxManage.exe >/dev/null 2>&1 || {
+                echo "ERROR: VBoxManage or VBoxManage.exe is required."
+                exit 1
+            }
+            VBOXMANAGE="VBoxManage.exe"
         }
-        VBoxManage storageattach "$VM_NAME" --storagectl "IDE" --port 0 --device 0 \
-            --type dvddrive --medium "$(pwd)/$ISO" --forceunmount
-        VBoxManage startvm "$VM_NAME"
-        echo "Serial log: build/vbox-serial.log"
+        VBOXMANAGE="${VBOXMANAGE:-VBoxManage}"
+        VM_NAME="${SUTRA_VBOX_VM_NAME:-sutra-os-v0.8}"
+        DISK_IMG="build/disk.img"
+        DISK_VDI="build/sutra-os-runtime.vdi"
+        SERIAL_LOG="build/vbox-serial.log"
+        [[ -f "$DISK_IMG" ]] || {
+            echo "ERROR: $DISK_IMG not found. Run: make iso build/disk.img"
+            exit 1
+        }
+        "$VBOXMANAGE" showvminfo "$VM_NAME" >/dev/null 2>&1 || {
+            "$VBOXMANAGE" createvm --name "$VM_NAME" --ostype "Other_64" --register
+            "$VBOXMANAGE" modifyvm "$VM_NAME" --memory 256 --cpus 1 \
+                --firmware bios --boot1 dvd --boot2 disk --nic1 nat \
+                --nictype1 Am79C970A
+            "$VBOXMANAGE" modifyvm "$VM_NAME" --uart1 0x3F8 4 \
+                --uartmode1 file "$SERIAL_LOG"
+            "$VBOXMANAGE" storagectl "$VM_NAME" --name "IDE" --add ide
+        }
+        if [[ ! -f "$DISK_VDI" ]]; then
+            "$VBOXMANAGE" convertfromraw "$(pwd)/$DISK_IMG" "$(pwd)/$DISK_VDI" \
+                --format VDI --variant Standard
+        fi
+        "$VBOXMANAGE" storageattach "$VM_NAME" --storagectl "IDE" --port 0 \
+            --device 0 --type dvddrive --medium "$(pwd)/$ISO" --forceunmount
+        "$VBOXMANAGE" storageattach "$VM_NAME" --storagectl "IDE" --port 1 \
+            --device 0 --type hdd --medium "$(pwd)/$DISK_VDI" --forceunmount
+        "$VBOXMANAGE" startvm "$VM_NAME"
+        echo "VirtualBox VM: $VM_NAME"
+        echo "Serial log: $SERIAL_LOG"
         ;;
     *)
         echo "Unknown target: $TARGET (expected qemu, qemu-debug, or vbox)"

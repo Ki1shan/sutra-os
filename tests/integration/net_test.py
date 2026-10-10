@@ -190,7 +190,20 @@ def classify_icmp(frame):
     }
 
 
+# NIC under test. The driver stack is rtl8139_init() -> (fallback) pcnet_init();
+# QEMU's `-device pcnet` IS the Am79C970A (1022:2000) that pcnet.c binds, and
+# `-device rtl8139` is the 10EC:8139. Same SLIRP round-trip proves either path.
+# VirtualBox's default NIC is an e1000 (unsupported); its PCnet-PCI II option is
+# this 1022:2000 — so the pcnet proof is what backs the shipped appliance's NIC.
+NIC_MODELS = {"rtl8139": "RTL8139", "pcnet": "PCnet"}
+
+
 def main():
+    nic = sys.argv[1] if len(sys.argv) > 1 else "rtl8139"
+    if nic not in NIC_MODELS:
+        return fail("unknown NIC %r; use one of: %s" % (nic, ", ".join(NIC_MODELS)))
+    driver_name = NIC_MODELS[nic]
+
     if not os.path.exists(ISO):
         return fail("ISO not found at %s — run `make iso CC=gcc LD=gcc` first" % ISO)
 
@@ -202,7 +215,7 @@ def main():
             "qemu-system-x86_64",
             "-cdrom", ISO,
             "-netdev", "user,id=n0",
-            "-device", "rtl8139,netdev=n0",
+            "-device", "%s,netdev=n0" % nic,
             "-object", "filter-dump,id=dump0,netdev=n0,file=%s" % PCAP,
             "-serial", "file:%s" % SERIAL_LOG,
             "-d", "int", "-D", INT_LOG,
@@ -237,16 +250,17 @@ def main():
 
     # ---- 1. Serial: the kernel's own account ----
     if "no RTL8139 (10EC:8139) on the PCI bus" in serial:
-        return fail("kernel reported SKIP — the RTL8139 was not seen on the PCI bus "
-                    "(check the -device rtl8139,netdev=n0 mapping)")
+        return fail("kernel reported SKIP — no NIC bound (neither 10EC:8139 nor the "
+                    "1022:2000 PCnet fallback was seen; check the -device %s,netdev=n0 "
+                    "mapping)" % nic)
 
-    m = re.search(r"\[net\] RTL8139 up: MAC=([0-9a-f:]+)", serial)
+    m = re.search(r"\[net\] %s up: MAC=([0-9a-f:]+)" % driver_name, serial)
     if not m:
-        return fail("no '[net] RTL8139 up: MAC=' line on serial")
+        return fail("no '[net] %s up: MAC=' line on serial" % driver_name)
     kernel_mac = parse_mac(m.group(1))
     if kernel_mac is None:
         return fail("could not parse the kernel-printed MAC %r" % m.group(1))
-    print("[harness] kernel bound RTL8139, MAC=%s" % m.group(1))
+    print("[harness] kernel bound %s, MAC=%s" % (driver_name, m.group(1)))
 
     if "[net] TX ARP request: who-has 10.0.2.2 tell 10.0.2.15" not in serial:
         ok = fail("kernel did not report transmitting the ARP request") == 0
@@ -364,8 +378,8 @@ def main():
         print("[harness] -d int trace: 5x#PF, 2xsyscall, 0x#GP/#UD/#DF — net added no faults")
 
     if ok:
-        print("PASS: RTL8139 ARP + ICMP-echo round-trips verified end-to-end in QEMU "
-              "(serial + independent pcap)")
+        print("PASS: %s ARP + ICMP-echo round-trips verified end-to-end in QEMU "
+              "(serial + independent pcap)" % driver_name)
         return 0
     return 1
 

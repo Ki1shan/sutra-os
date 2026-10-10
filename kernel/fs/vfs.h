@@ -30,11 +30,13 @@
  *
  * Scope (UNVERIFIED / later work, stated so it is not implied): a single "/"
  * mount is what is exercised; multi-mount longest-prefix resolution is structured
- * for but not proven. Root directory only (no subdirectories). Create-only writes
- * (no overwrite/append/seek/truncate/delete). Not re-entrant — one write handle at
- * a time (single shared staging buffer), and fat.c's static sector buffers are
- * shared; the boot self-test is the only caller and runs single-threaded in the
- * interrupts-masked window.
+ * for but not proven. Reads and listings descend real subdirectories (Phase A);
+ * writes CREATE into an existing subdirectory via fat_create_file_path, and
+ * in-place REPLACE overwrites an existing subdir file via fat_replace_file_path
+ * (both resolve the parent dir and act on the leaf, so a subdir file is written
+ * exactly like a root file). Create-or-replace only (no append/seek/truncate/
+ * delete). Not re-entrant — one write handle at a time (single shared staging
+ * buffer), and fat.c's static sector buffers are shared.
  */
 #ifndef BUDDY_FS_VFS_H
 #define BUDDY_FS_VFS_H
@@ -45,7 +47,7 @@
 /* ---- limits (rule 5: small, bounded, static) ---- */
 #define VFS_MAX_MOUNTS     4u
 #define VFS_MAX_OPEN       6u
-#define VFS_NAME_MAX      13u   /* 8.3 name + NUL */
+#define VFS_NAME_MAX      256u  /* VFAT long name (<=255) + NUL */
 #define VFS_PREFIX_MAX     8u   /* mount prefix, e.g. "/" */
 
 /*
@@ -62,6 +64,37 @@
 #define VFS_O_RDONLY 0x01u
 #define VFS_O_WRONLY 0x02u
 #define VFS_O_CREAT  0x04u
+
+#define VFS_O_REPLACE 0x08u
+
+#define VFS_CAP_FILE_READ       (1u << 0)
+#define VFS_CAP_FILE_CREATE     (1u << 1)
+#define VFS_CAP_DIR_LIST_ROOT   (1u << 2)
+#define VFS_CAP_LONG_NAMES      (1u << 3)
+#define VFS_CAP_PERMISSIONS     (1u << 4)
+#define VFS_CAP_EXT4_OVERLAY    (1u << 5)
+/* Phase A: reads/listings descend real subdirectory chains (fat_resolve walks up
+ * to VFS_MAX_DEPTH components). Distinct from VFS_CAP_DIR_LIST_ROOT, which is the
+ * flat-root-only listing; a backend can honestly advertise one without the other. */
+#define VFS_CAP_DIR_TRAVERSE    (1u << 6)
+
+#define VFS_EPERM       -13
+#define VFS_ENOTDIR     -14
+#define VFS_ENOTEMPTY   -15   /* rmdir/unlink of a non-empty directory              */
+
+struct vfs_capabilities {
+    uint32_t flags;
+    uint32_t max_path;
+    uint32_t max_component;
+    uint32_t max_depth;
+};
+
+static inline int vfs_name_eq(const char *a, const char *b) {
+    int i = 0;
+    while(a[i] && b[i]) { if(a[i] != b[i]) return 0; i++; }
+    return a[i] == b[i];
+}
+
 
 /* ---- return codes (0 ok, negative error) ---- */
 #define VFS_OK          0
@@ -90,8 +123,14 @@ struct vfs_mount {
 struct vfs_file {
     int            used;
     int            writing;
+    int            replacing;
+    int            subdir;               /* write handle: commit via fat_create_file_path(g_write_path) */
+    uint32_t       read_cache_offset;
+    uint32_t       read_cache_cluster;
+    int            read_cache_valid;
     struct fat_fs *fs;
-    char           name[VFS_NAME_MAX];   /* resolved in-mount 8.3 name */
+    char           name[VFS_NAME_MAX];   /* resolved in-mount 8.3 name (leaf) */
+    uint32_t       first_cluster;        /* read handle: leaf file's first cluster */
     uint32_t       size;
     uint32_t       offset;
 };
@@ -133,7 +172,7 @@ static inline int vfs_prefix_len(const char *path, const char *prefix)
     }
 }
 
-/* Does `s` contain a '/'? Used to reject subdirectory paths (root only). */
+/* Does `s` contain a '/'? Used by the flat-name write path (root only). */
 static inline int vfs_has_slash(const char *s)
 {
     for (int i = 0; s[i]; i++) {
@@ -142,6 +181,56 @@ static inline int vfs_has_slash(const char *s)
         }
     }
     return 0;
+}
+
+/* Longest absolute path this VFS will resolve, including the leading '/' and NUL.
+ * Matches the syscall staging buffer (SYSCALL_DIRPATH_MAX) so nothing longer can
+ * reach here anyway; bounding it in pure logic keeps the check host-testable. */
+#define VFS_MAX_PATH 512u
+
+/* Hierarchical path limits, stated explicitly so the contract is finite and
+ * host-testable. Depth is the SAME bound the FAT walker enforces (fat_resolve
+ * caps at FAT_MAX_PATH_DEPTH); component length is one 8.3 name + NUL. Single
+ * source of truth: alias the existing constants, do not re-pick the numbers. */
+#define VFS_MAX_DEPTH      FAT_MAX_PATH_DEPTH   /* 8 */
+#define VFS_COMPONENT_MAX  VFS_NAME_MAX         /* 256 = VFAT long name + NUL */
+
+/*
+ * Is `path` a well-formed absolute path this VFS could resolve? Requires a leading
+ * '/', no empty components ("//" or a trailing '/' other than the lone root "/"),
+ * every component within the VFAT long-name length (<= 255 chars), and the whole
+ * thing within VFS_MAX_PATH. Pure syntax only — it does NOT touch a disk or say the
+ * path EXISTS. Returns 1 if bounded/well-formed, 0 otherwise. (Read-side subdir
+ * support: the old code rejected any '/', so this replaces "no slash" with
+ * "well-formed slashes".)
+ */
+static inline int vfs_path_bounded(const char *path)
+{
+    if (!path || path[0] != '/') {
+        return 0;                     /* must be absolute */
+    }
+    int i = 1;                        /* past the leading '/' */
+    int comp = 0;                     /* chars in the current component */
+    for (; path[i]; i++) {
+        if (i >= (int)VFS_MAX_PATH) {
+            return 0;                 /* too long */
+        }
+        if (path[i] == '/') {
+            if (comp == 0) {
+                return 0;             /* empty component ("//") */
+            }
+            comp = 0;
+        } else {
+            if (++comp > (int)(VFS_NAME_MAX - 1u)) {
+                return 0;             /* component longer than a VFAT long name */
+            }
+        }
+    }
+    /* A trailing '/' (comp == 0 with i > 1) is only OK for the bare root "/". */
+    if (comp == 0 && i > 1) {
+        return 0;
+    }
+    return 1;
 }
 
 /* Only two flag combinations are supported: read-only, or create+write-only.
@@ -153,6 +242,13 @@ static inline int vfs_flags_ok(uint32_t flags)
         return 1;
     }
     if (flags == (VFS_O_WRONLY | VFS_O_CREAT)) {
+        return 1;
+    }
+    /* Bounded in-place replacement of an existing regular root file
+     * (fat_replace_file, gated by SCRATCH.TAG). The caller (ai_exec edit/patch)
+     * opens REPLACE against an existing file and falls back to CREAT on ENOENT,
+     * so REPLACE requires the file to exist — CREAT|REPLACE is never sent. */
+    if (flags == (VFS_O_WRONLY | VFS_O_REPLACE)) {
         return 1;
     }
     return 0;
@@ -255,6 +351,49 @@ static inline int vfs_resolve_dir(const struct vfs_mount *mounts, int n,
     return -1;                  /* a file name, or a subdirectory we do not have */
 }
 
+/*
+ * Read-side subdir resolver: pick the longest matching mount prefix and hand back
+ * the in-mount REMAINDER verbatim (no leading '/'), WITHOUT rejecting slashes — the
+ * FAT layer (fat_resolve) walks the components. The remainder is "" for the mount
+ * root itself. Returns the mount index and points *out_rem at the remainder within
+ * `path`, or -1 if no mount matched / the path is empty / malformed. The path must
+ * be well-formed per vfs_path_bounded (the caller checks). Pure — no I/O.
+ *
+ * Distinct from vfs_resolve(), which is the FLAT write path: that one still refuses
+ * any '/' because create-only writes are root-only until Phase B. Two resolvers,
+ * two honest scopes — not one function that means different things by mode.
+ */
+static inline int vfs_resolve_path(const struct vfs_mount *mounts, int n,
+                                   const char *path, const char **out_rem)
+{
+    if (!path || path[0] == '\0') {
+        return -1;
+    }
+    int best = -1, best_len = -1;
+    const char *best_rem = 0;
+    for (int i = 0; i < n; i++) {
+        if (!mounts[i].used) {
+            continue;
+        }
+        int pl = vfs_prefix_len(path, mounts[i].prefix);
+        if (pl > best_len) {
+            best_len = pl;
+            best     = i;
+            best_rem = path + pl;
+        }
+    }
+    if (best < 0) {
+        return -1;
+    }
+    /* A trailing '/' left by the prefix (mount "/" on path "/DOCS/") is fine; a
+     * leading one in the remainder is not — the prefix should have consumed it.
+     * mount prefixes here are "/", so the remainder never starts with '/'. */
+    if (out_rem) {
+        *out_rem = best_rem;
+    }
+    return best;
+}
+
 /* First free slot in an open-handle table, or -1 if full. */
 static inline int vfs_fd_alloc(const struct vfs_file *files, int n){
     for (int i = 0; i < n; i++) {
@@ -317,7 +456,40 @@ int vfs_seek(int fd, uint32_t offset);
  * The callback runs with the VFS lock HELD, so it must not call back into the VFS.
  * The one caller (sys_dir_list) only appends to a caller-owned staging buffer.
  */
+int vfs_get_capabilities(const char *path, struct vfs_capabilities *out);
 int vfs_list(const char *path,
-             void (*cb)(void *ctx, const char *name, uint32_t size), void *ctx);
+             void (*cb)(void *ctx, const char *name, uint32_t size, int is_dir),
+             void *ctx);
+
+/*
+ * Phase B: create the directory `path` (absolute, e.g. "/WORK" or "/DOCS/SUB").
+ * The parent must already exist and resolve to a directory; the leaf is the new
+ * subdirectory. Backed by fat_mkdir_path (one journalled cluster carrying "."/"..",
+ * gated by SCRATCH.TAG — same crash-safety as a file create). Returns VFS_OK, or:
+ * VFS_EINVAL (malformed path / no mount / not 8.3), VFS_EEXIST (name taken),
+ * VFS_ENOSPC (no free cluster, or the parent directory is full — see fat.h's
+ * no-directory-growth ceiling), VFS_EPERM (writes not authorized: no SCRATCH.TAG),
+ * VFS_ENOTDIR (parent is a file), VFS_EIO. Serialised by g_vfs_lock like every
+ * other write path. */
+int vfs_mkdir(const char *path);
+
+/* Phase 1: delete / rename at a path. Both are gated by SCRATCH.TAG and refuse the
+ * three protected system ELFs (KERNEL/INIT/AI_SVC) exactly like vfs_open writes.
+ *
+ * vfs_unlink permanently removes a file or an EMPTY directory. Returns VFS_OK;
+ * VFS_ENOENT (no such leaf); VFS_ENOTEMPTY (directory not empty); VFS_EPERM
+ * (protected file or no SCRATCH.TAG); VFS_EFBIG (chain exceeds the bounded erase
+ * path); VFS_EINVAL (malformed / root); VFS_EIO.
+ *
+ * vfs_rename moves/renames old_path -> new_path with no data copy. Returns VFS_OK;
+ * VFS_ENOENT (src missing); VFS_EEXIST (dst taken); VFS_ENOSPC; VFS_EPERM;
+ * VFS_EINVAL; VFS_EIO. Serialised by g_vfs_lock like every other write path. */
+int vfs_unlink(const char *path);
+int vfs_rename(const char *old_path, const char *new_path);
+
+/* Report-only: total and free bytes of the first mounted volume. Returns 0 and
+ * fills the two out-params, or VFS_ENOTSUP if nothing is mounted, or a negative
+ * fat error if the FAT read failed. */
+int vfs_statfs(uint64_t *out_total, uint64_t *out_free);
 
 #endif /* BUDDY_FS_VFS_H */

@@ -4,5 +4,6 @@
 #include <stdint.h>
 
 void mouse_init(void);
+void mouse_poll_absolute(void);
 
 #endif

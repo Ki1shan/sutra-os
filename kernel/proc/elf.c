@@ -49,15 +49,55 @@ uint64_t elf_load(struct process *p, const char *path)
         }
 
         if (phdr.p_type == PT_LOAD) {
+            /* Validate the segment geometry before any page-round arithmetic:
+             * p_vaddr+p_memsz is used (rounded up by 0xFFF) in elf_bss_split and the
+             * copy bounds, so a malformed p_memsz/p_filesz could wrap the 64-bit add
+             * or author a kernel-half mapping. Reject rather than trust the image. */
+            #define ELF_USER_VA_END 0x0000800000000000ULL
+            if (phdr.p_filesz > phdr.p_memsz ||
+                phdr.p_vaddr >= ELF_USER_VA_END ||
+                phdr.p_memsz > ELF_USER_VA_END ||
+                phdr.p_vaddr + phdr.p_memsz > ELF_USER_VA_END ||   /* no wrap/escape */
+                phdr.p_vaddr + phdr.p_memsz < phdr.p_vaddr) {
+                extern void serial_write(const char*);
+                serial_write("ELF LOAD FAIL: malformed PT_LOAD geometry\n");
+                vfs_close(fd);
+                return 0;
+            }
+            #undef ELF_USER_VA_END
             uint64_t start_page = phdr.p_vaddr & ~0xFFFULL;
-            uint64_t end_page = (phdr.p_vaddr + phdr.p_memsz + 0xFFFULL) & ~0xFFFULL;
             uint64_t flags = VMM_USER | VMM_PRESENT;
             if (phdr.p_flags & PF_W) flags |= VMM_WRITE;
             if (!(phdr.p_flags & PF_X)) flags |= VMM_NX;
 
-            for (uint64_t page = start_page; page < end_page; page += 4096) {
-                // To avoid mapping twice, we check if already mapped? We assume the ELF is well-formed and PT_LOADs don't overlap wildly
-                // We'll just map blindly. This could leak memory if they overlap, but simple ELF loaders ignore that.
+            /*
+             * v0.8 desktop: demand-page the pure-BSS tail (elf_bss_split). Pages
+             * holding file data are committed + copied here; the zero-fill BSS
+             * remainder of a writable segment is recorded as the process's demand
+             * window so vmm_service_page_fault backs it on first touch — the AI
+             * service's ~591MB .bss no longer OOMs the loader.
+             */
+            uint64_t commit_end, seg_demand_lo, seg_demand_hi;
+            elf_bss_split(phdr.p_vaddr, phdr.p_filesz, phdr.p_memsz,
+                          (flags & VMM_WRITE) != 0,
+                          &commit_end, &seg_demand_lo, &seg_demand_hi);
+            if (seg_demand_hi != 0) {
+                /* Widen the process's single demand window to cover this tail. */
+                if (p->demand_hi == 0 || seg_demand_lo < p->demand_lo) p->demand_lo = seg_demand_lo;
+                if (seg_demand_hi > p->demand_hi) p->demand_hi = seg_demand_hi;
+            }
+
+            for (uint64_t page = start_page; page < commit_end; page += 4096) {
+                /* Skip a page a prior (overlapping) PT_LOAD already committed: the
+                 * old code mapped blindly, so a second segment sharing a page
+                 * overwrote the first PTE and leaked its frame. Well-formed ELFs
+                 * never overlap; this just makes a malformed one fail safe (no leak)
+                 * rather than silently losing a frame. ponytail: skips this segment's
+                 * data for the shared page too — fine, since non-overlapping is the
+                 * only case our own images hit. */
+                extern uint64_t vmm_translate(uint64_t *, uint64_t);
+                if (vmm_translate(pml4, page) != VMM_NOT_MAPPED) continue;
+
                 uint64_t frame_phys = (uint64_t)(uintptr_t)physical_page_alloc();
                 if (frame_phys == 0) {
                     extern void serial_write(const char*);

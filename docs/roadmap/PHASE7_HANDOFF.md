@@ -155,9 +155,10 @@ so a stale or cached listing fails the gate.
 OS names no build system, no package manager and no language anywhere: the gate
 writes those values into the manifest before boot, and the OS reports them back as
 `declared_*`, omits the key it was never given, and ignores the key it does not
-understand. `build.invoke` and `test.run` are published as interface-only rows —
-the shape a build/test tool will have, refusing honestly until there is a compiler
-in the OS to run.
+understand. `build.invoke` and `test.run` now provide a narrow typed runner:
+they accept only a literal selector, read a root-level `build=`/`test=` ELF
+path, then use the existing capability-checked spawn/wait ABI. They do not add a
+shell, arguments, or output capture, and still do not provide an in-OS compiler.
 
 **§5 — Browser/web as a system capability, not a UI.** `web.search`, `web.fetch`
 and `web.read` are ordinary registry rows reached through the same AST → capability
@@ -492,25 +493,26 @@ Two independent checks, because the older one does not cover the new path:
 
 ### 6.6 The AI service gate, in its own words
 
-`build/gate_v0.8_ai_service_test.log`, the widest single piece of evidence in the
-phase. 54 frames from the guest, 33 to it. What it establishes, each line of it from a
-real boot: 21 tools published by the OS with per-tool capabilities matched against an
-independent restatement; **all six illegal frames refused** with the real reason
+The current `v0.8_ai_service_test.py` run is the widest single piece of evidence in
+the phase. 83 frames from the guest, 49 to it. What it establishes, each line of it
+from a real boot: 34 tools published by the OS with per-tool capabilities matched
+against an independent restatement; **all six illegal frames refused** with the real reason
 (`crc`, `nonascii`, `opcode`, `argc`, `argtype`, `kind`) and no side effect; `KEEP.TXT`
 read byte-exact including a non-ASCII byte reported as such rather than silently
 dropped; `AIOUT.TXT` written, verified by re-read, and a second write refused
 `AI_E_EXISTS` (`err=6`); all 9 interface-only tools called **well-formed** — argument
 types taken from the argspec the OS itself published, so the handler answered, not the
-validator — each returning a real `AI_E_NOT_IMPLEMENTED` and empty output; 26 live
-results all satisfying the contract their own registry row declares, 0 violations; a
-real 11-entry FAT16 root listing that includes the file written earlier in that same
-session; project facts read only from the manifest the project wrote; 21 real kernel
-events drained from the Phase 6 ring; a real framebuffer verdict at 1280×720; a child
-spawned and its real exit status 42 read back; and the child's caps read back through
-`SYS_PROC_STAT` as exactly `CAP_BASELINE` (57) while the service's own are its policy
-row (255). After the VM is gone, `mtools` — outside QEMU entirely — confirms
-`AIOUT.TXT` holds exactly what the tool said it wrote, and `EVIL.TXT`, which one
-rejected frame tried to create, is absent.
+validator — each returning a real `AI_E_NOT_IMPLEMENTED` and empty output; 42 live results all satisfying the contract
+their own registry row declares, 0 violations; a real 14-entry FAT16 root listing
+that includes the files written before and during the session; verified edit,
+patch, rollback, artifact inspection, diff preview, two parsed compiler
+diagnostics, and manifest-declared build/test/static/format/debug helper runs;
+project facts read only from the manifest the project wrote; real kernel events
+drained from the Phase 6 ring; a real framebuffer verdict at 1280×720; children
+spawned and their real exit status 42 read back; and the child's caps read back
+through `SYS_PROC_STAT` as exactly `CAP_BASELINE` (57) while the service's own are
+its policy row (255). After the VM is gone, `mtools` — outside QEMU entirely —
+confirms `AIOUT.TXT` holds exactly the verified rollback result.
 
 The log's own last line is the one that matters most: `Not claimed: no model ran. The
 host end here is a labelled test driver.`
@@ -556,9 +558,14 @@ alongside a TCP stack.
 `web.read` are shape-only rows: they prove the *path* a web capability will take
 through AST → capability → policy → handler, and nothing about fetching anything.
 
-**5. `build.invoke` and `test.run` are interface-only for the same reason** — there is
-no compiler and no test runner inside the OS to invoke. The registry publishes their
-shape and they refuse honestly. Phase 7 deliberately did not add a toolchain.
+**5. The typed development runners are deliberately not a shell or compiler.**
+`build.invoke`, `test.run`, `static.check`, `format.run`, and `debug.run` execute
+only manifest-declared root-level ELF files through `process.spawn` and
+`process.wait`, returning the real exit status. `build.log`,
+`diagnostics.capture`, and `diagnostics.parse` operate on bounded,
+manifest-declared artifacts. There is no shell, arbitrary argument passing,
+PATH lookup, environment mutation, redirection, pipelines, or in-guest
+compiler. This is the completed Phase 4 boundary, not an interface-only claim.
 
 **6. One code path is written and read but never executed by any test: "there is no
 `/SUTRA.PRJ` at all".** `prj_begin()` returns `AI_E_NOENT` with the wording *"no
@@ -717,8 +724,6 @@ sh build/run_gates.sh v0.8_ai_service_test v0.8_ai_bridge_test v0.8_ai_test \
      fat_read_test fat_write_test ata_pio_test net_test keyboard_qmp_test
 sh build/smp_flake.sh 12                      # expect 12/12
 ```
-
-
 
 
 

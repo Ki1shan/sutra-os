@@ -40,8 +40,8 @@ struct interrupt_frame {
 /* The single ring shared between the IRQ1 producer and the poll consumer. */
 static struct kbd_ring g_kbd_ring;
 
-/* Current shift-held state, owned exclusively by the (serialized) IRQ handler. */
-static int g_shift_held;
+/* Current modifiers state, owned exclusively by the (serialized) IRQ handler. */
+static uint32_t g_modifiers;
 
 /*
  * IRQ1 handler. Runs behind a DPL-0 interrupt gate (IF=0), so it is atomic with
@@ -57,29 +57,47 @@ static void keyboard_isr(struct interrupt_frame *frame)
 
     uint8_t scancode = inb(PS2_DATA_PORT);
 
-    g_shift_held = keyboard_update_shift(g_shift_held, scancode);
+    g_modifiers = keyboard_update_shift(g_modifiers, scancode);
 
     if (!(scancode & 0x80)) { /* make code (a key press, not a release) */
-        char c = keyboard_decode_scancode(scancode, g_shift_held);
+        char c = keyboard_decode_scancode(scancode, g_modifiers);
         if (c) {
             kbd_ring_push(&g_kbd_ring, c); /* full ring drops the newest byte */
-            extern void push_gui_event(uint32_t type, uint32_t d1, uint32_t d2, uint32_t d3);
-            push_gui_event(2, scancode, (uint32_t)c, 0);
         }
+        extern void push_gui_event(uint32_t type, uint32_t d1, uint32_t d2, uint32_t d3);
+        push_gui_event(2, scancode, (uint32_t)c, g_modifiers);
     } else {
         extern void push_gui_event(uint32_t type, uint32_t d1, uint32_t d2, uint32_t d3);
-        push_gui_event(2, scancode, 0, 0); // Release event
+        push_gui_event(2, scancode, 0, g_modifiers); // Release event
     }
 
+    /* EOI both controllers. After SMP bring-up (ioapic_init + pic_disable) IRQ1
+     * is delivered as LAPIC vector 33 and MUST be acknowledged via the LAPIC EOI
+     * register: without it the LAPIC in-service bit for vector 33 stays set, the
+     * processor priority is stuck at class 2, and vector 32 (the LAPIC timer,
+     * same class) is never delivered again on the BSP — so the BSP alone never
+     * preempts (IRQ1 routes only to APIC ID 0). lapic_eoi() is a no-op in pure
+     * PIC boot (LAPIC MMIO unmapped) and pic_send_eoi(1) is harmless against a
+     * disabled PIC, so this is correct in PIC, APIC, and the transitional mode. */
     extern void lapic_eoi(void);
+    extern void pic_send_eoi(int);
     lapic_eoi();
+    pic_send_eoi(1);
 }
 
 void keyboard_init(void)
 {
     idt_install_irq_handler(KBD_IRQ, (void *)keyboard_isr);
     extern void ioapic_route_irq(uint8_t irq, uint8_t vector);
+    extern int ioapic_active(void);
     ioapic_route_irq(1, 33);
+    /* Enable IRQ1 on exactly ONE controller. In APIC mode (ioapic_init done,
+     * PIC disabled) the IOAPIC route above delivers it; unmasking the PIC line
+     * too would make the 8259 deliver the same edge a second time — every key
+     * would decode twice. Only unmask the PIC in pure-PIC boot (no IOAPIC),
+     * where ioapic_route_irq() was a no-op. Mirrors mouse_init. */
+    if (!ioapic_active())
+        pic_unmask_irq(1);
 }
 
 int keyboard_poll_char(void)

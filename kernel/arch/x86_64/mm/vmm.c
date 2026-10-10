@@ -101,6 +101,7 @@ static int cpu_supports_nx(void)
     return (edx >> 20) & 1U;
 }
 
+int g_nx_enabled = 0;
 void vmm_enable_nx(void)
 {
     if (!cpu_supports_nx()) {
@@ -114,6 +115,7 @@ void vmm_enable_nx(void)
     serial_write_hex64(efer);
     if (efer & IA32_EFER_NXE) {
         serial_write(" (NXE already set)\n");
+        g_nx_enabled = 1;
         return;
     }
 
@@ -121,9 +123,12 @@ void vmm_enable_nx(void)
     uint64_t after = read_msr(IA32_EFER_MSR);
     serial_write(", after = ");
     serial_write_hex64(after);
-    serial_write((after & IA32_EFER_NXE)
-                 ? " (NXE enabled — PTE bit 63 is now live)\n"
-                 : " (FAILED to set NXE)\n");
+    if (after & IA32_EFER_NXE) {
+        serial_write(" (NXE enabled — PTE bit 63 is now live)\n");
+        g_nx_enabled = 1;
+    } else {
+        serial_write(" (FAILED to set NXE)\n");
+    }
 }
 
 /*
@@ -226,6 +231,13 @@ void vmm_destroy_address_space(uint64_t pml4_phys)
                             uint64_t *pt = table_virt(pd[k]);
                             for (int m = 0; m < 512; m++) {
                                 if (pt[m] & VMM_PRESENT) {
+                                    /* A VMM_SHARED leaf (SHM region / mapped
+                                     * framebuffer) is not owned here: free only the
+                                     * page table that referenced it, never the frame
+                                     * itself — freeing it would double-free a frame
+                                     * another address space still maps, or hand
+                                     * device MMIO to the PMM. */
+                                    if (pt[m] & VMM_SHARED) continue;
                                     physical_page_free((void *)(uintptr_t)vmm_entry_phys(pt[m]));
                                 }
                             }
@@ -331,6 +343,7 @@ int vmm_map(uint64_t *pml4_virt, uint64_t virt, uint64_t phys, uint64_t flags)
     uint64_t *pt = next_table(pd, vmm_pd_index(virt), 1, inter);
     if (pt == NULL) { spin_unlock_irqrestore(&vmm_lock, lock_flags); return 0; }
 
+    if (!g_nx_enabled) flags &= ~VMM_NX;
     pt[vmm_pt_index(virt)] = vmm_make_entry(phys, flags | VMM_PRESENT);
     invlpg(virt);
     spin_unlock_irqrestore(&vmm_lock, lock_flags);
@@ -436,6 +449,40 @@ static uint64_t leaf_entry(uint64_t *pml4_virt, uint64_t va)
  * per-access fault trapping instead — deferred with the rest of the reentrant
  * syscall path.
  */
+/*
+ * v0.8 desktop: back a single demand-paged BSS page NOW if `page` is inside the
+ * current process's [demand_lo, demand_hi) window. Returns 1 if the page is (now)
+ * mapped, 0 otherwise. Shared by the page-fault path (a real touch) AND the
+ * uaccess range check (copy_to/from_user validates the page tables before touching
+ * a byte and cannot fault, so an untouched demand page would spuriously EFAULT
+ * unless we pre-fault it here). Idempotent: a page already present is left alone.
+ */
+static int vmm_demand_fill_current(uint64_t page)
+{
+    struct cpu_local *cl = get_cpu_local();
+    struct thread *t = cl ? cl->current : NULL;
+    struct process *proc = t ? t->owner : NULL;
+    if (!proc || proc->demand_hi == 0 ||
+        page < proc->demand_lo || page >= proc->demand_hi) {
+        return 0;
+    }
+    if (vmm_leaf_ok(leaf_entry(vmm_get_active_pml4_virt(), page), VMM_PRESENT)) {
+        return 1;
+    }
+    void *frame = physical_page_alloc();
+    if (frame == NULL) {
+        return 0;
+    }
+    uint64_t phys = (uint64_t)(uintptr_t)frame;
+    zero_frame((uint64_t *)pmm_phys_to_virt(phys));
+    if (!vmm_map(vmm_get_active_pml4_virt(), page, phys,
+                 VMM_PRESENT | VMM_USER | VMM_WRITE | VMM_NX)) {
+        physical_page_free(frame);
+        return 0;
+    }
+    return 1;
+}
+
 static int range_all_leaves_ok(uint64_t va, uint64_t len, uint64_t required)
 {
     uint64_t first, last;
@@ -448,7 +495,12 @@ static int range_all_leaves_ok(uint64_t va, uint64_t len, uint64_t required)
         /* leaf_entry() yields 0 for an absent/huge page, which satisfies no
          * non-zero mask. */
         if (!vmm_leaf_ok(leaf_entry(vmm_get_active_pml4_virt(), page), required)) {
-            return 0;
+            /* An untouched demand-paged BSS page is not PRESENT yet; back it now
+             * (it satisfies USER|WRITE, so re-checking passes) before failing. */
+            if (!vmm_demand_fill_current(page) ||
+                !vmm_leaf_ok(leaf_entry(vmm_get_active_pml4_virt(), page), required)) {
+                return 0;
+            }
         }
         if (page == last) {
             break;
@@ -477,6 +529,36 @@ int vmm_service_page_fault(uint64_t fault_addr, uint64_t error_code)
     (void)error_code;
 
     uint64_t page = fault_addr & ~0xFFFULL;
+
+    /*
+     * v0.8 desktop: demand-paged BSS. If the fault lands in the current process's
+     * [demand_lo, demand_hi) window (recorded by elf_load for a writable segment's
+     * pure-BSS tail), back it now with a zeroed user page. This is what lets the AI
+     * service's ~591MB .bss load without OOM: frames are committed only as the
+     * model actually touches them. A user demand page must be VMM_USER|VMM_WRITE
+     * (the segment was PF_W); NX matches BSS never being executed.
+     */
+    {
+        struct cpu_local *cl = get_cpu_local();
+        struct thread *t = cl ? cl->current : NULL;
+        struct process *proc = t ? t->owner : NULL;
+        if (proc && proc->demand_hi != 0 &&
+            page >= proc->demand_lo && page < proc->demand_hi) {
+            void *frame = physical_page_alloc();
+            if (frame == NULL) {
+                return 0; /* out of RAM — let the fault be reported, not silently lost */
+            }
+            uint64_t phys = (uint64_t)(uintptr_t)frame;
+            zero_frame((uint64_t *)pmm_phys_to_virt(phys));
+            if (!vmm_map(vmm_get_active_pml4_virt(), page, phys,
+                         VMM_PRESENT | VMM_USER | VMM_WRITE | VMM_NX)) {
+                physical_page_free(frame);
+                return 0;
+            }
+            return 1;
+        }
+    }
+
     if (g_expected_fault_page == 0 || page != g_expected_fault_page) {
         return 0; /* not an address we know how to satisfy — stay fatal */
     }

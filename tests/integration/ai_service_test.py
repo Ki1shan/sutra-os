@@ -18,7 +18,7 @@ Specifically:
     machine) the tool that independently confirms the change. The host learns the
     OS's abilities from the OS, not from a hand-written list on this side, and every
     real result below is then measured against that published contract;
-  * six malformed / illegal frames are REJECTED with the real reason (bad CRC,
+  * seven malformed / illegal frames are REJECTED with the real reason (bad CRC,
     unknown opcode, wrong argument count, wrong argument type, non-printable
     payload, and a non-ACTION kind) and none of them executes anything;
   * real tools run and report real outcomes: fs.exists yes/no, fs.read returning
@@ -165,7 +165,8 @@ EXPECT_ARGSPEC = {
     'project.detect': '-',   'project.deps': '-',     'process.terminate': 'u64',
 }
 
-# The RESULT CONTRACT each tool must publish (6th TOOLS argument, ai_contract_word()):
+# The RESULT CONTRACT each tool must publish (6th TOOLS argument, ai_contract_word());
+# the 7th argument carries packed mutation/resource policy:
 # what its output looks like, which tool independently confirms a change it makes, and
 # which failures are real for it. Only the entries the model's behaviour depends on are
 # pinned by name; the general invariants every row must satisfy are checked separately
@@ -196,6 +197,10 @@ KEEP_DATA    = b'pre-existing file the G-E writer must not clobber\n'
 CHILD_EXIT   = 42
 AI_OUT_PATH  = '/AIOUT.TXT'
 AI_OUT_TEXT  = 'SUTRA AI wrote this through the tool registry.'
+# 250 printable bytes: past READ_TEXT_MAX (200), so reading it back needs two windows.
+# Written at runtime (one <=255B fs.write) so no fixture/WS_MUST_LIST change is needed.
+PAGE_PATH    = '/PAGE.TXT'
+PAGE_DATA    = bytes((0x20 + (i % 0x5F)) for i in range(250))  # 0x20..0x7E, all printable
 
 # workspace.list must find these, and each is known for an INDEPENDENT reason: the
 # fixture generator copies SCRATCH.TAG / KEEP.TXT / CHILD.ELF, main() copies
@@ -441,8 +446,9 @@ class Session:
             self.problems.append('%s: %s returned %s, which it does not declare '
                                  '(declares %s)'
                                  % (label, name, E_NAME.get(err, err), errs_of(t['errs'])))
-        if any(not 0x20 <= ord(c) <= 0x7E for c in out):
-            self.problems.append('%s: output is not printable ASCII: %r' % (label, out))
+        if any(not (0x20 <= ord(c) <= 0x7E or ord(c) in (0x09, 0x0A)) for c in out):
+            self.problems.append('%s: output has a byte outside printable ASCII+\\t\\n: %r'
+                                 % (label, out))
         if t['out'] == OUT_NONE and out:
             self.problems.append('%s: %s declares no output but returned %r'
                                  % (label, name, out))
@@ -468,13 +474,14 @@ def handshake(br, problems):
         if t['kind'] != K_TOOLS:
             problems.append('tool frame %d was kind=%d, expected TOOLS' % (i, t['kind']))
             break
-        if len(t['args']) != 6:
+        if len(t['args']) != 7:
             problems.append('TOOLS args are %r' % (t['args'],))
             break
         cw = t['args'][5]
         tools[t['args'][0]] = {'opcode': t['opcode'], 'impl': t['args'][1],
                                'caps': t['args'][2], 'summary': t['args'][3],
                                'argspec': t['args'][4],
+                               'policy': t['args'][6],
                                'out': (cw >> CW_OUT_SHIFT) & CW_OUT_MASK,
                                'verify': (cw >> CW_VERIFY_SHIFT) & CW_VERIFY_MASK,
                                'errs': (cw >> CW_ERR_SHIFT) & CW_ERR_MASK}
@@ -575,13 +582,29 @@ def check_published_contracts(tools, problems):
                                errs_of(t['errs'])))
 
 
-def expected_fs_read(data):
-    """Recompute ai_h_fs_read's contract here: printable ASCII passes through, every
-    other byte becomes '.', and the real count of substitutions is appended."""
-    text = ''.join(chr(c) if 0x20 <= c <= 0x7E else '.' for c in data)
-    subst = sum(1 for c in data if not 0x20 <= c <= 0x7E)
+def expected_fs_read(data, offset=0):
+    """Recompute ai_h_fs_read's windowed contract: from OFFSET, emit up to
+    READ_TEXT_MAX bytes (printable ASCII + \\t/\\n pass through, every other byte
+    becomes '.'), then the machine-readable '[bytes OFF..END of TOTAL]' note
+    (END==TOTAL means fully read) with the real substitution count. Advancing
+    OFFSET until END==TOTAL is how a caller pages a file past one window."""
+    READ_TEXT_MAX = 200
+    total = len(data)
+    off = min(offset, total)
+    window = min(total - off, READ_TEXT_MAX)
+    end = off + window
+    chunk = data[off:end]
+    ok = lambda c: 0x20 <= c <= 0x7E or c in (0x09, 0x0A)
+    text = ''.join(chr(c) if ok(c) else '.' for c in chunk)
+    subst = sum(1 for c in chunk if not ok(c))
+    if total == 0:
+        text += "(empty file)"
+    elif window == 0:
+        text += "(no bytes at that offset)"
+    text += " [bytes %d..%d of %d" % (off, end, total)
     if subst:
-        text += " [%d non-ascii byte(s) shown as '.']" % subst
+        text += ", %d non-ascii as '.'" % subst
+    text += "]"
     return text
 
 def drive(br, tools):
@@ -606,13 +629,19 @@ def drive(br, tools):
     s.call('fs.exists /KEEP.TXT', OP_FS_EXISTS, [a_path('/KEEP.TXT')], want_out='yes')
     s.call('fs.exists /NOPE.TXT', OP_FS_EXISTS, [a_path('/NOPE.TXT')], want_out='no')
     s.call('fs.exists /EVIL.TXT', OP_FS_EXISTS, [a_path('/EVIL.TXT')], want_out='no')
-    s.call('fs.read /KEEP.TXT', OP_FS_READ, [a_path('/KEEP.TXT'), a_u64(64)],
-           want_out=expected_fs_read(KEEP_DATA))
+    # offset 0: the whole 49-byte file in one window. KEEP_DATA ends in '\n', so this
+    # also proves a real newline survives handler -> ai_encode -> the wire (item 1a/1c).
+    s.call('fs.read /KEEP.TXT @0', OP_FS_READ, [a_path('/KEEP.TXT'), a_u64(0)],
+           want_out=expected_fs_read(KEEP_DATA, 0))
+    # offset past EOF: honest '(no bytes at that offset) [bytes 49..49 of 49]'.
+    s.call('fs.read /KEEP.TXT @64', OP_FS_READ, [a_path('/KEEP.TXT'), a_u64(64)],
+           want_out=expected_fs_read(KEEP_DATA, 64))
 
     s.call('fs.write /AIOUT.TXT', OP_FS_WRITE, [a_path(AI_OUT_PATH), a_str(AI_OUT_TEXT)],
-           want_out='wrote %d bytes, verified by re-read' % len(AI_OUT_TEXT))
-    s.call('fs.read /AIOUT.TXT back', OP_FS_READ, [a_path(AI_OUT_PATH), a_u64(200)],
-           want_out=AI_OUT_TEXT)
+           want_prefix='wrote %d bytes, verified by re-read after_hash=0x'
+           % len(AI_OUT_TEXT))
+    s.call('fs.read /AIOUT.TXT back', OP_FS_READ, [a_path(AI_OUT_PATH), a_u64(0)],
+           want_out=expected_fs_read(AI_OUT_TEXT.encode('ascii'), 0))
     # FAT16 here is create-only (kernel/fs/vfs.c): a second write is a real refusal.
     s.call('fs.write /AIOUT.TXT again', OP_FS_WRITE,
            [a_path(AI_OUT_PATH), a_str('overwrite attempt')], want_err=E_EXISTS)
@@ -647,6 +676,27 @@ def drive(br, tools):
         if '[+' not in ws['out'] and len(names) != total:
             s.problems.append('workspace.list said entries=%d but listed %d name(s) with '
                               'no truncation note: %r' % (total, len(names), ws['out']))
+
+    # ---- fs.read paging: a >200B file read back whole across two windows ----------
+    # Written here (after workspace.list, so no WS_MUST_LIST change) with one 250-byte
+    # fs.write, then read in two windows. The '[bytes OFF..END of TOTAL]' notes must
+    # advance 0..200 then 200..250 (END==TOTAL = done), and the two windows must
+    # reassemble byte-for-byte into what was written. This is the item-1c proof.
+    s.call('fs.write %s (250B)' % PAGE_PATH, OP_FS_WRITE,
+           [a_path(PAGE_PATH), a_str(PAGE_DATA.decode('ascii'))],
+           want_prefix='wrote %d bytes, verified by re-read after_hash=0x' % len(PAGE_DATA))
+    w0 = s.call('fs.read %s @0' % PAGE_PATH, OP_FS_READ, [a_path(PAGE_PATH), a_u64(0)],
+                want_out=expected_fs_read(PAGE_DATA, 0))
+    w1 = s.call('fs.read %s @200' % PAGE_PATH, OP_FS_READ, [a_path(PAGE_PATH), a_u64(200)],
+                want_out=expected_fs_read(PAGE_DATA, 200))
+    if w0 and w1:
+        strip = lambda o: o[:o.rindex(' [bytes ')]   # drop the paging note, keep the bytes
+        reassembled = (strip(w0['out']) + strip(w1['out'])).encode('ascii', 'replace')
+        notes['paging_reassembled'] = (reassembled == PAGE_DATA)
+        if reassembled != PAGE_DATA:
+            s.problems.append('fs.read paging did not reassemble %s: got %d bytes, want %d'
+                              % (PAGE_PATH, len(reassembled), len(PAGE_DATA)))
+
     # ---- every interface-only tool, refused for real (step 9) --------------------
     # Each call here is WELL FORMED: the argument types come from the argspec the OS
     # itself published, and the caps these rows declare are caps the service really
@@ -1021,6 +1071,13 @@ def main():
                         'pre-existing file' % (keep, KEEP_DATA))
     if mtools_read(FAT_IMG, 'EVIL.TXT') is not None:
         problems.append('EVIL.TXT exists — a REJECTED frame executed anyway')
+    # The >200B paging fixture, read off the image after the VM is gone: proves the two
+    # windows fs.read paged back are the real on-disk bytes, not something the guest made up.
+    page = mtools_read(FAT_IMG, 'PAGE.TXT')
+    if page != PAGE_DATA:
+        problems.append('PAGE.TXT on disk is %r (%s bytes), fs.write reported writing %d '
+                        'bytes — the paged read did not reflect the real file'
+                        % (page, len(page) if page is not None else None, len(PAGE_DATA)))
 
     print()
     if problems:

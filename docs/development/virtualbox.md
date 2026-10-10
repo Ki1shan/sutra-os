@@ -1,36 +1,110 @@
-# VirtualBox Acceptance Testing
+# VirtualBox Acceptance and Public ISO Setup
 
-## Status
-Documented and scriptable (`scripts/run.sh --target vbox` automates VM
-creation below), but **not yet actually run** — no VirtualBox in the
-environment that wrote this. See `v0.1-implementation-status.md`.
+VirtualBox is a supported VM target for the virtualization preview. The
+validated production profile uses a 64-bit `Other` guest, BIOS or UEFI firmware,
+2048 MiB of RAM, one virtual CPU, an IDE-attached ISO and 1536 MiB model disk,
+and a PCnet (`Am79C970A`) NAT
+adapter. The guest's network driver is selected from PCI discovery; do not
+substitute an RTL8139 adapter in VirtualBox.
 
-## VM configuration (v0.1)
-- Type/version: Other/Unknown, 64-bit.
-- Firmware: BIOS (not EFI) — matches the v0.1 BIOS-first decision (ADR-0001).
-- Boot medium: `build/buddy-os.iso` attached as a virtual optical drive.
-- Serial port: COM1 enabled, mode "Raw File" or "Host Pipe", so serial
-  output can be captured and diffed against the QEMU run.
-- No networking, no additional storage — nothing beyond what boot + console
-  output needs.
+## Automated setup
 
-## Procedure
-1. Build the ISO (`make iso`).
-2. Attach it to the VM's virtual optical drive (or recreate the VM's storage
-   config via `VBoxManage` script — see `scripts/run.sh --target vbox`).
-3. Start the VM.
-4. Confirm on-screen output shows:
-   ```
-   BUDDY KERNEL v0.1
-   Boot successful.
-   ```
-5. Confirm the captured serial log shows the equivalent message.
-6. Confirm the VM does not reboot/triple-fault — it should sit halted.
-7. Shut down the VM (`VBoxManage controlvm <name> poweroff`).
+Build the artifact first:
 
-## Relationship to QEMU testing
-VirtualBox is the acceptance gate, not the debug environment. Diagnosing a
-failure that reproduces in VirtualBox should first be attempted by
-reproducing it in QEMU (faster iteration, GDB available); `VBoxManage
-debugvm` is the fallback only for failures specific to VirtualBox's
-emulation. See ADR-0003.
+```sh
+make test
+make iso build/disk.img
+scripts/run.sh --target vbox
+```
+
+The model launcher creates or reuses a per-firmware VM, configures COM1 to
+`build/sutra-os-model-{bios,uefi}-serial.log`, attaches the ISO and model disk,
+and starts the machine headlessly. It checks the target compiler, NASM, mtools,
+and `VBoxManage` before building. On Windows hosts, use `VBoxManage.exe` on
+`PATH`.
+
+```sh
+scripts/run_model.sh vbox-bios --check
+scripts/run_model.sh vbox-bios --prepare-only
+scripts/run_model.sh vbox-bios
+python3 tests/integration/production_inference_acceptance_test.py --target virtualbox-bios
+```
+Repeat with `vbox-uefi`/`virtualbox-uefi`; firmware results are independent.
+Missing prerequisites are reported as `UNAVAILABLE`, not as failed inference.
+
+The production inference acceptance script performs the VirtualBox launch and
+COM1 serial/package check only. Native generated-token acceptance requires the
+QEMU COM2 socket transport; VirtualBox's configured COM1 file is intentionally
+not treated as a native request channel. Consequently a VirtualBox run that
+boots correctly reports native streaming as `UNAVAILABLE`, never as a pass.
+
+For a manual VM, use:
+
+| Setting | Value |
+| --- | --- |
+| Type/version | Other / Other 64-bit |
+| Firmware | BIOS or EFI |
+| Memory/CPU | 2048 MiB / 1 CPU |
+| Optical drive | `build/buddy-os.iso` |
+| Runtime disk | `build/disk.img` converted to VDI |
+| Serial | COM1, `0x3F8`, IRQ 4, file output |
+| Network | PCnet-FAST III (`Am79C970A`), NAT |
+| Pointing/keyboard | PS/2 defaults |
+
+## Acceptance evidence
+
+The serial log must contain `INIT DONE`, AI service startup, and the network
+self-test marker. A positive network run must also show DHCP lease acquisition,
+an ARP reply from the NAT gateway, and an ICMP echo reply. The strict harness
+is:
+
+```sh
+python3 tests/integration/phase7_network_test.py --virtualbox
+```
+
+Normal desktop boots request `/AI_SVC.ELF` from `INIT.ELF`; look for
+`[ai-init] AI-SERVICE STARTED` followed by the service's
+`[ai-svc] startup` marker. If a model disk is attached, the service performs
+the bounded `/MODEL.BF1`/`/MODEL.IDX` package probe at boot and reports an
+explicit missing-package diagnostic otherwise. This probe is metadata/tensor
+validation only: it is not production Qwen inference. Use
+`scripts/run_model.sh vbox-bios` or `vbox-uefi` to attach the model disk.
+
+The service starts automatically; there is no in-guest model start button.
+The desktop's Chat window receives a boot-time ready/unavailable message, and
+the top-bar Sutra icon shows an unread dot until Chat is opened. When the model
+and tokenizer are available, the resident service also analyzes observed
+capability denials and nonzero process exits and may post a concise
+model-generated notice. Screen context in this build is limited to framebuffer
+change geometry and kernel events; it does not include screenshot pixels or OCR.
+
+The harness stores serial and packet-trace evidence under
+`build/phase7-network/`. BIOS and UEFI must be tested independently; a result
+from one firmware mode does not prove the other.
+
+## Lifecycle behavior
+
+Reset/reboot and controlled VirtualBox power-off are supported. The current
+guest does not implement a complete ACPI shutdown path, so
+`acpipowerbutton` is not an acceptance criterion. Use controlled power-off
+after collecting the serial log, and do not treat that limitation as a clean
+guest shutdown.
+
+The AI service emits a deterministic `shutdown reason=... status=...` marker
+when its bounded session ends (including host cancellation). This is a
+process-lifecycle marker, not an ACPI guest-shutdown implementation.
+
+## Troubleshooting
+
+- If no lease is acquired, confirm the adapter model is PCnet and the cable is
+  connected; VirtualBox 7.2 does not expose the QEMU RTL8139 model.
+- If storage is absent, attach the runtime disk as an IDE hard disk and ensure
+  the ISO remains the first boot device.
+- If the serial log is empty, enable COM1 and use file mode rather than a GUI
+  terminal.
+- Long names and nested paths are intentionally bounded by the current FAT16
+  and VFS release contract.
+
+VirtualBox is an acceptance target, not a bare-metal guarantee. Diagnose
+cross-platform failures in QEMU first, then reproduce them with
+`VBoxManage`/the acceptance harness.

@@ -43,6 +43,11 @@ void process_init(struct process *p, const char *name)
     p->threads = NULL;
     p->thread_count = 0;
     p->caps = 0; /* v0.8: least privilege by default — the spawner (kernel_main for INIT, or sys_spawn via policy) grants authority explicitly; nothing is inferred. */
+    p->parent = NULL;
+    p->cancel_requested = 0u;
+    p->cancel_code = 143;
+    p->demand_lo = 0; /* no demand-paged BSS window until elf_load records one */
+    p->demand_hi = 0;
 }
 
 void process_add_thread(struct process *p, struct thread *t)

@@ -69,12 +69,33 @@ static int seq_(const char *a, const char *b)
  * Syscall numbers per the dispatcher switch in kernel/arch/x86_64/cpu/syscall.c:
  *   2 SPAWN  3 WAIT  4 MMAP_FB  5 GET_FB_INFO  11 OBS_POLL
  *   12 FILE_OPEN  13 FILE_READ  14 FILE_WRITE  15 FILE_CLOSE
- *   19 PROC_STAT  20 DIR_LIST
+ *   19 PROC_STAT  20 DIR_LIST  22 PROC_KILL  46 MKDIR
  */
-static const struct { const char *name; uint64_t sys[4]; } g_syscalls_used[] = {
+static const struct { const char *name; uint64_t sys[5]; } g_syscalls_used[] = {
     { "fs.read",        { 12, 13, 15, 0 } },
     { "fs.write",       { 12, 14, 15, 0 } },  /* open+close need FS_READ too    */
+    { "fs.append",      { 12, 13, 14, 15 } },  /* read-modify-write to grow      */
     { "fs.exists",      { 12, 15,  0, 0 } },
+    { "fs.glob",        { 20,  0,  0, 0 } },  /* SYS_DIR_LIST -> CAP_FS_READ    */
+    { "fs.grep",        { 12, 13, 15, 0 } },  /* read whole file, scan lines    */
+    { "fs.edit",        { 12, 13, 14, 15 } },
+    { "fs.patch",       { 12, 13, 14, 15 } },
+    { "fs.rollback",     { 12, 13, 14, 15 } },
+    { "build.log",       { 12, 13, 15, 0 } },
+    { "diagnostics.capture", { 12, 13, 15, 0 } },
+    { "diagnostics.parse", { 12, 13, 15, 0 } },
+    { "static.check",     { 12, 13, 15, 2, 3 } },
+    { "format.run",       { 12, 13, 15, 2, 3 } },
+    { "debug.run",        { 12, 13, 15, 2, 3 } },
+    { "artifact.inspect", { 12, 13, 15, 0 } },
+    { "diff.preview",     { 12, 13, 15, 0 } },
+    { "fs.mkdir",         { 46, 20, 0, 0 } },  /* SYS_MKDIR + verify via DIR_LIST */
+    { "fs.delete",        { 50, 12, 13, 14, 15 } }, /* rename into /BIN + index r/w  */
+    { "fs.rename",        { 50, 0, 0, 0 } },  /* SYS_RENAME only -> CAP_FS_WRITE  */
+    { "bin.restore",      { 50, 12, 13, 14, 15 } }, /* rename back + index r/w       */
+    { "bin.empty",        { 49, 20, 12, 14, 15 } }, /* UNLINK+DIR_LIST recurse+index */
+    { "vcs.inspect",      { 20, 0, 0, 0 } },
+    { "process.terminate",{ 22, 0, 0, 0 } },
     { "workspace.list", { 20,  0,  0, 0 } },  /* real FAT16 root listing        */
     { "system.observe", { 11,  0,  0, 0 } },
     { "system.inspect", { 19,  0,  0, 0 } },  /* real process table            */
@@ -82,8 +103,12 @@ static const struct { const char *name; uint64_t sys[4]; } g_syscalls_used[] = {
     { "system.context", { 11,  0,  0, 0 } },  /* context engine over obs events */
     { "process.spawn",  {  2,  0,  0, 0 } },
     { "process.wait",   {  3,  0,  0, 0 } },
+    { "process.poll",   { 19,  0,  0, 0 } },  /* SYS_PROC_STAT -> CAP_OBS, no block */
     { "project.detect", { 12, 13, 15, 0 } },  /* one bounded read of /SUTRA.PRJ  */
     { "project.deps",   { 12, 13, 15, 0 } },  /* the same manifest, one key      */
+    { "build.invoke",   { 12, 13, 15,  2, 3 } }, /* manifest read, spawn/wait */
+    { "test.run",       { 12, 13, 15,  2, 3 } }, /* manifest read, spawn/wait */
+    { "web.fetch",      { 30, 31, 32, 33, 34 } }, /* net egress; all -> CAP_NET (35 shares it) */
 };
 
 /* Substring search, same freestanding spirit as seq_(): no libc string.h. */
@@ -247,7 +272,7 @@ int main(void)
 
     /* -------- 2. honesty: no entry may overclaim ------------------------- */
     {
-        uint32_t n_impl = 0, ids[32] = { 0 }, dup_handler = 0;
+        uint32_t n_impl = 0, ids[64] = { 0 }, dup_handler = 0;
         for (uint32_t i = 0; i < n; i++) {
             char msg[96];
             snprintf(msg, sizeof(msg), "%s: implemented flag matches its handler",
@@ -267,7 +292,7 @@ int main(void)
             for (uint32_t k = 0; k < n_impl; k++) {
                 if (ids[k] == r.n_out) { dup_handler = 1; }
             }
-            if (n_impl < 32u) { ids[n_impl] = r.n_out; }
+            if (n_impl < 64u) { ids[n_impl] = r.n_out; }
             n_impl++;
         }
         CHECK(!dup_handler, "registry: implemented tools have distinct handlers");
@@ -299,7 +324,7 @@ int main(void)
         if (!e) { continue; }
 
         uint64_t want = 0;
-        for (uint32_t k = 0; k < 4u; k++) {
+        for (uint32_t k = 0; k < 5u; k++) {
             uint64_t s = g_syscalls_used[i].sys[k];
             if (s) { want |= cap_required_for_syscall(s); }
         }
@@ -341,6 +366,15 @@ int main(void)
         CHECK(validate_encoded(AI_KIND_RESULT, AI_OP_FS_WRITE, a, 2, CAP_ALL, 0)
                   == AI_REJ_KIND,
               "validate: a non-action kind never names a tool");
+        /* v0.8 desktop AST-only invariant: a REQUEST (free-text prompt from the
+         * desktop) DECODES fine but is refused by ai_validate_action as a non-ACTION
+         * — so a prompt can never itself dispatch a tool. It must first pass through
+         * the model to become an ACTION frame, which then takes the path every other
+         * case here travels. This is what makes "the AST is the only route from model
+         * text to a syscall" a machine-checked property, not a comment. */
+        CHECK(validate_encoded(AI_KIND_REQUEST, AI_OP_FS_WRITE, a, 2, CAP_ALL, 0)
+                  == AI_REJ_KIND,
+              "validate: a REQUEST prompt is never itself an action");
         CHECK(validate_encoded(AI_KIND_ACTION, 9999u, a, 2, CAP_ALL, 0)
                   == AI_REJ_OPCODE,
               "validate: unknown opcode");
@@ -463,8 +497,28 @@ int main(void)
             CHECK(((w >> AI_CW_VERIFY_SHIFT) & AI_CW_VERIFY_MASK) == t[i].verify_op &&
                   ((w >> AI_CW_OUT_SHIFT)    & AI_CW_OUT_MASK)    == t[i].out_shape &&
                   ((w >> AI_CW_ERR_SHIFT)    & AI_CW_ERR_MASK)    == t[i].err_mask, msg);
+
+            snprintf(msg, sizeof(msg), "%s: policy metadata is bounded and typed",
+                     t[i].name);
+            CHECK(t[i].risk_class <= AI_RISK_SECURITY_POLICY &&
+                  t[i].timeout_ms <= 0xFFFFu &&
+                  t[i].max_bytes <= 0xFFFFu, msg);
+            if (t[i].risk_class == AI_RISK_READ_ONLY) {
+                snprintf(msg, sizeof(msg),
+                         "%s: read-only tools do not require confirmation", t[i].name);
+                CHECK(t[i].requires_confirmation == 0u, msg);
+            }
+            uint64_t p = ai_policy_word(&t[i]);
+            snprintf(msg, sizeof(msg), "%s: policy word round-trips", t[i].name);
+            CHECK(((p >> AI_POLICY_RISK_SHIFT) & AI_POLICY_RISK_MASK) == t[i].risk_class &&
+                  ((p >> AI_POLICY_CONFIRM_SHIFT) & 1u) ==
+                      (t[i].requires_confirmation ? 1u : 0u) &&
+                  ((p >> AI_POLICY_MAX_SHIFT) & AI_POLICY_MAX_MASK) == t[i].max_bytes &&
+                  ((p >> AI_POLICY_TIMEOUT_SHIFT) & AI_POLICY_TIMEOUT_MASK) ==
+                      t[i].timeout_ms, msg);
         }
         CHECK(ai_contract_word(0) == 0u, "contract word: NULL tool packs to 0");
+        CHECK(ai_policy_word(0) == 0u, "policy word: NULL tool packs to 0");
     }
 
     /* -------- 5b. ai_result_contract_ok(): the self-enforcement ------------- */
@@ -490,9 +544,15 @@ int main(void)
         CHECK(ai_result_contract_ok(rd, &r) == 0,
               "contract: an out-of-range error code is a violation, not a shift");
 
-        r.err = AI_E_OK; r.out[2] = '\n';
+        r.err = AI_E_OK; r.out[2] = '\x01';   /* non-whitespace control: still illegal */
         CHECK(ai_result_contract_ok(rd, &r) == 0,
               "contract: unsanitized (non-printable) output is a violation");
+        r.out[2] = '\n';                        /* \t/\n are legal STR bytes (item 1a/1c) */
+        CHECK(ai_result_contract_ok(rd, &r) == 1,
+              "contract: \\n in TEXT output is accepted (multi-line/paged reads)");
+        r.out[2] = '\t';
+        CHECK(ai_result_contract_ok(rd, &r) == 1,
+              "contract: \\t in TEXT output is accepted");
         r.out[2] = 'l';
         r.out[5] = 'x';
         CHECK(ai_result_contract_ok(rd, &r) == 0,

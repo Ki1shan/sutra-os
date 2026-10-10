@@ -1,11 +1,45 @@
-# Buddy OS — v0.2 build
+# SUTRA OS build
 #
-# Fails loudly if the cross-toolchain isn't present rather than silently
-# falling back to a host compiler (ADR-0004).
+# The target toolchain is deliberately separate from the host toolchain.
+# `TARGET_TOOLCHAIN=host` is the supported Option B fallback for environments
+# without x86_64-elf GCC; it is freestanding/64-bit, but it is not a true
+# cross-compiler. Select `TARGET_TOOLCHAIN=cross` when x86_64-elf-* is
+# installed. The build never selects the cross profile implicitly from PATH.
+TARGET_TOOLCHAIN ?= host
+TARGET_PREFIX    ?= x86_64-elf-
+RELEASE ?= 0
+SOURCE_DATE_EPOCH ?= 0
 
-CC      := gcc
-AS      := nasm
-LD      := gcc
+ifeq ($(RELEASE),1)
+TARGET_TOOLCHAIN := cross
+endif
+
+HOST_CC ?= gcc
+TARGET_AS ?= nasm
+
+ifeq ($(TARGET_TOOLCHAIN),cross)
+TARGET_CC      ?= $(TARGET_PREFIX)gcc
+TARGET_LD      ?= $(TARGET_PREFIX)gcc
+TARGET_OBJCOPY ?= $(TARGET_PREFIX)objcopy
+else ifeq ($(TARGET_TOOLCHAIN),host)
+TARGET_CC      ?= gcc
+TARGET_LD      ?= gcc
+TARGET_OBJCOPY ?= objcopy
+else
+$(error TARGET_TOOLCHAIN must be 'host' or 'cross' (got '$(TARGET_TOOLCHAIN)'))
+endif
+
+# Keep the historical CC/LD/AS overrides working while making their roles
+# explicit. GNU make's built-in defaults must not replace our target profile.
+ifneq ($(filter command line environment environment override,$(origin CC)),)
+TARGET_CC := $(CC)
+endif
+ifneq ($(filter command line environment environment override,$(origin LD)),)
+TARGET_LD := $(LD)
+endif
+ifneq ($(filter command line environment environment override,$(origin AS)),)
+TARGET_AS := $(AS)
+endif
 
 BUILD_DIR   := build
 LIMINE_DIR  := boot/limine/vendor
@@ -32,7 +66,7 @@ CFLAGS  := -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
            -mno-red-zone -mcmodel=kernel -m64 \
            -mno-sse -mno-sse2 -mno-mmx -mno-80387 \
            -Wall -Wextra -std=gnu11 -O2 -g \
-           -MMD -MP \
+           -MMD -MP "-ffile-prefix-map=$(CURDIR)=." \
            -Ikernel/include
 
 LDFLAGS := -nostdlib -nostartfiles -static -no-pie \
@@ -48,7 +82,13 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/drivers/mouse.c \
              kernel/drivers/ata.c \
              kernel/drivers/pci.c \
+             kernel/drivers/xhci.c \
+             kernel/drivers/vbox_hgsmi.c \
+             kernel/drivers/vbox_vmmdev.c \
              kernel/drivers/rtl8139.c \
+             kernel/drivers/pcnet.c \
+             kernel/net/netif.c \
+             kernel/net/socket.c \
              kernel/drivers/ai_frame.c \
              kernel/drivers/ai_bridge.c \
              kernel/fs/fat.c \
@@ -88,7 +128,7 @@ ASM_SOURCES := kernel/arch/x86_64/boot/entry.asm \
 
 C_OBJECTS   := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SOURCES))
 ASM_OBJECTS := $(patsubst %.asm,$(BUILD_DIR)/%.o,$(ASM_SOURCES))
-OBJECTS     := $(C_OBJECTS) $(ASM_OBJECTS)
+OBJECTS     := $(C_OBJECTS) $(ASM_OBJECTS) splash.bgra.o bootlogo.bgra.o
 
 # The header dependencies -MMD generated on the previous build. Missing on a
 # clean tree, which is correct: everything is compiled anyway. `-include` (not
@@ -116,10 +156,10 @@ $(shell mkdir -p $(BUILD_DIR))
 # Adding a new user/*.elf rule below? Add it to this list too.
 USER_HEADERS   := $(wildcard user/*.h)
 USER_ELVES_ALL := user/init.elf user/child.elf user/sutra_test.elf \
-                  user/sutra_observer.elf user/ipc_recv.elf user/ipc_init.elf \
-                  user/cap_child.elf user/cap_init.elf user/ai_loop.elf \
-                  user/ai_svc.elf user/ai_init.elf
-$(USER_ELVES_ALL): $(USER_HEADERS)
+	user/sutra_observer.elf user/ipc_recv.elf user/ipc_init.elf user/ai_ipc_init.elf \
+	user/cap_child.elf user/cap_init.elf user/ai_loop.elf user/ai_svc.elf \
+	user/ai_init.elf user/qwen_infer.elf user/net_test.elf user/ai_dump.elf
+$(USER_ELVES_ALL): $(USER_HEADERS) check-target-toolchain
 
 KERNEL_ELF := $(BUILD_DIR)/kernel.elf
 ISO        := $(BUILD_DIR)/buddy-os.iso
@@ -136,38 +176,128 @@ USER_ELVES := $(USER_ELVES_ALL)
 # for constrained hosts, e.g.  make run QEMU_EXTRA='-accel tcg -display none'.
 QEMU_EXTRA ?=
 
-.PHONY: all iso clean run run-debug check-toolchain test fat user
+.PHONY: all iso clean run run-debug qwen-inference qwen-service-fixture test-native-model check-toolchain check-target-toolchain \
+	check-release-toolchain check-host-toolchain validate-model-package \
+	check-vm-toolchain metadata clean-build-verify vm-release-validate release \
+	test fat user phase7-network phase7-network-unavailable phase7-network-vbox
 
-all: check-toolchain $(KERNEL_ELF) $(USER_ELVES)
+all: check-target-toolchain $(KERNEL_ELF) $(USER_ELVES)
 
-check-toolchain:
-	@command -v $(CC) >/dev/null 2>&1 || { \
-		echo "ERROR: $(CC) not found. Build the cross-toolchain per"; \
-		echo "docs/development/development-environment.md before running make."; \
+# Target checks are separate from host-test checks so `make test` never claims
+# that a host compiler is a kernel compiler, and `make all` never uses one
+# silently. The host profile is checked for an x86_64 machine and the cross
+# profile is checked for the requested x86_64-elf machine.
+check-target-toolchain:
+	@command -v $(TARGET_CC) >/dev/null 2>&1 || { \
+		echo "ERROR: target compiler '$(TARGET_CC)' not found."; \
+		echo "Use TARGET_TOOLCHAIN=host or install the x86_64-elf toolchain."; \
 		exit 1; }
-	@command -v $(AS) >/dev/null 2>&1 || { \
-		echo "ERROR: nasm not found on PATH."; exit 1; }
+	@command -v $(TARGET_LD) >/dev/null 2>&1 || { \
+		echo "ERROR: target linker '$(TARGET_LD)' not found."; exit 1; }
+	@command -v $(TARGET_OBJCOPY) >/dev/null 2>&1 || { \
+		echo "ERROR: target objcopy '$(TARGET_OBJCOPY)' not found."; exit 1; }
+	@command -v $(TARGET_AS) >/dev/null 2>&1 || { \
+		echo "ERROR: target assembler '$(TARGET_AS)' not found."; exit 1; }
+	@machine="$$( $(TARGET_CC) -dumpmachine 2>/dev/null )"; \
+	case "$(TARGET_TOOLCHAIN):$$machine" in \
+		host:x86_64*) \
+			echo "Target toolchain: host GCC fallback ($(TARGET_CC), $$machine)."; \
+			echo "WARNING: this is not a true x86_64-elf cross-compiler."; ;; \
+		cross:x86_64-elf*) \
+			echo "Target toolchain: x86_64-elf ($(TARGET_CC), $$machine)."; ;; \
+		*) \
+			echo "ERROR: target compiler '$(TARGET_CC)' reports '$$machine'."; \
+			if test "$(TARGET_TOOLCHAIN)" = cross; then \
+				echo "Expected an x86_64-elf compiler."; \
+			else \
+				echo "Expected an x86_64 host compiler."; \
+			fi; \
+			exit 1; \
+	esac
+	@$(TARGET_LD) --version >/dev/null 2>&1 || { \
+		echo "ERROR: target linker '$(TARGET_LD)' is not executable."; exit 1; }
+	@$(TARGET_OBJCOPY) --version >/dev/null 2>&1 || { \
+		echo "ERROR: target objcopy '$(TARGET_OBJCOPY)' is not executable."; exit 1; }
+
+check-host-toolchain:
+	@command -v $(HOST_CC) >/dev/null 2>&1 || { \
+		echo "ERROR: host compiler '$(HOST_CC)' not found."; exit 1; }
+	@host_machine="$$( $(HOST_CC) -dumpmachine 2>/dev/null )"; \
+	case "$$host_machine" in \
+		x86_64*) echo "Host test compiler: $(HOST_CC) ($$host_machine).";; \
+		*) echo "ERROR: host compiler '$(HOST_CC)' is not x86_64 ($$host_machine)."; exit 1;; \
+	esac
+
+validate-model-package:
+	python3 scripts/validate_model_package.py
+
+check-vm-toolchain:
+	python3 scripts/check_vm_toolchain.py
+
+check-release-toolchain:
+	python3 scripts/check_vm_toolchain.py --release
+
+metadata: check-target-toolchain
+	TARGET_TOOLCHAIN=$(TARGET_TOOLCHAIN) TARGET_CC=$(TARGET_CC) \
+	TARGET_TRIPLE=x86_64-elf SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH) \
+	python3 scripts/release_metadata.py
+
+# A release must prove that no generated object from a previous build affects
+# the result. The second build is intentionally performed after another clean.
+clean-build-verify:
+	$(MAKE) clean
+	$(MAKE) RELEASE=1 SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH) all metadata
+	@python3 -c "import hashlib,pathlib; root=pathlib.Path('build'); h=hashlib.sha256(); [h.update(str(p.relative_to(root)).encode()+b'\\0'+p.read_bytes()) for p in sorted(root.rglob('*')) if p.is_file()]; pathlib.Path('.release-build.sha256').write_text(h.hexdigest())"
+	$(MAKE) clean
+	$(MAKE) RELEASE=1 SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH) all metadata
+	@python3 -c "import hashlib,pathlib; root=pathlib.Path('build'); h=hashlib.sha256(); [h.update(str(p.relative_to(root)).encode()+b'\\0'+p.read_bytes()) for p in sorted(root.rglob('*')) if p.is_file()]; assert pathlib.Path('.release-build.sha256').read_text() == h.hexdigest(), 'clean builds differ'; pathlib.Path('.release-build.sha256').unlink(); print('CLEAN BUILD: PASS')"
+
+# This target is deliberately strict: it does not substitute the host profile
+# and cannot pass without a real, manifest-matching cross compiler and QEMU.
+vm-release-validate: check-release-toolchain metadata iso $(DISK_IMG)
+	@command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "ERROR: QEMU is required for VM release validation."; exit 1; }
+	@timeout 45s qemu-system-x86_64 -cdrom $(ISO) -boot d \
+		-drive file=$(DISK_IMG),if=ide,index=0,format=raw -serial vm-release.log \
+		-no-reboot -no-shutdown -m 256M -accel tcg -display none || test $$? -eq 124
+	@grep -q "INIT DONE" vm-release.log || { echo "ERROR: VM did not reach INIT DONE."; exit 1; }
+	@rm -f vm-release.log
+	@echo "VM RELEASE VALIDATION: PASS"
+
+release:
+	$(MAKE) RELEASE=1 SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH) check-release-toolchain
+	$(MAKE) RELEASE=1 SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH) clean-build-verify
+	$(MAKE) RELEASE=1 SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH) vm-release-validate
+
+# Compatibility alias retained for scripts and older documentation.
+check-toolchain: check-target-toolchain
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(TARGET_CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: %.asm
 	@mkdir -p $(dir $@)
-	$(AS) -f elf64 $< -o $@
+	$(TARGET_AS) -f elf64 $< -o $@
 
-$(KERNEL_ELF): $(OBJECTS) kernel/arch/x86_64/linker.ld
-	$(LD) $(LDFLAGS) -o $@ $(OBJECTS)
+$(KERNEL_ELF): check-target-toolchain $(OBJECTS) kernel/arch/x86_64/linker.ld
+	$(TARGET_LD) $(LDFLAGS) -o $@ $(OBJECTS)
 
 # Header dependencies for these are declared as explicit prerequisites near
 # USER_ELVES_ALL above, not with -MMD: see the comment there for why a one-step
 # source-to-ELF compile cannot use a dependency file.
 USER_CFLAGS = -nostdlib -ffreestanding -O2 -Wall -Wextra -static -fno-pic -fno-pie -mno-red-zone -mcmodel=large -mno-sse -mno-sse2 -mno-mmx -msoft-float
+# Deploy-image builds append extra user-space defines here (run_model.sh sets
+# -DQWEN_ENABLE_FULL_RESIDENT=1 for the >=~6GB model target so weights load once
+# into RAM; empty for ordinary/low-RAM dev builds, which stay on the chunked path).
+USER_CFLAGS += $(EXTRA_USER_CFLAGS)
 
 # $^ is not usable in these recipes: the header prerequisites above would land on
 # the gcc command line as inputs. Sources are named explicitly instead.
-user/init.elf: user/init.c bg_wallpaper.bgra.o
-	$(CC) $(USER_CFLAGS) -o $@ user/init.c bg_wallpaper.bgra.o
+# init.elf also links user/ai_ast.c — the SAME encoder the service and host tests
+# use — so the desktop builds a real AST REQUEST frame for the AI panel instead of
+# a guest-only copy. ai_ipc.h (chunked IPC transport) is header-only.
+user/init.elf: user/init.c user/ai_ast.c user/recycle_bin.c splash.bgra.o bootlogo.bgra.o
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ user/init.c user/ai_ast.c user/recycle_bin.c splash.bgra.o bootlogo.bgra.o
 
 iso: all
 	@test -d $(LIMINE_DIR) || { \
@@ -201,26 +331,32 @@ run-debug: iso $(DISK_IMG)
 		-drive file=$(DISK_IMG),if=ide,index=0,format=raw \
 		-serial stdio -no-reboot -no-shutdown -m 256M -s -S $(QEMU_EXTRA)
 
+# Phase 3 host reference gate. This is intentionally separate from the large
+# kernel suite: it validates bounded native-model arithmetic and tokenizer
+# fixtures without pretending to execute the full package in the guest.
+test-native-model:
+	python3 -m ai.tests.test_native_model
+
 # Host-native unit tests. Deliberately NOT part of `make all`/`make iso`
 # — these compile with host gcc, not the x86_64-elf cross-compiler.
 # Every file under test (pmm.c, process.c, thread.c, scheduler.c) has
 # zero hardware dependency by design — see ADR-0008 and each file's
 # header comment.
-test:
+test: check-host-toolchain validate-model-package
 	@mkdir -p $(BUILD_DIR)
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_pmm \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_pmm \
 		tests/kernel/test_pmm.c kernel/mm/pmm.c tests/kernel/mock_spinlock.c
 	$(BUILD_DIR)/test_pmm
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_scheduler \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_scheduler \
 		tests/kernel/test_scheduler.c \
 		tests/kernel/context_switch_host_verify.S \
 		kernel/mm/pmm.c kernel/proc/process.c kernel/proc/thread.c kernel/proc/scheduler.c tests/kernel/mock_spinlock.c
 	$(BUILD_DIR)/test_scheduler
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_thread_pmm \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_thread_pmm \
 		tests/kernel/test_thread_pmm.c \
 		kernel/mm/pmm.c kernel/proc/process.c kernel/proc/thread.c tests/kernel/mock_spinlock.c
 	$(BUILD_DIR)/test_thread_pmm
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_process_reap \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_process_reap \
 		tests/kernel/test_process_reap.c \
 		kernel/mm/pmm.c kernel/proc/process.c kernel/proc/thread.c tests/kernel/mock_spinlock.c
 	$(BUILD_DIR)/test_process_reap
@@ -230,57 +366,70 @@ test:
 	# process/thread structs built by the real process.c/thread.c. Sanitizers ON:
 	# this record is copied to userspace, so "no field is left uninitialised" is a
 	# security property, not a style preference.
-	gcc -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
 		-Ikernel/include -o $(BUILD_DIR)/test_procstat \
 		tests/kernel/test_procstat.c \
 		kernel/proc/procstat.c kernel/proc/process.c kernel/proc/thread.c \
 		kernel/mm/pmm.c tests/kernel/mock_spinlock.c
 	$(BUILD_DIR)/test_procstat
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_context_switch_host \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_context_switch_host \
 		tests/kernel/test_context_switch_host.c \
 		tests/kernel/context_switch_host_verify.S
 	$(BUILD_DIR)/test_context_switch_host
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_scheduler_integration \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_scheduler_integration \
 		tests/kernel/test_scheduler_integration.c \
 		tests/kernel/context_switch_host_verify.S \
 		kernel/proc/process.c kernel/proc/thread.c kernel/proc/scheduler.c \
 		kernel/mm/pmm.c tests/kernel/mock_spinlock.c
 	$(BUILD_DIR)/test_scheduler_integration
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_preempt_frame \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_preempt_frame \
 		tests/kernel/test_preempt_frame.c \
 		kernel/mm/pmm.c kernel/proc/process.c kernel/proc/thread.c tests/kernel/mock_spinlock.c
 	$(BUILD_DIR)/test_preempt_frame
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_timer_preempt \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_timer_preempt \
 		tests/kernel/test_timer_preempt.c \
 		kernel/mm/pmm.c kernel/proc/process.c kernel/proc/thread.c tests/kernel/mock_spinlock.c \
 		kernel/proc/scheduler.c tests/kernel/context_switch_host_verify.S \
 		kernel/arch/x86_64/cpu/timer_preempt.c
 	$(BUILD_DIR)/test_timer_preempt
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_smp_sched \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_smp_sched \
 		tests/kernel/test_smp_sched.c \
 		kernel/ipc/channel.c kernel/proc/scheduler.c kernel/proc/thread.c \
 		kernel/proc/process.c kernel/mm/pmm.c tests/kernel/mock_spinlock.c \
 		tests/kernel/context_switch_host_verify.S
 	$(BUILD_DIR)/test_smp_sched
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_gdt \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_gdt \
 		tests/kernel/test_gdt.c
 	$(BUILD_DIR)/test_gdt
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_vmm \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_vmm \
 		tests/kernel/test_vmm.c
 	$(BUILD_DIR)/test_vmm
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_ipc \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_ipc \
 		tests/kernel/test_ipc.c \
 		tests/kernel/context_switch_host_verify.S \
 		kernel/ipc/channel.c kernel/proc/scheduler.c kernel/proc/thread.c \
 		kernel/proc/process.c kernel/mm/pmm.c tests/kernel/mock_spinlock.c
 	$(BUILD_DIR)/test_ipc
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_capability \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_capability \
 		tests/kernel/test_capability.c kernel/security/capability.c
 	$(BUILD_DIR)/test_capability
+	# The REAL tokenizer proof (replaces the deleted user/test_tokenizer.elf, which
+	# printed SUCCESS and tested nothing). Compiles the SUTOK1 table from the
+	# checked-in tokenizer.json and asserts the guest loader + byte-BPE reproduce
+	# the exact HuggingFace token IDs. Gated on the source being present: a clone
+	# without the model tokenizer SKIPS honestly (no fake pass) rather than failing.
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_tokenizer_tables \
+		tests/kernel/test_tokenizer_tables.c user/qwen_runtime.c
+	@if [ -f ai/model/tokenizer.json ]; then \
+		python3 scripts/build_tokenizer_tables.py ai/model/tokenizer.json $(BUILD_DIR)/tok.bin && \
+		$(BUILD_DIR)/test_tokenizer_tables $(BUILD_DIR)/tok.bin; \
+	else \
+		echo "SKIP test_tokenizer_tables: ai/model/tokenizer.json not present (model blob not in this checkout)"; \
+	fi
 	# Phase 7: the AST/schema boundary that guards every AI-originated action.
 	# Sanitizers are ON for this one: "the decoder never reads outside the frame"
 	# is a security claim, so it is machine-checked, not asserted in a comment.
-	gcc -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
 		-Ikernel/include -o $(BUILD_DIR)/test_ai_ast \
 		tests/kernel/test_ai_ast.c user/ai_ast.c
 	$(BUILD_DIR)/test_ai_ast
@@ -288,7 +437,7 @@ test:
 	# tool declaring caps its syscalls do not need (or missing ones they do)
 	# fails here rather than at runtime. Handlers come from a stub, which is
 	# what makes "every registered tool has an implementation" a link error.
-	gcc -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
 		-Ikernel/include -o $(BUILD_DIR)/test_ai_tools \
 		tests/kernel/test_ai_tools.c tests/kernel/stub_ai_exec.c \
 		user/ai_tools.c user/ai_ast.c kernel/security/capability.c
@@ -297,50 +446,93 @@ test:
 	# Includes both the kernel header and the userspace schema header and fails if
 	# the two sets of constants ever drift. Sanitizers ON: "never writes past its
 	# buffer, whatever the stream claims" is the whole point of the file.
-	gcc -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
 		-Ikernel/include -o $(BUILD_DIR)/test_ai_frame \
 		tests/kernel/test_ai_frame.c kernel/drivers/ai_frame.c user/ai_ast.c
 	$(BUILD_DIR)/test_ai_frame
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_devices \
+	# v0.8 desktop: the chunked IPC transport (desktop<->AI service). Pure byte
+	# split/reassemble — sanitizers ON because "reassembly never writes past its
+	# 4 KiB buffer, whatever a chunk header claims" is exactly the boundary to prove.
+	$(HOST_CC) -Wall -Wextra -DAI_IPC_NO_SYSCALLS -fsanitize=address,undefined \
+		-Ikernel/include -o $(BUILD_DIR)/test_ai_ipc \
+		tests/kernel/test_ai_ipc.c
+	$(BUILD_DIR)/test_ai_ipc
+	# v0.8 desktop: demand-paged BSS boundary arithmetic (elf_bss_split). Proves the
+	# loader commits every file page + straddler and demand-pages only a writable
+	# BSS tail — the split that stops the AI service's ~591MB .bss OOM-ing the loader.
+	$(HOST_CC) -Wall -Wextra -fsanitize=address,undefined \
+		-Ikernel/include -o $(BUILD_DIR)/test_elf_bss \
+		tests/kernel/test_elf_bss.c
+	$(BUILD_DIR)/test_elf_bss
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_devices \
 		tests/kernel/test_devices.c
 	$(BUILD_DIR)/test_devices
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_keyboard \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_keyboard \
 		tests/kernel/test_keyboard.c kernel/drivers/keyboard_decode.c
 	$(BUILD_DIR)/test_keyboard
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_ata \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_ata \
 		tests/kernel/test_ata.c
 	$(BUILD_DIR)/test_ata
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_block \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_block \
 		tests/kernel/test_block.c
 	$(BUILD_DIR)/test_block
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_mbr \
+		tests/kernel/test_mbr.c
+	$(BUILD_DIR)/test_mbr
 	@command -v mformat >/dev/null 2>&1 || { \
 		echo "ERROR: mtools (mformat/mcopy) is required to author the FAT16"; \
 		echo "host-test fixture. Install it (e.g. apt-get install mtools)."; \
 		exit 1; }
 	python3 tests/integration/make_fat_image.py $(BUILD_DIR)/fat16_fixture.img 16
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_fat \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_fat \
 		tests/kernel/test_fat.c
 	$(BUILD_DIR)/test_fat $(BUILD_DIR)/fat16_fixture.img
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_fat_write \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_fat_write \
 		tests/kernel/test_fat_write.c
 	$(BUILD_DIR)/test_fat_write $(BUILD_DIR)/fat16_fixture.img
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_vfs \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_vfs \
 		tests/kernel/test_vfs.c
 	$(BUILD_DIR)/test_vfs $(BUILD_DIR)/fat16_fixture.img
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_pci \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_pci \
 		tests/kernel/test_pci.c
 	$(BUILD_DIR)/test_pci
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_rtl8139 \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_xhci \
+		tests/kernel/test_xhci.c
+	$(BUILD_DIR)/test_xhci
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_rtl8139 \
 		tests/kernel/test_rtl8139.c
 	$(BUILD_DIR)/test_rtl8139
-	gcc -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_net \
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_pcnet \
+		tests/kernel/test_pcnet.c
+	$(BUILD_DIR)/test_pcnet
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_net \
 		tests/kernel/test_net.c
 	$(BUILD_DIR)/test_net
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_net_foundation \
+		tests/kernel/test_net_foundation.c
+	$(BUILD_DIR)/test_net_foundation
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_net_tcp_dns \
+		tests/kernel/test_net_tcp_dns.c
+	$(BUILD_DIR)/test_net_tcp_dns
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_net_socket \
+		tests/kernel/test_net_socket.c kernel/net/socket.c
+	$(BUILD_DIR)/test_net_socket
 	# Phase 7: the HOST half of the AI bridge. Standard-library python3 only, so it
 	# runs in this suite rather than beside it: it pins the wire codec against bytes
 	# the C encoder really produced, enforces the System Contract hash, and proves
 	# model text can only reach the OS through parse_action().
 	python3 -m ai.tests.test_bridge
+
+# Phase 7 network acceptance.  These are intentionally separate targets:
+# unavailable-network is a negative contract and must not be treated as a skip.
+phase7-network: iso
+	python3 tests/integration/phase7_network_test.py --target qemu
+
+phase7-network-unavailable: iso
+	python3 tests/integration/phase7_network_test.py --target qemu --unavailable
+
+phase7-network-vbox: iso
+	python3 tests/integration/phase7_network_test.py --target vbox
 
 clean:
 	rm -rf $(BUILD_DIR)
@@ -353,56 +545,65 @@ clean:
 
 # bg_wallpaper.bgra is a generated asset, not a committed blob: regenerate it
 # deterministically so a clean checkout can build user/init.elf. 1280x720 BGRA.
-bg_wallpaper.bgra: scripts/gen_wallpaper.py
-	python3 scripts/gen_wallpaper.py $@ 1280 720
 
-%.bgra.o: %.bgra
-	objcopy -I binary -O elf64-x86-64 -B i386 $< $@
+%.bgra.o: %.bgra check-target-toolchain
+	$(TARGET_OBJCOPY) -I binary -O elf64-x86-64 -B i386 $< $@
 
 
 user/sutra_test.elf: user/sutra_test.c user/sutra.c
-	$(CC) $(USER_CFLAGS) -o $@ user/sutra_test.c user/sutra.c
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ user/sutra_test.c user/sutra.c
 
 # Phase 6 observation/vision/context exit-criterion payload (see tests/integration/
 # v0.8_observe_test.py). Used as INIT.ELF: runs SUTRA Vision on the REAL framebuffer
 # and drains the REAL observation ring into the Context engine. Links user/sutra.c
 # for the obs/vision/ctx/tool library, like sutra_test.elf.
 user/sutra_observer.elf: user/sutra_observer.c user/sutra.c
-	$(CC) $(USER_CFLAGS) -o $@ user/sutra_observer.c user/sutra.c
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ user/sutra_observer.c user/sutra.c
 
 # child.elf — minimal ring-3 payload spawned by INIT via tool_exec("/CHILD.ELF").
 # Freestanding _start (inline asm: sys_write "CHILD RUNNING" + sys_exit(42)); no
 # wallpaper/libc dependency. A clean checkout must be able to rebuild this from
 # source rather than relying on the committed binary (release-engineering rule).
 user/child.elf: user/child.c
-	$(CC) $(USER_CFLAGS) -o $@ $<
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ $<
 
 # Phase 3 IPC block/resume exit-criterion payloads (see tests/integration/
 # v0.8_ipc_test.py). ipc_init.elf is used as INIT.ELF (the ring-3 sender) and
 # ipc_recv.elf as CHILD.ELF (the ring-3 receiver that blocks on ipc_recv and
 # resumes when the sender delivers). Freestanding, standalone, like child.elf.
 user/ipc_recv.elf: user/ipc_recv.c
-	$(CC) $(USER_CFLAGS) -o $@ $<
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ $<
 
 user/ipc_init.elf: user/ipc_init.c
-	$(CC) $(USER_CFLAGS) -o $@ $<
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ $<
+
+# v0.8 desktop Pillar 3: headless AI-IPC round-trip driver (see tests/integration/
+# v0.8_ai_ipc_roundtrip_test.py). Used as INIT.ELF: spawns /AI_SVC.ELF, encodes a
+# real REQUEST with ai_encode, ships it over CH_AI_REQ via the ai_ipc.h chunk
+# transport, and decodes the honest MODEL_UNAVAILABLE RESULT it gets back over
+# CH_AI_RES. Links user/ai_ast.c — the SAME codec the desktop and host tests use.
+user/ai_ipc_init.elf: user/ai_ipc_init.c user/ai_ast.c
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ user/ai_ipc_init.c user/ai_ast.c
+
+user/ai_chat_probe.elf: user/ai_chat_probe.c user/ai_ast.c
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ user/ai_chat_probe.c user/ai_ast.c
 
 # Phase 5 capability-enforcement exit-criterion payloads (see tests/integration/
 # v0.8_cap_test.py). cap_init.elf is used as INIT.ELF (spawned with CAP_ALL) and
 # cap_child.elf as CHILD.ELF (baseline caps: a HELD sys_write works, a MISSING
 # sys_mmap_fb is denied -EPERM + audited). Freestanding, standalone, like child.elf.
 user/cap_child.elf: user/cap_child.c
-	$(CC) $(USER_CFLAGS) -o $@ $<
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ $<
 
 user/cap_init.elf: user/cap_init.c
-	$(CC) $(USER_CFLAGS) -o $@ $<
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ $<
 
 # Phase 7 step-4 AI-bridge exit-criterion payload (see tests/integration/
 # v0.8_ai_test.py). Used as INIT.ELF: encodes a real schema frame with ai_encode(),
 # sends it over SYS_AI_SEND, and decodes what SYS_AI_RECV hands back. Links
 # user/ai_ast.c — the SAME encoder/decoder the host tests run, no guest-only copy.
 user/ai_loop.elf: user/ai_loop.c user/ai_ast.c
-	$(CC) $(USER_CFLAGS) -o $@ user/ai_loop.c user/ai_ast.c
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ user/ai_loop.c user/ai_ast.c
 
 # Phase 7 step-5 AI SERVICE (see tests/integration/v0.8_ai_service_test.py).
 # ai_svc.elf is the real service: it links the SAME registry (ai_tools.c), the SAME
@@ -411,12 +612,15 @@ user/ai_loop.elf: user/ai_loop.c user/ai_ast.c
 # test links tests/kernel/stub_ai_exec.c in their place).
 # ai_init.elf is the launcher used as INIT.ELF so the service is SPAWNED, giving it
 # policy-derived capabilities instead of INIT's structural CAP_ALL.
-user/ai_svc.elf: user/ai_service.c user/ai_exec.c user/ai_tools.c user/ai_ast.c user/sutra.c
-	$(CC) $(USER_CFLAGS) -o $@ user/ai_service.c user/ai_exec.c user/ai_tools.c \
-		user/ai_ast.c user/sutra.c
+user/ai_svc.elf: user/ai_service.c user/ai_exec.c user/ai_tools.c user/ai_ast.c user/sutra.c user/qwen_runtime.c user/web_fetch.c user/recycle_bin.c
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ user/ai_service.c user/ai_exec.c user/ai_tools.c \
+		user/ai_ast.c user/sutra.c user/qwen_runtime.c user/web_fetch.c user/recycle_bin.c
 
 user/ai_init.elf: user/ai_init.c
-	$(CC) $(USER_CFLAGS) -o $@ $<
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ $<
+
+user/qwen_infer.elf: user/qwen_infer.c user/qwen_runtime.c user/qwen_runtime.h
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ user/qwen_infer.c user/qwen_runtime.c
 
 # Aggregate: build every userspace payload.
 user: $(USER_ELVES)
@@ -425,11 +629,40 @@ user: $(USER_ELVES)
 # authors a --scratch volume (SCRATCH.TAG write-authorization + KEEP.TXT) and
 # copies in whichever user ELFs exist as INIT.ELF / SUTRA.ELF / CHILD.ELF. This
 # is what makes `make run` boot into real userspace instead of being diskless.
+#
+# Phase 4: 512 MiB volume with 32 KB clusters (--clusters=64) so the OS can hold
+# tens-of-MB files (a ~1M-line source tree, large binaries) instead of the old
+# ~32 MB / 512-byte-cluster ceiling. The kernel reads sectors_per_cluster from
+# the BPB dynamically, so this is ZERO kernel change. Cluster count at 512 MiB /
+# 32 KB ≈ 16384 → still solid FAT16 (the only type the kernel mounts).
+# ponytail: 512 MiB/-c 64 is the space-vs-size knob; bump size and/or -c 128 for
+# a >2 GB volume (which also needs g_data_run in fat.c enlarged past 32 KB).
 $(DISK_IMG): $(USER_ELVES) tests/integration/make_fat_image.py
 	@mkdir -p $(BUILD_DIR)
 	@command -v mformat >/dev/null 2>&1 || { \
 		echo "ERROR: mtools (mformat/mcopy) is required to author the boot disk."; \
 		echo "Install it (e.g. apt-get install mtools)."; exit 1; }
-	python3 tests/integration/make_fat_image.py $(DISK_IMG) 16 --scratch
+	python3 tests/integration/make_fat_image.py $(DISK_IMG) 512 --scratch --clusters=64
 
 fat: $(DISK_IMG)
+
+# Phase 3 bounded guest inference proof gate (never the production 596M model).
+qwen-inference: iso user/qwen_infer.elf
+	python3 tests/integration/make_fat_image.py build/qwen_fixture.img 16 --qwen-fixture
+	python3 tests/integration/qwen_fixture_test.py
+
+# Phase 3 local-runtime proof: the real AI service selects an explicit marker,
+# runs only QWENFIX.BF1, and never opens the COM2 host bridge. This is fixture
+# inference, not production model inference.
+qwen-service-fixture: iso user/ai_svc.elf user/ai_init.elf
+	python3 tests/integration/make_fat_image.py build/ai_service_fixture.img 16 \
+		--qwen-fixture --ai-service-fixture
+	python3 tests/integration/ai_service_fixture_test.py
+
+
+user/net_test.elf: user/net_test.c user/sutra.c
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ user/net_test.c user/sutra.c
+
+user/ai_dump.elf: user/ai_dump.c user/sutra.c user/qwen_runtime.c
+user/ai_dump.elf: user/ai_dump.c user/sutra.c user/qwen_runtime.c
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ user/ai_dump.c user/sutra.c user/qwen_runtime.c

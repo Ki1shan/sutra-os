@@ -27,6 +27,20 @@
 static uint8_t frame_bitmap[PMM_BITMAP_BYTES];
 static uint8_t usable_bitmap[PMM_BITMAP_BYTES];
 
+/*
+ * Rolling "next free frame" hint. First-fit-from-zero was O(frames) PER alloc, so
+ * backing a large demand-paged region (the ~1.3GB resident model buffer =
+ * ~325k pages) degraded to O(n^2): each page fault re-scanned an ever-longer run
+ * of already-allocated low frames. The hint makes the common case — a burst of
+ * sequential single-page allocations — O(1) amortised: start each scan where the
+ * last one succeeded, wrapping once so no free frame is ever missed, and pull the
+ * hint back on free so reclaimed frames are reused. Pure accounting; the bitmaps
+ * remain the source of truth, so correctness is unchanged (host-tested in
+ * tests/kernel/test_pmm.c). ponytail: single hint, not a free-list — enough to
+ * kill the quadratic; a real free-list only if fragmentation ever bites.
+ */
+static uint64_t g_alloc_hint;
+
 static uint64_t total_usable_frames = 0;
 static uint64_t free_frame_count = 0;
 
@@ -132,10 +146,21 @@ void pmm_init(struct limine_memmap_response *memmap)
 void *physical_page_alloc(void)
 {
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
-    for (uint64_t frame = 0; frame < PMM_MAX_FRAMES; frame++) {
+    /* Scan [hint, end) then wrap to [0, hint): starts where the last alloc left
+     * off, but still covers every frame exactly once, so a free frame anywhere is
+     * always found (identical result set to the old from-zero scan, just faster). */
+    if (g_alloc_hint >= PMM_MAX_FRAMES) {
+        g_alloc_hint = 0;
+    }
+    for (uint64_t i = 0; i < PMM_MAX_FRAMES; i++) {
+        uint64_t frame = g_alloc_hint + i;
+        if (frame >= PMM_MAX_FRAMES) {
+            frame -= PMM_MAX_FRAMES;
+        }
         if (!bitmap_test(frame_bitmap, frame)) {
             bitmap_set(frame_bitmap, frame);
             free_frame_count--;
+            g_alloc_hint = frame + 1;      /* resume past this frame next time */
             void *ret = (void *)(uintptr_t)(frame * PMM_PAGE_SIZE);
             spin_unlock_irqrestore(&pmm_lock, flags);
             return ret;
@@ -179,7 +204,11 @@ void physical_page_free(void *phys_addr)
 
     bitmap_clear(frame_bitmap, frame);
     free_frame_count++;
-    
+    /* Reclaimed frame is below the hint => let the next alloc find it again. */
+    if (frame < g_alloc_hint) {
+        g_alloc_hint = frame;
+    }
+
     spin_unlock_irqrestore(&pmm_lock, flags);
 }
 

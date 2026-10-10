@@ -18,7 +18,7 @@ Specifically:
     machine) the tool that independently confirms the change. The host learns the
     OS's abilities from the OS, not from a hand-written list on this side, and every
     real result below is then measured against that published contract;
-  * six malformed / illegal frames are REJECTED with the real reason (bad CRC,
+  * seven malformed / illegal frames are REJECTED with the real reason (bad CRC,
     unknown opcode, wrong argument count, wrong argument type, non-printable
     payload, and a non-ACTION kind) and none of them executes anything;
   * real tools run and report real outcomes: fs.exists yes/no, fs.read returning
@@ -44,8 +44,8 @@ Specifically:
     /SUTRA.PRJ before boot and project.detect/project.deps must return exactly what
     that file declares, quoted as declared_*, with the key it was never given absent
     and the key the OS does not understand ignored (§4). The lines are shaped to
-    break a careless parser — see PRJ_DATA. Not exercised by any gate: the wording
-    for a workspace with NO manifest at all, which needs an image without the file;
+    break a careless parser — see PRJ_DATA. The manifest-declared build/test
+    payloads are also exercised through the typed runner;
   * the file the AI created is then extracted from the FAT16 image with mtools
     AFTER the VM is gone and compared byte-for-byte — the one check the guest
     cannot influence;
@@ -67,6 +67,8 @@ socket this script drives.
 """
 
 import os
+import hashlib
+import hmac
 import re
 import socket
 import struct
@@ -89,14 +91,21 @@ BRIDGE_PORT = int(os.environ.get('SUTRA_AI_SVC_PORT', '45573'))
 AI_MAGIC    = b'SUTA'
 AI_HDR_SIZE = 20
 AI_VER      = 1
-K_HELLO, K_TOOLS, K_REQUEST, K_ACTION, K_RESULT, K_ERROR, K_CANCEL = 1, 2, 3, 4, 5, 6, 7
+K_HELLO, K_TOOLS, K_REQUEST, K_ACTION, K_RESULT, K_ERROR, K_CANCEL, K_APPROVAL = 1, 2, 3, 4, 5, 6, 7, 8
 T_STR, T_U64, T_I64, T_BOOL, T_PATH = 1, 2, 3, 4, 5
 
 # Tool opcodes (user/ai_tools.h).
 OP_FS_READ, OP_FS_WRITE, OP_FS_EXISTS, OP_WS_LIST = 1, 2, 3, 4
+OP_FS_EDIT, OP_FS_PATCH, OP_FS_ROLLBACK, OP_FS_MKDIR = 5, 6, 7, 8
 OP_SYS_OBSERVE, OP_SYS_INSPECT, OP_SYS_SCREEN, OP_SYS_CONTEXT = 10, 11, 12, 13
 OP_PROC_SPAWN, OP_PROC_WAIT = 20, 21
+OP_PROC_KILL = 70
 OP_PROJ_DETECT, OP_PROJ_DEPS = 60, 61
+OP_VCS_INSPECT = 62
+OP_BUILD_INVOKE, OP_TEST_RUN = 50, 51
+OP_BUILD_LOG, OP_DIAG_CAPTURE, OP_DIAG_PARSE = 52, 53, 54
+OP_STATIC_CHECK, OP_FORMAT_RUN, OP_DEBUG_RUN = 55, 56, 57
+OP_ARTIFACT_INFO, OP_DIFF_PREVIEW = 58, 59
 # The interface-only opcodes are deliberately NOT listed: those calls are built from
 # the opcode and argspec the OS published, so the registry decides what gets exercised.
 
@@ -126,20 +135,38 @@ CAP_OBS, CAP_FS_READ, CAP_FS_WRITE, CAP_AI = 1 << 4, 1 << 5, 1 << 6, 1 << 7
 # that it effectively receives every capability bit that currently exists; pinning it
 # here means that fact cannot quietly change without this test saying so.
 CAP_BASELINE = CAP_CONSOLE | CAP_IPC | CAP_OBS | CAP_FS_READ
+APPROVAL_KEY = bytes.fromhex(
+    '00112233445566778899aabbccddeeff'
+    '00112233445566778899aabbccddeeff'
+)
+# Test-only provisioning input; production launchers must provide a protected
+# SUTRA_APPROVAL_KEY_FILE instead.
+os.environ.setdefault('SUTRA_APPROVAL_KEY_HEX', APPROVAL_KEY.hex())
+LAST_CHALLENGE = None
 SVC_CAPS     = CAP_BASELINE | CAP_AI | CAP_FS_WRITE | CAP_PROC | CAP_FB
 
 # What the registry must claim it can really do. Stated HERE, so if ai_tools.c ever
 # marked a web/package tool implemented, this test fails instead of believing it.
 EXPECT_IMPLEMENTED = {
-    'fs.read', 'fs.write', 'fs.exists', 'workspace.list',
+    'fs.read', 'fs.write', 'fs.exists', 'fs.edit', 'fs.patch', 'fs.rollback', 'fs.mkdir',
+    'workspace.list',
     'system.observe', 'system.inspect', 'system.screen', 'system.context',
     'process.spawn', 'process.wait',
     'project.detect', 'project.deps',
+    'vcs.inspect',
+    'process.terminate',
+    'build.invoke', 'test.run', 'build.log', 'diagnostics.capture',
+    'diagnostics.parse', 'static.check', 'format.run', 'debug.run',
+    'artifact.inspect', 'diff.preview',
 }
 EXPECT_CAPS = {
     'fs.read':        CAP_FS_READ,
     'fs.write':       CAP_FS_READ | CAP_FS_WRITE,
     'fs.exists':      CAP_FS_READ,
+    'fs.edit':        CAP_FS_READ | CAP_FS_WRITE,
+    'fs.patch':       CAP_FS_READ | CAP_FS_WRITE,
+    'fs.rollback':    CAP_FS_READ | CAP_FS_WRITE,
+    'fs.mkdir':       CAP_FS_READ,
     'workspace.list': CAP_FS_READ,
     'system.observe': CAP_OBS,
     'system.inspect': CAP_OBS,
@@ -149,6 +176,18 @@ EXPECT_CAPS = {
     'process.wait':   CAP_PROC,
     'project.detect': CAP_FS_READ,
     'project.deps':   CAP_FS_READ,
+    'build.invoke':   CAP_FS_READ | CAP_PROC,
+    'test.run':       CAP_FS_READ | CAP_PROC,
+    'process.terminate': CAP_PROC,
+    'build.log':      CAP_FS_READ,
+    'diagnostics.capture': CAP_FS_READ,
+    'diagnostics.parse': CAP_FS_READ,
+    'static.check':   CAP_FS_READ | CAP_PROC,
+    'format.run':     CAP_FS_READ | CAP_PROC,
+    'debug.run':      CAP_FS_READ | CAP_PROC,
+    'artifact.inspect': CAP_FS_READ,
+    'diff.preview':   CAP_FS_READ,
+    'vcs.inspect':    CAP_FS_READ,
 }
 
 # The argument shape each tool must PUBLISH (ai_argspec(), 5th TOOLS argument).
@@ -157,15 +196,23 @@ EXPECT_CAPS = {
 # frames the OS refuses. '-' means the tool takes no arguments.
 EXPECT_ARGSPEC = {
     'fs.read': 'path,u64',   'fs.write': 'path,str',  'fs.exists': 'path',
+    'fs.edit': 'path,str',   'fs.patch': 'path,str,str',
+    'fs.rollback': 'path',
+    'fs.mkdir': 'path',
     'workspace.list': '-',   'system.observe': 'u64', 'system.inspect': '-',
     'system.screen': '-',    'system.context': '-',   'process.spawn': 'path',
     'process.wait': 'u64',   'web.search': 'str',     'web.fetch': 'str',
     'web.read': 'str',       'pkg.discover': 'str',   'pkg.install': 'str',
-    'pkg.remove': 'str',     'build.invoke': 'str',   'test.run': 'str',
+    'pkg.remove': 'str',     'build.invoke': 'str',       'test.run': 'str', 'build.log': 'str', 'diagnostics.capture': 'str',
+    'diagnostics.parse': 'path', 'static.check': 'str', 'format.run': 'str',
+    'debug.run': 'str', 'artifact.inspect': 'path',
+    'diff.preview': 'path,str,str',
+    'vcs.inspect': 'path', 'process.terminate': 'u64',
     'project.detect': '-',   'project.deps': '-',     'process.terminate': 'u64',
 }
 
-# The RESULT CONTRACT each tool must publish (6th TOOLS argument, ai_contract_word()):
+# The RESULT CONTRACT each tool must publish (6th TOOLS argument, ai_contract_word());
+# the 7th argument carries packed mutation/resource policy:
 # what its output looks like, which tool independently confirms a change it makes, and
 # which failures are real for it. Only the entries the model's behaviour depends on are
 # pinned by name; the general invariants every row must satisfy are checked separately
@@ -175,6 +222,9 @@ EXPECT_CONTRACT = {
     'fs.read':        (OUT_TEXT, '',               {E_NOENT, E_IO, E_INVAL}),
     'fs.write':       (OUT_TEXT, 'fs.read',        {E_EXISTS, E_VERIFY, E_NOSPC}),
     'fs.exists':      (OUT_TEXT, '',               {E_INVAL}),
+    'fs.edit':        (OUT_KV,   'fs.read',        {E_NOENT, E_IO, E_VERIFY}),
+    'fs.patch':       (OUT_KV,   'fs.read',        {E_NOENT, E_IO, E_VERIFY}),
+    'fs.rollback':    (OUT_KV,   'fs.read',        {E_NOENT, E_IO, E_VERIFY, E_UNSUPPORTED}),
     'workspace.list': (OUT_KV,   '',               {E_INVAL}),
     # system.observe declares INVAL and NOT denied: sys_obs_poll()'s only negative is
     # an ambiguous -1, so the handler must not name a cause it cannot know.
@@ -186,6 +236,19 @@ EXPECT_CONTRACT = {
     # process.wait REAPS the child, so it changes the process table too and must
     # publish how that change can be confirmed.
     'process.wait':   (OUT_KV,   'system.inspect', {E_NOENT, E_INVAL}),
+    'build.invoke':   (OUT_KV,   'system.inspect', {E_NOENT, E_INVAL, E_IO, E_VERIFY}),
+    'test.run':       (OUT_KV,   'system.inspect', {E_NOENT, E_INVAL, E_IO, E_VERIFY}),
+    'build.log':      (OUT_TEXT, '',               {E_NOENT, E_INVAL, E_IO, E_NOSPC}),
+    'diagnostics.capture': (OUT_TEXT, '',          {E_NOENT, E_INVAL, E_IO, E_NOSPC}),
+    'diagnostics.parse': (OUT_KV, '',              {E_NOENT, E_INVAL, E_IO, E_NOSPC}),
+    'static.check':   (OUT_KV, 'system.inspect',   {E_NOENT, E_INVAL, E_IO, E_VERIFY}),
+    'format.run':     (OUT_KV, 'system.inspect',   {E_NOENT, E_INVAL, E_IO, E_VERIFY}),
+    'debug.run':      (OUT_KV, 'system.inspect',   {E_NOENT, E_INVAL, E_IO, E_VERIFY}),
+    'artifact.inspect': (OUT_KV, '',               {E_NOENT, E_INVAL, E_IO, E_NOSPC}),
+    'diff.preview':   (OUT_KV, '',                  {E_NOENT, E_INVAL, E_IO, E_NOSPC}),
+    'fs.mkdir':       (OUT_TEXT, '',                 {E_INVAL, E_UNSUPPORTED}),
+    'vcs.inspect':    (OUT_TEXT, '',                 {E_INVAL, E_UNSUPPORTED}),
+    'process.terminate': (OUT_TEXT, 'system.inspect', {E_INVAL, E_DENIED, E_NOENT}),
 }
 # A tool that can change the machine must publish HOW to confirm the change (R11: never
 # claim success without an independent observation).
@@ -196,6 +259,8 @@ KEEP_DATA    = b'pre-existing file the G-E writer must not clobber\n'
 CHILD_EXIT   = 42
 AI_OUT_PATH  = '/AIOUT.TXT'
 AI_OUT_TEXT  = 'SUTRA AI wrote this through the tool registry.'
+AI_EDITED_TEXT = 'SUTRA AI edited this through a verified replacement.'
+AI_FINAL_TEXT = 'SUTRA AI patched this through a verified replacement.'
 
 # workspace.list must find these, and each is known for an INDEPENDENT reason: the
 # fixture generator copies SCRATCH.TAG / KEEP.TXT / CHILD.ELF, main() copies
@@ -220,17 +285,25 @@ INSPECT_STATES = {'new', 'run', 'ready', 'blocked', 'zombie'}
 #   - `names=` comes FIRST and must not answer a query for `name` (prefix, not key);
 #   - the deps value contains '=' characters, which must not be read as a new key;
 #   - `type=` has trailing blanks that are not part of what the project declared;
-#   - there is NO `test=` line, so declared_test must be absent rather than guessed;
+#   - `test=` is explicit, so the runner must not guess it from `build=`;
 #   - `note=` is a key the OS does not know: it must be ignored, not echoed.
 PRJ_PATH  = '/SUTRA.PRJ'
 PRJ_NAME  = 'demo workspace'
 PRJ_TYPE  = 'freestanding-c'
 PRJ_BUILD = '/CHILD.ELF'
 PRJ_DEPS  = 'libfoo=1.2 libbar=0.9'
+BUILD_LOG = '/BUILD.LOG'
+DIAG_LOG  = '/DIAGS.TXT'
 PRJ_DATA  = ('names=NOT the project name\r\n'
              'name=' + PRJ_NAME + '\n'
              'type=' + PRJ_TYPE + '   \n'
              'build=' + PRJ_BUILD + '\n'
+             'test=' + PRJ_BUILD + '\n'
+             'analyze=' + PRJ_BUILD + '\n'
+             'format=' + PRJ_BUILD + '\n'
+             'debug=' + PRJ_BUILD + '\n'
+             'build_log=' + BUILD_LOG + '\n'
+             'diagnostics=' + DIAG_LOG + '\n'
              'deps=' + PRJ_DEPS + '\t\n'
              'note=nothing in the OS reads this key\n')
 
@@ -379,7 +452,25 @@ class Session:
         return self.seq
 
     def _reply(self, label, kind, opcode, args, want_kind, crc_ok=True, want_seq=None):
-        sent = self._send(kind, opcode, args, crc_ok)
+        if (kind == K_ACTION and want_kind == K_RESULT and LAST_CHALLENGE is not None and
+                opcode in self.by_op):
+            tool = self.by_op[opcode][1]
+            if tool['policy'] & (1 << 8):
+                self.seq += 1
+                action_frame = frame(kind, self.seq, opcode, args, crc_ok)
+                token = hmac.new(APPROVAL_KEY,
+                                 struct.pack('<Q', LAST_CHALLENGE) + action_frame,
+                                 hashlib.sha256).hexdigest()
+                self.seq += 1
+                self.br.send(frame(K_APPROVAL, self.seq, opcode,
+                                    (a_u64(self.seq - 1), a_u64(opcode),
+                                     a_str(token))))
+                self.br.send(action_frame)
+                sent = self.seq - 1
+            else:
+                sent = self._send(kind, opcode, args, crc_ok)
+        else:
+            sent = self._send(kind, opcode, args, crc_ok)
         try:
             r = self.br.next_frame()
         except (TimeoutError, ValueError) as exc:
@@ -394,6 +485,57 @@ class Session:
             self.problems.append('%s: reply seq=0x%X, expected 0x%X'
                                  % (label, r['seq'], expect_seq))
         return r
+
+    def approval_case(self, label, path, text, mode):
+        """Exercise the guest's approval binding without allowing an unapproved
+        mutation to reach its handler."""
+        args = (a_path(path), a_str(text))
+        self.seq += 1
+        action_seq = self.seq
+        action = frame(K_ACTION, action_seq, OP_FS_WRITE, args)
+        token_key = APPROVAL_KEY if mode != 'wrong_key' else b'wrong-operator-key'
+        token = hmac.new(token_key,
+                         struct.pack('<Q', LAST_CHALLENGE) + action,
+                         hashlib.sha256).hexdigest()
+        approval_seq = action_seq + 1
+        approval_action_seq = action_seq
+        approval_opcode = OP_FS_WRITE
+        if mode == 'wrong_sequence':
+            approval_action_seq += 1
+        elif mode == 'wrong_opcode':
+            approval_opcode += 1
+        if mode == 'malformed_token':
+            token = token[:-1]
+        approval = frame(K_APPROVAL, approval_seq, OP_FS_WRITE,
+                         (a_u64(approval_action_seq), a_u64(approval_opcode),
+                          a_str(token)))
+        self.seq = approval_seq
+        self.br.send(approval)
+        if mode == 'malformed_token':
+            r = self.br.next_frame()
+            if r['kind'] != K_ERROR or r['args'][:2] != [10, 'approval']:
+                self.problems.append('%s: malformed token reply=%r' % (label, r))
+            return
+        action_to_send = action
+        if mode == 'modified_action':
+            action_to_send = frame(K_ACTION, action_seq, OP_FS_WRITE,
+                                    (a_path(path), a_str(text + '-modified')))
+        self.br.send(action_to_send)
+        r = self.br.next_frame()
+        if mode == 'replay':
+            if r['kind'] != K_RESULT or r['args'][0] != E_OK:
+                self.problems.append('%s: valid approval did not execute, got %r'
+                                     % (label, r))
+        elif r['kind'] != K_ERROR or r['args'][:2] != [14, 'approval']:
+            self.problems.append('%s: expected authenticated approval refusal, got %r'
+                                 % (label, r))
+        if mode == 'replay':
+            self.br.send(approval)
+            self.br.send(action)
+            r = self.br.next_frame()
+            if r['kind'] != K_ERROR or r['args'][:2] != [14, 'approval']:
+                self.problems.append('%s replay: expected one-time-use refusal, got %r'
+                                     % (label, r))
 
     def refused(self, label, rej, kind=K_ACTION, opcode=0, args=(), crc_ok=True,
                 want_seq=None):
@@ -462,19 +604,26 @@ def handshake(br, problems):
         problems.append('HELLO args are %r, expected [schema-id, n_tools]' % (f['args'],))
         return None, {}
     schema_id, n_tools = f['args'][0], f['args'][1]
+    global LAST_CHALLENGE
+    match = re.search(r'\bchallenge=([0-9]+)\b', schema_id)
+    if match is None:
+        problems.append('HELLO banner did not publish an operator challenge')
+    else:
+        LAST_CHALLENGE = int(match.group(1))
     tools = {}
     for i in range(n_tools):
         t = br.next_frame()
         if t['kind'] != K_TOOLS:
             problems.append('tool frame %d was kind=%d, expected TOOLS' % (i, t['kind']))
             break
-        if len(t['args']) != 6:
+        if len(t['args']) != 7:
             problems.append('TOOLS args are %r' % (t['args'],))
             break
         cw = t['args'][5]
         tools[t['args'][0]] = {'opcode': t['opcode'], 'impl': t['args'][1],
                                'caps': t['args'][2], 'summary': t['args'][3],
                                'argspec': t['args'][4],
+                               'policy': t['args'][6],
                                'out': (cw >> CW_OUT_SHIFT) & CW_OUT_MASK,
                                'verify': (cw >> CW_VERIFY_SHIFT) & CW_VERIFY_MASK,
                                'errs': (cw >> CW_ERR_SHIFT) & CW_ERR_MASK}
@@ -599,6 +748,8 @@ def drive(br, tools):
     s.refused('fs.read with 1 arg', 'argc', opcode=OP_FS_READ, args=[a_path('/KEEP.TXT')])
     s.refused('fs.exists STR not PATH', 'argtype', opcode=OP_FS_EXISTS,
               args=[a_str('/KEEP.TXT')])
+    s.refused('fs.exists traversal path', 'path', opcode=OP_FS_EXISTS,
+              args=[a_path('/../PASSWD')], want_seq=0)
     s.refused('kind=RESULT not ACTION', 'kind', kind=K_RESULT, opcode=OP_FS_EXISTS,
               args=[a_path('/KEEP.TXT')])
 
@@ -609,10 +760,36 @@ def drive(br, tools):
     s.call('fs.read /KEEP.TXT', OP_FS_READ, [a_path('/KEEP.TXT'), a_u64(64)],
            want_out=expected_fs_read(KEEP_DATA))
 
+    # Approval is bound to the exact session challenge, action sequence, opcode,
+    # and action bytes, and each accepted approval is consumed exactly once.
+    s.approval_case('approval wrong key', '/AUTHBAD1.TXT', 'one', 'wrong_key')
+    s.approval_case('approval wrong sequence', '/AUTHBAD2.TXT', 'two', 'wrong_sequence')
+    s.approval_case('approval wrong opcode', '/AUTHBAD3.TXT', 'three', 'wrong_opcode')
+    s.approval_case('approval modified action', '/AUTHBAD4.TXT', 'four', 'modified_action')
+    s.approval_case('approval malformed token', '/AUTHBAD5.TXT', 'five', 'malformed_token')
+    s.approval_case('approval replay', '/AUTHOK.TXT', 'accepted once', 'replay')
+
     s.call('fs.write /AIOUT.TXT', OP_FS_WRITE, [a_path(AI_OUT_PATH), a_str(AI_OUT_TEXT)],
-           want_out='wrote %d bytes, verified by re-read' % len(AI_OUT_TEXT))
+           want_prefix='wrote %d bytes, verified by re-read after_hash=0x'
+           % len(AI_OUT_TEXT))
     s.call('fs.read /AIOUT.TXT back', OP_FS_READ, [a_path(AI_OUT_PATH), a_u64(200)],
            want_out=AI_OUT_TEXT)
+    edited = AI_EDITED_TEXT
+    s.call('fs.edit /AIOUT.TXT', OP_FS_EDIT,
+           [a_path(AI_OUT_PATH), a_str(edited)],
+           want_prefix='edited=1 bytes=')
+    s.call('fs.read /AIOUT.TXT after edit', OP_FS_READ,
+           [a_path(AI_OUT_PATH), a_u64(200)], want_out=edited)
+    patched = AI_FINAL_TEXT
+    s.call('fs.patch /AIOUT.TXT', OP_FS_PATCH,
+           [a_path(AI_OUT_PATH), a_str('edited'), a_str('patched')],
+           want_prefix='patched=1 offset=')
+    s.call('fs.read /AIOUT.TXT after patch', OP_FS_READ,
+           [a_path(AI_OUT_PATH), a_u64(200)], want_out=patched)
+    s.call('fs.rollback /AIOUT.TXT', OP_FS_ROLLBACK,
+           [a_path(AI_OUT_PATH)], want_prefix='rolled_back=1 bytes=')
+    s.call('fs.read /AIOUT.TXT after rollback', OP_FS_READ,
+           [a_path(AI_OUT_PATH), a_u64(200)], want_out=edited)
     # FAT16 here is create-only (kernel/fs/vfs.c): a second write is a real refusal.
     s.call('fs.write /AIOUT.TXT again', OP_FS_WRITE,
            [a_path(AI_OUT_PATH), a_str('overwrite attempt')], want_err=E_EXISTS)
@@ -647,7 +824,7 @@ def drive(br, tools):
         if '[+' not in ws['out'] and len(names) != total:
             s.problems.append('workspace.list said entries=%d but listed %d name(s) with '
                               'no truncation note: %r' % (total, len(names), ws['out']))
-    # ---- every interface-only tool, refused for real (step 9) --------------------
+    # ---- every remaining interface-only tool, refused for real (step 9) ----------
     # Each call here is WELL FORMED: the argument types come from the argspec the OS
     # itself published, and the caps these rows declare are caps the service really
     # holds, so the validator has no reason to reject the frame. The refusal can
@@ -673,8 +850,8 @@ def drive(br, tools):
     # --- §4: the project's OWN manifest, and nothing SUTRA guessed ---------------
     # Every value below was written by this test into /SUTRA.PRJ before boot, so a
     # match proves the OS read the file. The absences prove as much as the matches:
-    # no declared_test (the manifest has no test= line) and no note (a key the OS
-    # does not know), so nothing was filled in on the project's behalf.
+    # declared_test must match the explicit test= line, and no note (a key the OS
+    # does not know) may be echoed, so nothing is filled in on the project's behalf.
     det = s.call('project.detect', OP_PROJ_DETECT, [], want_prefix='manifest=/SUTRA.PRJ')
     if det:
         out = det['out']
@@ -683,9 +860,9 @@ def drive(br, tools):
             if ('declared_%s=%s' % (key, val)) not in out:
                 s.problems.append('project.detect did not report declared_%s=%r from the '
                                   'real manifest: %r' % (key, val, out))
-        if 'declared_test' in out:
-            s.problems.append('project.detect reported a test= the manifest never '
-                              'declared: %r' % (out,))
+        if 'declared_test=%s' % PRJ_BUILD not in out:
+            s.problems.append('project.detect did not report the explicit test= line: %r'
+                              % (out,))
         if 'NOT the project name' in out:
             s.problems.append('project.detect read the names= line as name=: %r' % (out,))
         if 'note' in out or 'nothing in the OS reads' in out:
@@ -696,6 +873,33 @@ def drive(br, tools):
         if ('declared_type=%s declared_build=%s' % (PRJ_TYPE, PRJ_BUILD)) not in out:
             s.problems.append('project.detect did not trim the trailing blanks of '
                               'type=: %r' % (out,))
+    s.call('build.invoke default', OP_BUILD_INVOKE, [a_str('default')],
+           want_err=E_VERIFY, want_prefix='result=build path=/CHILD.ELF pid=')
+    s.call('test.run manifest', OP_TEST_RUN, [a_str('manifest')],
+           want_err=E_VERIFY, want_prefix='result=test path=/CHILD.ELF pid=')
+    s.call('static.check manifest', OP_STATIC_CHECK, [a_str('manifest')],
+           want_err=E_VERIFY, want_prefix='result=analyze path=/CHILD.ELF pid=')
+    s.call('format.run default', OP_FORMAT_RUN, [a_str('default')],
+           want_err=E_VERIFY, want_prefix='result=format path=/CHILD.ELF pid=')
+    s.call('debug.run manifest', OP_DEBUG_RUN, [a_str('manifest')],
+           want_err=E_VERIFY, want_prefix='result=debug path=/CHILD.ELF pid=')
+    s.call('build.log manifest', OP_BUILD_LOG, [a_str('manifest')],
+           want_prefix='bytes=21 text=gcc: build completed\\n')
+    s.call('diagnostics.capture manifest', OP_DIAG_CAPTURE, [a_str('manifest')],
+           want_prefix='bytes=76 text=main.c:12:7: error: missing semicolon\\n')
+    s.call('diagnostics.parse /DIAGS.TXT', OP_DIAG_PARSE,
+           [a_path(DIAG_LOG)], want_prefix='diagnostics=2 first=main.c:12:7: error:')
+    s.call('artifact.inspect /BUILD.LOG', OP_ARTIFACT_INFO,
+           [a_path(BUILD_LOG)], want_prefix='artifact=/BUILD.LOG bytes=21')
+    s.call('diff.preview /AIOUT.TXT', OP_DIFF_PREVIEW,
+           [a_path(AI_OUT_PATH), a_str(AI_EDITED_TEXT),
+            a_str(AI_FINAL_TEXT)], want_prefix='diff=changed offset=9 current_bytes=52 proposed_bytes=53')
+    s.call('fs.mkdir /SRC', OP_FS_MKDIR, [a_path('/SRC')],
+           want_err=E_UNSUPPORTED, want_prefix='directory_creation=unsupported')
+    s.call('vcs.inspect /STATUS', OP_VCS_INSPECT, [a_path('/STATUS')],
+           want_err=E_UNSUPPORTED, want_prefix='vcs=unsupported')
+    s.call('process.terminate 1', OP_PROC_KILL, [a_u64(1)],
+           want_err=E_DENIED, want_prefix='process_termination=refused')
     dep = s.call('project.deps', OP_PROJ_DEPS, [], want_prefix='declared_deps=')
     if dep:
         out = dep['out']
@@ -729,6 +933,15 @@ def drive(br, tools):
                 or scr['out'].startswith('changed ')):
             s.problems.append('system.screen said %r — not a real Vision verdict'
                               % scr['out'])
+
+    hang = s.call('process.spawn /HANG.ELF', OP_PROC_SPAWN, [a_path('/HANG.ELF')],
+                  want_prefix='pid=')
+    if hang:
+        hang_pid = int(hang['out'].split('=')[1])
+        s.call('process.terminate HANG', OP_PROC_KILL, [a_u64(hang_pid)],
+               want_prefix='process_termination=requested pid=')
+        s.call('process.wait HANG', OP_PROC_WAIT, [a_u64(hang_pid)],
+               want_out='pid=%d exit=143' % hang_pid)
 
     sp = s.call('process.spawn /CHILD.ELF', OP_PROC_SPAWN, [a_path('/CHILD.ELF')],
                 want_prefix='pid=')
@@ -822,7 +1035,7 @@ def mtools_read(img, name):
 def main():
     # Build, rather than merely check for existence: an ELF older than its source
     # would let this test "prove" a binary the repo no longer contains.
-    for target in ('iso', INIT_ELF, SVC_ELF):
+    for target in ('iso', INIT_ELF, SVC_ELF, 'user/ipc_recv.elf'):
         r = subprocess.run(['make', 'CC=gcc', 'LD=gcc', target],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if r.returncode != 0:
@@ -840,12 +1053,23 @@ def main():
                     '--scratch'], check=True)
     subprocess.run(['mcopy', '-i', FAT_IMG, '-o', INIT_ELF, '::/INIT.ELF'], check=True)
     subprocess.run(['mcopy', '-i', FAT_IMG, '-o', SVC_ELF, '::/AI_SVC.ELF'], check=True)
+    subprocess.run(['mcopy', '-i', FAT_IMG, '-o', 'user/ipc_recv.elf',
+                    '::/HANG.ELF'], check=True)
     # The project's own manifest, written here so the OS can only report what a real
     # project declared. mcopy takes it from a temp file so the exact bytes above --
     # trailing blanks and CRLF included -- are what lands on the FAT16 image.
     with open(PRJ_TMP, 'w', newline='') as f:
         f.write(PRJ_DATA)
     subprocess.run(['mcopy', '-i', FAT_IMG, '-o', PRJ_TMP, '::' + PRJ_PATH], check=True)
+    with open('/tmp/sutra_v08_build.log', 'w', newline='') as f:
+        f.write('gcc: build completed\n')
+    with open('/tmp/sutra_v08_diags.txt', 'w', newline='') as f:
+        f.write('main.c:12:7: error: missing semicolon\n'
+                'main.c:18:3: warning: unused variable\n')
+    subprocess.run(['mcopy', '-i', FAT_IMG, '-o', '/tmp/sutra_v08_build.log',
+                    '::' + BUILD_LOG], check=True)
+    subprocess.run(['mcopy', '-i', FAT_IMG, '-o', '/tmp/sutra_v08_diags.txt',
+                    '::' + DIAG_LOG], check=True)
 
     qemu = subprocess.Popen(
         [
@@ -955,9 +1179,25 @@ def main():
 
     n_rejected = serial.count('[ai-svc] REJECTED')
     n_refused = serial.count('[ai-svc] REFUSED')
-    if n_rejected != 2 or n_refused != 4:
+    if n_rejected != 3 or n_refused != 4:
         problems.append('guest logged %d decode rejections + %d validator refusals, '
-                        'expected 2 + 4' % (n_rejected, n_refused))
+                        'expected 3 + 4' % (n_rejected, n_refused))
+    n_approval_rejects = serial.count('[audit] approval result=reject_auth')
+    if n_approval_rejects != 5:
+        problems.append('guest logged %d authenticated approval denials, expected 5'
+                        % n_approval_rejects)
+    if '[audit] approval result=reject_malformed' not in serial:
+        problems.append('guest did not audit the malformed approval token')
+
+    # Every mutation-capable registry row must leave an audit record, including
+    # unsupported and failed actions. Read-only observations deliberately do not
+    # appear here; kernel capability-denial records remain a separate audit stream.
+    for audit_tool in (
+            'fs.write', 'fs.edit', 'fs.patch', 'fs.rollback', 'fs.mkdir',
+            'build.invoke', 'test.run', 'static.check', 'format.run', 'debug.run',
+            'process.terminate', 'process.spawn', 'process.wait'):
+        if '[audit] mutation tool=%s ' % audit_tool not in serial:
+            problems.append('missing mutation audit event for %s' % audit_tool)
 
     # The interface-only refusals, counted in ring 3 rather than on the wire: each
     # DISPATCHED (so it passed the validator) and each answered not_implemented.
@@ -1012,9 +1252,9 @@ def main():
     if wrote is None:
         problems.append('mtools could NOT read AIOUT.TXT out of the image — the file the '
                         'AI reported as "verified by re-read" is not really on the disk')
-    elif wrote != AI_OUT_TEXT.encode('ascii'):
-        problems.append('AIOUT.TXT on disk is %r, the AI reported writing %r'
-                        % (wrote, AI_OUT_TEXT))
+    elif wrote != AI_EDITED_TEXT.encode('ascii'):
+        problems.append('AIOUT.TXT on disk is %r, the AI reported final contents %r'
+                        % (wrote, AI_EDITED_TEXT))
     keep = mtools_read(FAT_IMG, 'KEEP.TXT')
     if keep != KEEP_DATA:
         problems.append('KEEP.TXT changed: %r != %r — the AI path clobbered a '
@@ -1068,7 +1308,7 @@ def main():
     print('  Real process: spawned /CHILD.ELF as pid %s and read back its real exit '
           'status %d.' % (notes.get('child_pid'), CHILD_EXIT))
     print('  mtools (outside the VM) confirms AIOUT.TXT == %r on the FAT16 image.'
-          % AI_OUT_TEXT)
+          % AI_EDITED_TEXT)
     print('  Not claimed: no model ran. The host end here is a labelled test driver.')
     return 0
 

@@ -109,11 +109,21 @@
  */
 #define SYS_PROC_STAT 19ULL
 #define SYS_DIR_LIST  20ULL
+/* SYS_FILE_SEEK (21): rdi=fd, rsi=absolute byte offset. This is required by
+ * the native model service to address safetensors tensors without rereading
+ * every preceding tensor. The offset is bounded by the existing uint32 VFS
+ * file-size ABI, which covers the current 1.19 GiB package. */
+#define SYS_FILE_SEEK  21ULL
+#define SYS_PROC_KILL  22ULL
+/* SYS_UPTIME_MS (23): monotonic milliseconds since timer initialization.
+ * This is intentionally capability-free so bounded userspace deadlines use
+ * the kernel's calibrated PIT clock rather than guessing the TSC frequency. */
+#define SYS_UPTIME_MS   23ULL
 
 /* Upper bound on a SYS_DIR_LIST path, including the NUL. A guard on the
  * copy_from_user staging buffer, not a filesystem limit: mount prefixes are at
  * most VFS_PREFIX_MAX and the only real argument is "/". */
-#define SYSCALL_DIRPATH_MAX 64ULL
+#define SYSCALL_DIRPATH_MAX 512ULL
 
 /* The only file descriptor F-D understands: standard output -> serial. */
 #define SYSCALL_STDOUT_FD 1ULL
@@ -276,3 +286,49 @@ extern const uint8_t up_bad_write_kernel[];
 extern const uint8_t up_bad_write_kernel_end[];
 
 #endif /* BUDDY_SYSCALL_H */
+#define SYS_SOCKET 30ULL
+#define SYS_CONNECT 31ULL
+#define SYS_SEND 32ULL
+#define SYS_RECV 33ULL
+#define SYS_DNS_RESOLVE 34ULL
+#define SYS_SOCKET_CLOSE 35ULL
+#define SYS_NET_STATE 36ULL
+#define SYS_POWEROFF 40ULL
+/* SYS_MKDIR (46): rdi=absolute path. Requires CAP_FS_WRITE (same authority as
+ * SYS_FILE_WRITE). Creates one subdirectory whose parent already exists; the FAT
+ * backend journals it exactly like a file create. Returns 0, or -errno
+ * (BUDDY_EINVAL/EEXIST/ENOSPC/EPERM/EIO). 46 is the next free number after the
+ * 44/45 non-blocking IPC pair. */
+#define SYS_MKDIR 46ULL
+
+/* Report-only CPU utilisation meter: copies {busy_ticks, total_ticks} (uint64[2])
+ * to rdi. No capability required (same class as the 41/42/43 report-only calls). */
+#define SYS_CPU_UTIL 47ULL
+
+/* Report-only volume capacity: copies {total_bytes, free_bytes} (uint64[2]) of the
+ * mounted FAT volume to rdi. No capability required (same report-only class as 47);
+ * reads the FAT free-cluster count, mutates nothing. Returns 0 or -1. */
+#define SYS_DISK_STAT 48ULL
+
+/* SYS_UNLINK (49): rdi=absolute path. Requires CAP_FS_WRITE (same authority as
+ * SYS_MKDIR / SYS_FILE_WRITE). Permanently removes a file or an EMPTY directory;
+ * the FAT backend journals it (dir-entry free is the commit point). Returns 0, or
+ * -errno (EINVAL/ENOENT/EPERM/EIO; ENOTEMPTY and EFBIG surface as EINVAL/EIO). */
+#define SYS_UNLINK 49ULL
+
+/* SYS_RENAME (50): rdi=old absolute path, rsi=new absolute path. Requires
+ * CAP_FS_WRITE. Relinks with no data copy (moving a large file is O(1)) — this is
+ * how a file/dir is moved to the Recycle Bin and back. Returns 0, or -errno
+ * (EINVAL/ENOENT/EEXIST/ENOSPC/EPERM/EIO). */
+#define SYS_RENAME 50ULL
+
+/* SYS_HOST_CURSOR (51): no args. Returns 1 if the host is compositing the
+ * hardware cursor (VMMDev absolute-mouse accepted), else 0. Userspace suppresses
+ * its own software cursor when this is 1 so there is exactly one cursor. */
+#define SYS_HOST_CURSOR 51ULL
+
+/* SYS_DISPLAY_POLL (52): no args. Polls the VirtualBox host display size,
+ * applies a changed VBoxVGA mode, and maps any newly required framebuffer pages
+ * into the calling process. Requires CAP_FB. Returns 1 if resized, 0 if unchanged
+ * or unavailable, and a negative error if the request or mapping failed. */
+#define SYS_DISPLAY_POLL 52ULL

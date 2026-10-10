@@ -21,8 +21,11 @@
 #include "../drivers/rtl8139.h"
 #include "../drivers/ai_bridge.h"
 #include "../net/net.h"
+#include "../net/netif.h"
+#include "../net/socket.h"
 #include "../fs/block.h"
 #include "../fs/fat.h"
+#include "../fs/mbr.h"
 #include "../fs/vfs.h"
 #include "../arch/x86_64/cpu/gdt.h"
 #include "../arch/x86_64/mm/vmm.h"
@@ -550,6 +553,16 @@ static void fat_write_selftest(struct fat_fs *fs)
  */
 #define VFS_TXT_LEN 3000u
 static uint8_t g_vfs_chunk[512];
+
+/* Non-NULL callback for the Phase A /DOCS listing self-test: vfs_list requires a
+ * callback, but the self-test asserts only the returned entry count, so this does
+ * nothing. (The Files app / sys_dir_list use a real callback that stages names.) */
+static void vfs_selftest_noop_cb(void *ctx, const char *name, uint32_t size,
+                                 int is_dir)
+{
+    (void)ctx; (void)name; (void)size; (void)is_dir;
+}
+
 static void vfs_selftest(struct fat_fs *fs)
 {
     serial_write("\n[vfs] ===== v0.5 G-E minimal VFS self-test (open/read/write/close) =====\n");
@@ -678,6 +691,869 @@ static void vfs_selftest(struct fat_fs *fs)
         }
     }
 
+    /* 4. Phase A read-side subdirectory traversal (proven through the REAL block
+     *    path, not a host mirror — fat_resolve descends actual directory clusters).
+     *    /DOCS/README.TXT is one level deep, /DOCS/NOTES/A.TXT is two. Each is
+     *    streamed by the leaf's first cluster (resolved at open) and digested; the
+     *    harness (vfs_test.py) recomputes the length+djb2 from the SUBDIR_FILES
+     *    contract, so a wrong descent produces a wrong digest, not a silent pass. */
+    static const char *const subdir_paths[] = { "/DOCS/README.TXT",
+                                                "/DOCS/NOTES/A.TXT" };
+    for (unsigned si = 0; si < 2u; si++) {
+        int sfd = -1;
+        int sopen = vfs_open(subdir_paths[si], VFS_O_RDONLY, &sfd);
+        if (sopen != 0) {
+            serial_write("[vfs] open ");
+            serial_write(subdir_paths[si]);
+            serial_write(" RDONLY FAILED rc=-");
+            serial_write_dec64((uint64_t)(-sopen));
+            serial_write("\n");
+            pass = 0;
+            continue;
+        }
+        uint64_t djb2 = 5381u;
+        uint32_t total = 0;
+        int rok = 1;
+        for (;;) {
+            uint32_t got = 0;
+            int rrc = vfs_read(sfd, g_vfs_chunk, sizeof(g_vfs_chunk), &got);
+            if (rrc != 0) { rok = 0; break; }
+            if (got == 0) { break; }
+            for (uint32_t i = 0; i < got; i++) {
+                djb2 = ((djb2 << 5) + djb2) + (uint64_t)g_vfs_chunk[i];
+            }
+            total += got;
+        }
+        vfs_close(sfd);
+        if (!rok) {
+            serial_write("[vfs] subdir read FAILED (vfs_read error) for ");
+            serial_write(subdir_paths[si]);
+            serial_write("\n");
+            pass = 0;
+        } else {
+            serial_write("[vfs] subdir read ");
+            serial_write(subdir_paths[si]);
+            serial_write(" (");
+            serial_write_dec64(total);
+            serial_write(" bytes) djb2=");
+            serial_write_hex64(djb2);
+            serial_write("\n");
+        }
+    }
+
+    /* 4a. VFAT LONG-name read through the REAL block path: open each mtools-authored
+     *     long-named root file BY ITS LONG NAME (vfs_open -> fat_resolve LFN match,
+     *     4-char ext / mixed case an 8.3 reader could not see), stream it, digest it.
+     *     The harness recomputes length+djb2 from LONGNAME_FILES, so a broken LFN
+     *     reassembly yields a wrong digest (or an open failure), never a silent pass. */
+    static const char *const lfn_paths[] = { "/index.html", "/package.json",
+                                             "/Main.java" };
+    for (unsigned li = 0; li < 3u; li++) {
+        int lfd = -1;
+        int lopen = vfs_open(lfn_paths[li], VFS_O_RDONLY, &lfd);
+        if (lopen != 0) {
+            serial_write("[vfs] open ");
+            serial_write(lfn_paths[li]);
+            serial_write(" RDONLY FAILED rc=-");
+            serial_write_dec64((uint64_t)(-lopen));
+            serial_write("\n");
+            pass = 0;
+            continue;
+        }
+        uint64_t djb2 = 5381u;
+        uint32_t total = 0;
+        int rok = 1;
+        for (;;) {
+            uint32_t got = 0;
+            int rrc = vfs_read(lfd, g_vfs_chunk, sizeof(g_vfs_chunk), &got);
+            if (rrc != 0) { rok = 0; break; }
+            if (got == 0) { break; }
+            for (uint32_t i = 0; i < got; i++) {
+                djb2 = ((djb2 << 5) + djb2) + (uint64_t)g_vfs_chunk[i];
+            }
+            total += got;
+        }
+        vfs_close(lfd);
+        if (!rok) {
+            serial_write("[vfs] longname read FAILED (vfs_read error) for ");
+            serial_write(lfn_paths[li]);
+            serial_write("\n");
+            pass = 0;
+        } else {
+            serial_write("[vfs] longname read ");
+            serial_write(lfn_paths[li]);
+            serial_write(" (");
+            serial_write_dec64(total);
+            serial_write(" bytes) djb2=");
+            serial_write_hex64(djb2);
+            serial_write("\n");
+        }
+    }
+
+    /* 4b. List /DOCS (README.TXT + NOTES/). vfs_list descends the subdirectory
+     *     chain via fat_dir_list; a flat-root-only lister would return VFS_ENOTDIR
+     *     here. The return value is the entry count; the callback must be non-NULL
+     *     but the count alone is what we assert (harness expects 2). */
+    {
+        int docs_entries = vfs_list("/DOCS", vfs_selftest_noop_cb, 0);
+        serial_write("[vfs] list /DOCS -> ");
+        if (docs_entries < 0) {
+            serial_write("rc=-");
+            serial_write_dec64((uint64_t)(-docs_entries));
+            pass = 0;
+        } else {
+            serial_write_dec64((uint64_t)docs_entries);
+            serial_write(" entries");
+        }
+        serial_write("\n");
+    }
+
+    /* 5. Phase B write-into-subdirectory + mkdir, proven through the REAL block
+     *    path with the crash journal live. Steps: mkdir /WORK, create
+     *    /WORK/HELLO.TXT with a known formula, then read it BACK through the Phase
+     *    A read path (vfs_open + vfs_read stream by resolved first_cluster) and
+     *    digest it. The harness recomputes the length+djb2 independently, so a
+     *    wrong directory placement or a wrong write yields a wrong digest, not a
+     *    silent pass. fat_mkdir_path/fat_create_file_path take the in-mount
+     *    remainder (no leading '/'). */
+    {
+        int mk = fat_mkdir_path(fs, "WORK");
+        serial_write("[vfs] mkdir /WORK: rc=");
+        if (mk < 0) { serial_write("-"); serial_write_dec64((uint64_t)(-mk)); }
+        else serial_write_dec64((uint64_t)mk);
+        serial_write("\n");
+        if (mk != 0) pass = 0;
+
+        /* Known formula for /WORK/HELLO.TXT: byte[i] = (i*29 + 5) & 0xFF, 1500
+         * bytes (multi-cluster at 1-sector clusters -> proves chain writes too). */
+        const uint32_t WLEN = 1500u;
+        volatile uint8_t *src = (volatile uint8_t *)g_fat_filebuf;
+        for (uint32_t i = 0; i < WLEN; i++) src[i] = (uint8_t)((i * 29u + 5u) & 0xFFu);
+        int cr = fat_create_file_path(fs, "WORK/HELLO.TXT", g_fat_filebuf, WLEN);
+        serial_write("[vfs] create /WORK/HELLO.TXT (");
+        serial_write_dec64(WLEN);
+        serial_write(" bytes): rc=");
+        if (cr < 0) { serial_write("-"); serial_write_dec64((uint64_t)(-cr)); }
+        else serial_write_dec64((uint64_t)cr);
+        serial_write("\n");
+        if (cr != 0) pass = 0;
+
+        if (mk == 0 && cr == 0) {
+            int bfd = -1;
+            int bopen = vfs_open("/WORK/HELLO.TXT", VFS_O_RDONLY, &bfd);
+            if (bopen != 0) {
+                serial_write("[vfs] re-open /WORK/HELLO.TXT FAILED rc=-");
+                serial_write_dec64((uint64_t)(-bopen));
+                serial_write("\n");
+                pass = 0;
+            } else {
+                uint64_t djb2 = 5381u;
+                uint32_t total = 0;
+                int rok = 1;
+                for (;;) {
+                    uint32_t got = 0;
+                    int rrc = vfs_read(bfd, g_vfs_chunk, sizeof(g_vfs_chunk), &got);
+                    if (rrc != 0) { rok = 0; break; }
+                    if (got == 0) break;
+                    for (uint32_t i = 0; i < got; i++)
+                        djb2 = ((djb2 << 5) + djb2) + (uint64_t)g_vfs_chunk[i];
+                    total += got;
+                }
+                vfs_close(bfd);
+                if (!rok) { serial_write("[vfs] /WORK/HELLO.TXT read-back FAILED\n"); pass = 0; }
+                else {
+                    serial_write("[vfs] subdir write+read /WORK/HELLO.TXT (");
+                    serial_write_dec64(total);
+                    serial_write(" bytes) djb2=");
+                    serial_write_hex64(djb2);
+                    serial_write("\n");
+                    if (total != WLEN) pass = 0;
+                }
+            }
+            /* List /WORK -> should be exactly 1 entry (HELLO.TXT; ./.. are skipped). */
+            int we = vfs_list("/WORK", vfs_selftest_noop_cb, 0);
+            serial_write("[vfs] list /WORK -> ");
+            if (we < 0) { serial_write("rc=-"); serial_write_dec64((uint64_t)(-we)); pass = 0; }
+            else { serial_write_dec64((uint64_t)we); serial_write(" entries"); }
+            serial_write("\n");
+        }
+    }
+
+    /* 6. vfs_mkdir wrapper (the NEW code the ring-3 SYS_MKDIR path calls). Distinct
+     *    from step 5's raw fat_mkdir_path: this drives the VFS resolve + rc mapping.
+     *    Proof it made a REAL directory, not just returned 0: list the new dir (a
+     *    non-dir would be ENOTDIR, not 0 entries) AND write a file into it through the
+     *    VFS write path — vfs_open(WRONLY|CREAT) on a subdir path -> vfs_write ->
+     *    vfs_close — then read it back. This is the SAME path fs.write drives for the
+     *    AI, so it exercises the new vfs_open subdir-create branch (not the raw
+     *    fat_create_file_path). A wrong/absent dir yields an error or a wrong digest,
+     *    never a silent pass. */
+    {
+        int vm = vfs_mkdir("/VDIR");
+        serial_write("[vfs] vfs_mkdir /VDIR: rc=");
+        if (vm < 0) { serial_write("-"); serial_write_dec64((uint64_t)(-vm)); }
+        else serial_write_dec64((uint64_t)vm);
+        serial_write("\n");
+        if (vm != 0) pass = 0;
+
+        if (vm == 0) {
+            int ve = vfs_list("/VDIR", vfs_selftest_noop_cb, 0);
+            serial_write("[vfs] list /VDIR (fresh, empty) -> ");
+            if (ve < 0) { serial_write("rc=-"); serial_write_dec64((uint64_t)(-ve)); pass = 0; }
+            else { serial_write_dec64((uint64_t)ve); serial_write(" entries"); }
+            serial_write("\n");
+
+            /* Populate + write back through the VFS write path: byte[i] =
+             * (i*13 + 7) & 0xFF, 700 bytes. vfs_open(WRONLY|CREAT) on a subdir
+             * path is exactly the branch fs.write drives; staging commits on close. */
+            const uint32_t VLEN = 700u;
+            volatile uint8_t *vs = (volatile uint8_t *)g_fat_filebuf;
+            for (uint32_t i = 0; i < VLEN; i++) vs[i] = (uint8_t)((i * 13u + 7u) & 0xFFu);
+            int vwfd = -1;
+            int vcr = vfs_open("/VDIR/V.TXT", VFS_O_WRONLY | VFS_O_CREAT, &vwfd);
+            if (vcr == 0) {
+                uint32_t wrote = 0;
+                if (vfs_write(vwfd, g_fat_filebuf, VLEN, &wrote) != 0 || wrote != VLEN) vcr = -1;
+                if (vfs_close(vwfd) != 0) vcr = -1;
+            }
+            if (vcr != 0) { serial_write("[vfs] vfs write /VDIR/V.TXT FAILED\n"); pass = 0; }
+            else {
+                int vfd = -1;
+                if (vfs_open("/VDIR/V.TXT", VFS_O_RDONLY, &vfd) != 0) {
+                    serial_write("[vfs] re-open /VDIR/V.TXT FAILED\n"); pass = 0;
+                } else {
+                    uint64_t d = 5381u; uint32_t t = 0; int ok = 1;
+                    for (;;) {
+                        uint32_t got = 0;
+                        if (vfs_read(vfd, g_vfs_chunk, sizeof(g_vfs_chunk), &got) != 0) { ok = 0; break; }
+                        if (got == 0) break;
+                        for (uint32_t i = 0; i < got; i++) d = ((d << 5) + d) + (uint64_t)g_vfs_chunk[i];
+                        t += got;
+                    }
+                    vfs_close(vfd);
+                    if (!ok || t != VLEN) { serial_write("[vfs] /VDIR/V.TXT read-back FAILED\n"); pass = 0; }
+                    else {
+                        serial_write("[vfs] vfs_mkdir dir usable: /VDIR/V.TXT (");
+                        serial_write_dec64(t);
+                        serial_write(" bytes) djb2=");
+                        serial_write_hex64(d);
+                        serial_write("\n");
+                    }
+                }
+            }
+        }
+    }
+
+    /* 7. fs.append grow mechanism (Milestone 2 item 1b). The AI-boundary tool
+     *    builds a file past one 255-byte argument by read-modify-write:
+     *    internal_read the current bytes, concatenate, internal_replace with the
+     *    larger content. internal_replace opens WRONLY|O_REPLACE, so for a ROOT
+     *    file the commit routes through fat_replace_file. Prove that path GROWS a
+     *    file well past 255 bytes: create /GROW.DAT @250B, RMW it to 500B, read
+     *    back and match a djb2 recomputed independently from the byte formula. A
+     *    replace that truncated, mis-sized, or corrupted yields a wrong digest —
+     *    never a silent pass. Byte[i] = (i*7 + 3) & 0xFF. */
+    {
+        const uint32_t G1 = 250u;   /* initial create (under the 255B arg limit) */
+        const uint32_t G2 = 500u;   /* after one RMW grow (well past 255)        */
+        volatile uint8_t *gs = (volatile uint8_t *)g_fat_filebuf;
+        for (uint32_t i = 0; i < G2; i++) gs[i] = (uint8_t)((i * 7u + 3u) & 0xFFu);
+
+        int gfd = -1;
+        int gcr = vfs_open("/GROW.DAT", VFS_O_WRONLY | VFS_O_CREAT, &gfd);
+        if (gcr == 0) {
+            uint32_t wrote = 0;
+            if (vfs_write(gfd, g_fat_filebuf, G1, &wrote) != 0 || wrote != G1) gcr = -1;
+            if (vfs_close(gfd) != 0) gcr = -1;
+        }
+        if (gcr != 0) { serial_write("[vfs] fs.append create /GROW.DAT FAILED\n"); pass = 0; }
+        else {
+            /* RMW grow: WRONLY|O_REPLACE with the full 500-byte content. This is
+             * exactly internal_replace's root path (fat_replace_file). */
+            gfd = -1;
+            int grr = vfs_open("/GROW.DAT", VFS_O_WRONLY | VFS_O_REPLACE, &gfd);
+            if (grr == 0) {
+                uint32_t wrote = 0;
+                if (vfs_write(gfd, g_fat_filebuf, G2, &wrote) != 0 || wrote != G2) grr = -1;
+                if (vfs_close(gfd) != 0) grr = -1;
+            }
+            if (grr != 0) { serial_write("[vfs] fs.append grow (O_REPLACE) /GROW.DAT FAILED\n"); pass = 0; }
+            else {
+                int rfd = -1;
+                if (vfs_open("/GROW.DAT", VFS_O_RDONLY, &rfd) != 0) {
+                    serial_write("[vfs] re-open /GROW.DAT FAILED\n"); pass = 0;
+                } else {
+                    uint64_t d = 5381u; uint32_t t = 0; int ok = 1;
+                    for (;;) {
+                        uint32_t got = 0;
+                        if (vfs_read(rfd, g_vfs_chunk, sizeof(g_vfs_chunk), &got) != 0) { ok = 0; break; }
+                        if (got == 0) break;
+                        for (uint32_t i = 0; i < got; i++) d = ((d << 5) + d) + (uint64_t)g_vfs_chunk[i];
+                        t += got;
+                    }
+                    vfs_close(rfd);
+                    /* Independent expected digest straight from the byte formula. */
+                    uint64_t want = 5381u;
+                    for (uint32_t i = 0; i < G2; i++)
+                        want = ((want << 5) + want) + (uint64_t)((i * 7u + 3u) & 0xFFu);
+                    if (!ok || t != G2 || d != want) {
+                        serial_write("[vfs] /GROW.DAT grow read-back FAILED (len/digest)\n"); pass = 0;
+                    } else {
+                        serial_write("[vfs] fs.append grow proven: /GROW.DAT 250->");
+                        serial_write_dec64(t);
+                        serial_write(" bytes djb2=");
+                        serial_write_hex64(d);
+                        serial_write("\n");
+                    }
+                }
+            }
+        }
+    }
+
+    /* 8. Subdir in-place REPLACE (the last real FS gap, now closed). Create
+     *    /VDIR/EDIT.TXT then re-open it WRONLY|O_REPLACE with DIFFERENT content and
+     *    a DIFFERENT length and commit — the exact path fs.edit/fs.append drive on
+     *    a file inside a folder. Before this fix a subdir O_REPLACE was VFS_ENOTSUP;
+     *    now it routes through fat_replace_file_path. Read back and match a djb2
+     *    recomputed independently from the second formula: a replace that landed in
+     *    the wrong dir, kept the old bytes, or mis-sized yields a wrong digest, never
+     *    a silent pass. E1: byte[i]=(i*17+9)&0xFF @400B; E2: byte[i]=(i*23+1)&0xFF @900B. */
+    {
+        const uint32_t E1 = 400u;   /* initial create */
+        const uint32_t E2 = 900u;   /* in-place replace, longer -> chain regrows */
+        volatile uint8_t *es = (volatile uint8_t *)g_fat_filebuf;
+        for (uint32_t i = 0; i < E1; i++) es[i] = (uint8_t)((i * 17u + 9u) & 0xFFu);
+        int efd = -1;
+        int ecr = vfs_open("/VDIR/EDIT.TXT", VFS_O_WRONLY | VFS_O_CREAT, &efd);
+        if (ecr == 0) {
+            uint32_t wrote = 0;
+            if (vfs_write(efd, g_fat_filebuf, E1, &wrote) != 0 || wrote != E1) ecr = -1;
+            if (vfs_close(efd) != 0) ecr = -1;
+        }
+        if (ecr != 0) { serial_write("[vfs] subdir edit create /VDIR/EDIT.TXT FAILED\n"); pass = 0; }
+        else {
+            for (uint32_t i = 0; i < E2; i++) es[i] = (uint8_t)((i * 23u + 1u) & 0xFFu);
+            efd = -1;
+            int err = vfs_open("/VDIR/EDIT.TXT", VFS_O_WRONLY | VFS_O_REPLACE, &efd);
+            if (err == 0) {
+                uint32_t wrote = 0;
+                if (vfs_write(efd, g_fat_filebuf, E2, &wrote) != 0 || wrote != E2) err = -1;
+                if (vfs_close(efd) != 0) err = -1;
+            }
+            if (err != 0) {
+                serial_write("[vfs] subdir in-place REPLACE /VDIR/EDIT.TXT FAILED rc=-");
+                serial_write_dec64((uint64_t)(err < 0 ? -err : err));
+                serial_write("\n"); pass = 0;
+            } else {
+                int rfd = -1;
+                if (vfs_open("/VDIR/EDIT.TXT", VFS_O_RDONLY, &rfd) != 0) {
+                    serial_write("[vfs] re-open /VDIR/EDIT.TXT FAILED\n"); pass = 0;
+                } else {
+                    uint64_t d = 5381u; uint32_t t = 0; int ok = 1;
+                    for (;;) {
+                        uint32_t got = 0;
+                        if (vfs_read(rfd, g_vfs_chunk, sizeof(g_vfs_chunk), &got) != 0) { ok = 0; break; }
+                        if (got == 0) break;
+                        for (uint32_t i = 0; i < got; i++) d = ((d << 5) + d) + (uint64_t)g_vfs_chunk[i];
+                        t += got;
+                    }
+                    vfs_close(rfd);
+                    uint64_t want = 5381u;
+                    for (uint32_t i = 0; i < E2; i++)
+                        want = ((want << 5) + want) + (uint64_t)((i * 23u + 1u) & 0xFFu);
+                    if (!ok || t != E2 || d != want) {
+                        serial_write("[vfs] /VDIR/EDIT.TXT replace read-back FAILED (len/digest)\n"); pass = 0;
+                    } else {
+                        serial_write("[vfs] subdir in-place REPLACE proven: /VDIR/EDIT.TXT 400->");
+                        serial_write_dec64(t);
+                        serial_write(" bytes djb2=");
+                        serial_write_hex64(d);
+                        serial_write("\n");
+                    }
+                }
+            }
+        }
+    }
+
+    /* 9. VFAT LONG-name WRITE in the root through the REAL block path. "package2.json"
+     *    has a 4-char extension, so it cannot be an 8.3 name — vfs_open(WRONLY|CREAT)
+     *    must drive fat_create_file_path -> fat_create_at's LFN branch (alias gen +
+     *    LFN slots + short/alias commit). Then re-open BY THE SAME LONG NAME and match
+     *    a djb2 recomputed from the byte formula: a broken alias, wrong LFN checksum,
+     *    or a short-entry-only write would fail read-by-long-name or the digest, never
+     *    a silent pass. mtools (vfs_test.py) independently confirms real LFN slots on
+     *    disk. byte[i]=(i*19+3)&0xFF @1234B (multi-cluster, exercises the data chain). */
+    {
+        const char *LN = "/package2.json";
+        const uint32_t LNLEN = 1234u;
+        volatile uint8_t *ls = (volatile uint8_t *)g_fat_filebuf;
+        for (uint32_t i = 0; i < LNLEN; i++) ls[i] = (uint8_t)((i * 19u + 3u) & 0xFFu);
+        int lfd = -1;
+        int lcr = vfs_open(LN, VFS_O_WRONLY | VFS_O_CREAT, &lfd);
+        if (lcr == 0) {
+            uint32_t wrote = 0;
+            if (vfs_write(lfd, g_fat_filebuf, LNLEN, &wrote) != 0 || wrote != LNLEN) lcr = -1;
+            if (vfs_close(lfd) != 0) lcr = -1;
+        }
+        if (lcr != 0) {
+            serial_write("[vfs] root long-name WRITE package2.json FAILED rc=-");
+            serial_write_dec64((uint64_t)(lcr < 0 ? -lcr : lcr));
+            serial_write("\n"); pass = 0;
+        } else {
+            int rfd = -1;
+            if (vfs_open(LN, VFS_O_RDONLY, &rfd) != 0) {
+                serial_write("[vfs] re-open-by-long-name package2.json FAILED\n"); pass = 0;
+            } else {
+                uint64_t d = 5381u; uint32_t t = 0; int ok = 1;
+                for (;;) {
+                    uint32_t got = 0;
+                    if (vfs_read(rfd, g_vfs_chunk, sizeof(g_vfs_chunk), &got) != 0) { ok = 0; break; }
+                    if (got == 0) break;
+                    for (uint32_t i = 0; i < got; i++) d = ((d << 5) + d) + (uint64_t)g_vfs_chunk[i];
+                    t += got;
+                }
+                vfs_close(rfd);
+                uint64_t want = 5381u;
+                for (uint32_t i = 0; i < LNLEN; i++)
+                    want = ((want << 5) + want) + (uint64_t)((i * 19u + 3u) & 0xFFu);
+                if (!ok || t != LNLEN || d != want) {
+                    serial_write("[vfs] package2.json long-name read-back FAILED (len/digest)\n"); pass = 0;
+                } else {
+                    serial_write("[vfs] root long-name WRITE proven: package2.json (");
+                    serial_write_dec64(t);
+                    serial_write(" bytes) djb2=");
+                    serial_write_hex64(d);
+                    serial_write("\n");
+                }
+            }
+        }
+    }
+
+    /* 10. VFAT LONG-name mkdir: "LongProject.dir" (11-char base) can't be 8.3, so
+     *     vfs_mkdir must drive fat_mkdir_at's LFN branch (same alias+slots as create).
+     *     vfs_list must then succeed on it (a real, listable dir); mtools confirms it
+     *     is a real directory addressable BY THE LONG NAME on disk (Layer B). */
+    {
+        int lm = vfs_mkdir("/LongProject.dir");
+        if (lm != 0) {
+            serial_write("[vfs] long-name mkdir /LongProject.dir FAILED rc=-");
+            serial_write_dec64((uint64_t)(lm < 0 ? -lm : lm));
+            serial_write("\n"); pass = 0;
+        } else {
+            int le = vfs_list("/LongProject.dir", vfs_selftest_noop_cb, 0);
+            if (le < 0) {
+                serial_write("[vfs] list /LongProject.dir FAILED rc=-");
+                serial_write_dec64((uint64_t)(-le));
+                serial_write("\n"); pass = 0;
+            } else {
+                serial_write("[vfs] long-name mkdir proven: /LongProject.dir listable (");
+                serial_write_dec64((uint64_t)le);
+                serial_write(" entries)\n");
+            }
+        }
+    }
+
+    /* 11. Phase 2d: SUBDIRECTORY DIRECTORY GROWTH + cluster-spanning LFN write.
+     *     A fresh subdir is one 512-byte cluster = 16 slots (14 usable after ./..).
+     *     Create 18 short-named files (forces a 2nd dir cluster), then a ~180-char
+     *     long-named file (17 LFN+short slots > 16, so its run must SPAN a cluster
+     *     boundary into a freshly grown cluster). Prove: mkdir /BIG ok; 18 creates
+     *     ok; vfs_list /BIG == 19; the long name reads back byte-for-byte to a djb2
+     *     the harness recomputes. This is the last real FS limit — subdirs were
+     *     capped at ~14 entries and rejected names that spanned a cluster. */
+    {
+        int bm = vfs_mkdir("/BIG");
+        if (bm != 0) {
+            serial_write("[vfs] 2d mkdir /BIG FAILED rc=-");
+            serial_write_dec64((uint64_t)(bm < 0 ? -bm : bm));
+            serial_write("\n"); pass = 0;
+        } else {
+            int made = 0;
+            for (int i = 0; i < 18 && pass; i++) {
+                char p[16];
+                p[0]='/'; p[1]='B'; p[2]='I'; p[3]='G'; p[4]='/';
+                p[5]='G'; p[6]=(char)('0'+i/10); p[7]=(char)('0'+i%10);
+                p[8]='.'; p[9]='T'; p[10]='X'; p[11]=0;
+                int fd = -1; uint8_t b1 = (uint8_t)(i + 1); uint32_t wr = 0;
+                int rc = vfs_open(p, VFS_O_WRONLY | VFS_O_CREAT, &fd);
+                if (rc == 0) {
+                    if (vfs_write(fd, &b1, 1, &wr) != 0 || wr != 1) rc = -1;
+                    if (vfs_close(fd) != 0) rc = -1;
+                }
+                if (rc != 0) {
+                    serial_write("[vfs] 2d create /BIG/Gxx FAILED at i=");
+                    serial_write_dec64((uint64_t)i);
+                    serial_write("\n"); pass = 0;
+                } else { made++; }
+            }
+            /* Build the long name: '/BIG/' + 180 chars ('A'+(i%26)) + '.TS'. */
+            char lp[200]; int n = 0;
+            lp[n++]='/'; lp[n++]='B'; lp[n++]='I'; lp[n++]='G'; lp[n++]='/';
+            for (int i = 0; i < 180; i++) lp[n++] = (char)('A' + (i % 26));
+            lp[n++]='.'; lp[n++]='T'; lp[n++]='S'; lp[n]=0;
+            const uint32_t GLEN = 650u;
+            int gfd = -1;
+            int gcr = pass ? vfs_open(lp, VFS_O_WRONLY | VFS_O_CREAT, &gfd) : -1;
+            if (pass && gcr != 0) {
+                serial_write("[vfs] 2d spanning long-name create FAILED rc=-");
+                serial_write_dec64((uint64_t)(gcr < 0 ? -gcr : gcr));
+                serial_write("\n"); pass = 0;
+            } else if (pass) {
+                for (uint32_t off = 0; off < GLEN && pass; ) {
+                    uint32_t chunk = GLEN - off;
+                    if (chunk > sizeof(g_vfs_chunk)) chunk = sizeof(g_vfs_chunk);
+                    for (uint32_t i = 0; i < chunk; i++)
+                        g_vfs_chunk[i] = (uint8_t)(((off + i) * 7u + 11u) & 0xFFu);
+                    uint32_t wr = 0;
+                    if (vfs_write(gfd, g_vfs_chunk, chunk, &wr) != 0 || wr != chunk) pass = 0;
+                    off += chunk;
+                }
+                if (vfs_close(gfd) != 0) pass = 0;
+                int rfd = -1;
+                if (pass && vfs_open(lp, VFS_O_RDONLY, &rfd) != 0) {
+                    serial_write("[vfs] 2d re-open spanning long name FAILED\n"); pass = 0;
+                } else if (pass) {
+                    uint64_t djb2 = 5381u; uint32_t t = 0; int ok = 1;
+                    for (;;) {
+                        uint32_t got = 0;
+                        int r = vfs_read(rfd, g_vfs_chunk, sizeof(g_vfs_chunk), &got);
+                        if (r != 0) { ok = 0; break; }
+                        if (got == 0) break;
+                        for (uint32_t i = 0; i < got; i++)
+                            djb2 = ((djb2 << 5) + djb2) + (uint64_t)g_vfs_chunk[i];
+                        t += got;
+                    }
+                    vfs_close(rfd);
+                    int be = vfs_list("/BIG", vfs_selftest_noop_cb, 0);
+                    if (!ok || t != GLEN) {
+                        serial_write("[vfs] 2d spanning long-name read-back FAILED (len)\n");
+                        pass = 0;
+                    } else if (be != made + 1) {
+                        serial_write("[vfs] 2d /BIG entry count wrong: ");
+                        serial_write_dec64((uint64_t)be);
+                        serial_write("\n"); pass = 0;
+                    } else {
+                        serial_write("[vfs] 2d subdir GROWTH proven: /BIG ");
+                        serial_write_dec64((uint64_t)be);
+                        serial_write(" entries incl 183-char spanning name (");
+                        serial_write_dec64((uint64_t)t);
+                        serial_write(" bytes) djb2=");
+                        serial_write_hex64(djb2);
+                        serial_write("\n");
+                    }
+                }
+            }
+        }
+    }
+
+    /* 12. Phase 1: delete + rename primitives (the NEW code SYS_UNLINK / SYS_RENAME
+     *     call). Create /DEL.TXT, rename it to /DEL2.TXT, read it back BY THE NEW
+     *     NAME (relink kept the data — no copy), unlink it, confirm it's gone. Then
+     *     prove the write-guard also protects unlink: unlinking a protected system
+     *     ELF must return EPERM, never remove it. This is the acceptance gate for
+     *     the kernel half of delete/move; Bin policy (Phase 2) rides on these. */
+    {
+        int fd = -1; uint32_t wr = 0;
+        uint8_t marker[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+        int rc = vfs_open("/DEL.TXT", VFS_O_WRONLY | VFS_O_CREAT, &fd);
+        if (rc == 0) {
+            if (vfs_write(fd, marker, 4, &wr) != 0 || wr != 4) rc = -1;
+            if (vfs_close(fd) != 0) rc = -1;
+        }
+        if (rc != 0) {
+            serial_write("[vfs] del: create /DEL.TXT FAILED\n"); pass = 0;
+        } else if (vfs_rename("/DEL.TXT", "/DEL2.TXT") != 0) {
+            serial_write("[vfs] del: rename /DEL.TXT -> /DEL2.TXT FAILED\n"); pass = 0;
+        } else {
+            /* Read back BY THE NEW NAME: proves relink kept the data intact. */
+            int rfd = -1; uint8_t got[4] = {0}; uint32_t rd = 0; int ok = 1;
+            if (vfs_open("/DEL2.TXT", VFS_O_RDONLY, &rfd) != 0) ok = 0;
+            else {
+                if (vfs_read(rfd, got, 4, &rd) != 0 || rd != 4) ok = 0;
+                vfs_close(rfd);
+                if (ok) for (int i = 0; i < 4; i++) if (got[i] != marker[i]) ok = 0;
+            }
+            /* The OLD name must be gone (rename is a move, not a copy). */
+            int ofd = -1;
+            if (ok && vfs_open("/DEL.TXT", VFS_O_RDONLY, &ofd) == 0) {
+                vfs_close(ofd); ok = 0;
+                serial_write("[vfs] del: old name /DEL.TXT still present after rename\n");
+            }
+            if (!ok) {
+                serial_write("[vfs] del: rename read-back FAILED\n"); pass = 0;
+            } else if (vfs_unlink("/DEL2.TXT") != 0) {
+                serial_write("[vfs] del: unlink /DEL2.TXT FAILED\n"); pass = 0;
+            } else {
+                int gfd = -1;
+                if (vfs_open("/DEL2.TXT", VFS_O_RDONLY, &gfd) == 0) {
+                    vfs_close(gfd);
+                    serial_write("[vfs] del: /DEL2.TXT still present after unlink\n");
+                    pass = 0;
+                } else {
+                    serial_write("[vfs] del: create->rename->readback->unlink->gone proven\n");
+                }
+            }
+        }
+        /* Security: unlink of a protected system ELF must be refused (EPERM),
+         * exactly like the write guard. Never actually removes KERNEL.ELF. */
+        if (pass) {
+            int prc = vfs_unlink("/KERNEL.ELF");
+            if (prc != VFS_EPERM) {
+                serial_write("[vfs] del: SECURITY unlink /KERNEL.ELF not EPERM rc=-");
+                serial_write_dec64((uint64_t)(prc < 0 ? -prc : prc));
+                serial_write("\n"); pass = 0;
+            } else {
+                serial_write("[vfs] del: protected-file unlink refused (EPERM) — guard holds\n");
+            }
+        }
+    }
+
+    /* 12b. Phase 2: the Recycle-Bin PROTOCOL, end-to-end on real disk. rb_delete/
+     *     rb_restore/rb_empty (user/recycle_bin.c, ring-3) are a thin marshal over
+     *     exactly this sequence of SYS_RENAME/SYS_UNLINK calls; proving the sequence
+     *     here proves the mechanism the ring-3 wrapper rides on. The wrapper's own
+     *     INDEX.TSV bookkeeping + UI get their end-to-end run in Phase 3.
+     *     delete -> list under /BIN -> restore to original -> delete -> empty -> gone. */
+    if (pass) {
+        static const char *ORIG = "/RBIN.TXT";
+        static const char *BINP = "/BIN/RBIN.TXT";
+        uint8_t mk[4] = { 0xB1, 0x0C, 0xF0, 0x0D };
+        int fd = -1; uint32_t wr = 0; int ok = 1;
+
+        int mrc = vfs_mkdir("/BIN");                 /* fresh, or already present  */
+        if (mrc != VFS_OK && mrc != VFS_EEXIST) {
+            serial_write("[vfs] bin: mkdir /BIN FAILED\n"); ok = 0;
+        }
+        if (ok && vfs_open(ORIG, VFS_O_WRONLY | VFS_O_CREAT, &fd) == 0) {
+            if (vfs_write(fd, mk, 4, &wr) != 0 || wr != 4) ok = 0;
+            if (vfs_close(fd) != 0) ok = 0;
+        } else if (ok) { ok = 0; }
+        if (!ok) { serial_write("[vfs] bin: seed /RBIN.TXT FAILED\n"); }
+
+        /* delete = move into /BIN (relink, no copy) */
+        if (ok && vfs_rename(ORIG, BINP) != 0) {
+            serial_write("[vfs] bin: delete (move to /BIN) FAILED\n"); ok = 0;
+        }
+        /* it is now listed under /BIN and readable there; the original is gone */
+        if (ok) {
+            int le = vfs_list("/BIN", vfs_selftest_noop_cb, 0);
+            int bfd = -1; uint8_t got[4] = {0}; uint32_t rd = 0; int ofd = -1;
+            if (le < 1) { serial_write("[vfs] bin: /BIN does not list the item\n"); ok = 0; }
+            else if (vfs_open(BINP, VFS_O_RDONLY, &bfd) != 0) {
+                serial_write("[vfs] bin: item not readable under /BIN\n"); ok = 0;
+            } else {
+                if (vfs_read(bfd, got, 4, &rd) != 0 || rd != 4) ok = 0;
+                vfs_close(bfd);
+                for (int i = 0; ok && i < 4; i++) if (got[i] != mk[i]) ok = 0;
+                if (!ok) serial_write("[vfs] bin: binned bytes differ (relink lost data)\n");
+            }
+            if (ok && vfs_open(ORIG, VFS_O_RDONLY, &ofd) == 0) {
+                vfs_close(ofd);
+                serial_write("[vfs] bin: original still present after delete\n"); ok = 0;
+            }
+        }
+        /* restore = move back to the original path */
+        if (ok && vfs_rename(BINP, ORIG) != 0) {
+            serial_write("[vfs] bin: restore FAILED\n"); ok = 0;
+        }
+        if (ok) {
+            int rfd = -1; uint8_t got[4] = {0}; uint32_t rd = 0;
+            if (vfs_open(ORIG, VFS_O_RDONLY, &rfd) != 0) {
+                serial_write("[vfs] bin: restored file not at original path\n"); ok = 0;
+            } else {
+                if (vfs_read(rfd, got, 4, &rd) != 0 || rd != 4) ok = 0;
+                vfs_close(rfd);
+                for (int i = 0; ok && i < 4; i++) if (got[i] != mk[i]) ok = 0;
+                if (!ok) serial_write("[vfs] bin: restored bytes differ\n");
+            }
+        }
+        /* delete again, then empty = permanent unlink; confirm gone (clusters freed) */
+        if (ok && vfs_rename(ORIG, BINP) != 0) {
+            serial_write("[vfs] bin: re-delete FAILED\n"); ok = 0;
+        }
+        if (ok && vfs_unlink(BINP) != 0) {
+            serial_write("[vfs] bin: empty (unlink) FAILED\n"); ok = 0;
+        }
+        if (ok) {
+            int gfd = -1;
+            if (vfs_open(BINP, VFS_O_RDONLY, &gfd) == 0) {
+                vfs_close(gfd);
+                serial_write("[vfs] bin: item still present after empty\n"); ok = 0;
+            } else {
+                serial_write("[vfs] bin: delete->list->restore->delete->empty->gone proven\n");
+            }
+        }
+        if (!ok) { pass = 0; }
+    }
+
+    /* 13. Phase 4 large-file STREAMING write. /HUGE.DAT is 262144 bytes — far past
+     *     the VFS_MAX_FILE_BYTES (8192) whole-file staging buffer, so vfs_write must
+     *     transition to the fat_stream_* path; on this 512-byte-cluster image that is
+     *     512 clusters, well past the old FAT_MAX_FILE_CLUSTERS=64 create cap. Prove:
+     *     stream-write via the normal vfs_open/write/close API -> read back a djb2 the
+     *     harness recomputes from the byte formula -> unlink -> the data clusters are
+     *     reclaimed (fat_statfs free returns to its pre-create value). The 256 KB size
+     *     proves the MECHANISM is uncapped (no [64] journal array, no size ceiling);
+     *     the 512 MB / 32 KB-cluster deployment geometry (make_fat_image --clusters=64)
+     *     is what turns "uncapped" into tens-of-MB in practice. */
+    {
+        const uint32_t HLEN = 262144u;   /* 256 KiB */
+        uint64_t tot = 0, free0 = 0, free1 = 0, free2 = 0;
+        int ok = (fat_statfs(fs, &tot, &free0) == 0);
+        int fd = -1;
+        if (ok && vfs_open("/HUGE.DAT", VFS_O_WRONLY | VFS_O_CREAT, &fd) == 0) {
+            for (uint32_t off = 0; off < HLEN && ok; ) {
+                uint32_t chunk = HLEN - off;
+                if (chunk > sizeof(g_vfs_chunk)) chunk = sizeof(g_vfs_chunk);
+                for (uint32_t i = 0; i < chunk; i++)
+                    g_vfs_chunk[i] = (uint8_t)(((off + i) * 7u + 11u) & 0xFFu);
+                uint32_t wr = 0;
+                if (vfs_write(fd, g_vfs_chunk, chunk, &wr) != 0 || wr != chunk) ok = 0;
+                off += chunk;
+            }
+            if (vfs_close(fd) != 0) ok = 0;
+        } else {
+            serial_write("[vfs] huge: create /HUGE.DAT FAILED\n"); ok = 0;
+        }
+        if (ok) fat_statfs(fs, &tot, &free1);
+        uint64_t djb2 = 5381u; uint32_t t = 0;
+        int rfd = -1;
+        if (ok && vfs_open("/HUGE.DAT", VFS_O_RDONLY, &rfd) == 0) {
+            for (;;) {
+                uint32_t got = 0;
+                if (vfs_read(rfd, g_vfs_chunk, sizeof(g_vfs_chunk), &got) != 0) { ok = 0; break; }
+                if (got == 0) break;
+                for (uint32_t i = 0; i < got; i++)
+                    djb2 = ((djb2 << 5) + djb2) + (uint64_t)g_vfs_chunk[i];
+                t += got;
+            }
+            vfs_close(rfd);
+        } else if (ok) {
+            serial_write("[vfs] huge: re-open /HUGE.DAT FAILED\n"); ok = 0;
+        }
+        if (ok && t != HLEN) {
+            serial_write("[vfs] huge: read-back length wrong\n"); ok = 0;
+        }
+        if (ok && vfs_unlink("/HUGE.DAT") != 0) {
+            serial_write("[vfs] huge: unlink FAILED\n"); ok = 0;
+        }
+        int gfd = -1;
+        if (ok && vfs_open("/HUGE.DAT", VFS_O_RDONLY, &gfd) == 0) {
+            vfs_close(gfd);
+            serial_write("[vfs] huge: /HUGE.DAT still present after unlink\n"); ok = 0;
+        }
+        if (ok) fat_statfs(fs, &tot, &free2);
+        /* Reclamation: after create+delete of the ONLY churned file, free space must
+         * return to its pre-create value; create must have consumed at least HLEN. */
+        if (ok && (free2 != free0 || free1 + (uint64_t)HLEN > free0)) {
+            serial_write("[vfs] huge: clusters NOT reclaimed (free before/after mismatch)\n");
+            ok = 0;
+        }
+        if (ok) {
+            serial_write("[vfs] huge: stream-write (");
+            serial_write_dec64((uint64_t)t);
+            serial_write(" bytes) djb2=");
+            serial_write_hex64(djb2);
+            serial_write(" free_before=");
+            serial_write_dec64(free0);
+            serial_write(" free_after_create=");
+            serial_write_dec64(free1);
+            serial_write(" free_after_unlink=");
+            serial_write_dec64(free2);
+            serial_write("\n[vfs] huge: stream-write->readback->unlink->reclaimed proven\n");
+        }
+        if (!ok) { pass = 0; }
+    }
+
+    /* 13b. Phase 4 large in-place REPLACE. Create /HREP.DAT big (streamed), then REPLACE
+     *      it in place with DIFFERENT, still-large content via VFS_O_REPLACE. The replace
+     *      streams the new bytes to a reserved temp and swaps it in at close, so it must:
+     *      (1) succeed with NO error even though both versions are far past the 8192
+     *      staging buffer, (2) read back byte-identical to the NEW content, (3) FREE the
+     *      old chain — since the replacement is SMALLER, free space must go UP versus the
+     *      first create (a leak would make it go down), and a final delete must return
+     *      free space exactly to the pre-create value (no chain of either version leaked). */
+    {
+        const uint32_t RA = 200000u;   /* first content  (~391 clusters @ 512B)   */
+        const uint32_t RB = 98304u;    /* replacement (smaller, still streamed)    */
+        uint64_t tot = 0, free0 = 0, freeA = 0, freeB = 0, freeF = 0;
+        int ok = (fat_statfs(fs, &tot, &free0) == 0);
+        int fd = -1;
+        if (ok && vfs_open("/HREP.DAT", VFS_O_WRONLY | VFS_O_CREAT, &fd) == 0) {
+            for (uint32_t off = 0; off < RA && ok; ) {
+                uint32_t chunk = RA - off;
+                if (chunk > sizeof(g_vfs_chunk)) chunk = sizeof(g_vfs_chunk);
+                for (uint32_t i = 0; i < chunk; i++)
+                    g_vfs_chunk[i] = (uint8_t)(((off + i) * 7u + 11u) & 0xFFu);
+                uint32_t wr = 0;
+                if (vfs_write(fd, g_vfs_chunk, chunk, &wr) != 0 || wr != chunk) ok = 0;
+                off += chunk;
+            }
+            if (vfs_close(fd) != 0) ok = 0;
+        } else if (ok) {
+            serial_write("[vfs] hrep: create /HREP.DAT FAILED\n"); ok = 0;
+        }
+        if (ok) fat_statfs(fs, &tot, &freeA);
+        /* In-place REPLACE with the DIFFERENT, smaller content — MUST NOT error. */
+        int wfd = -1;
+        if (ok && vfs_open("/HREP.DAT", VFS_O_WRONLY | VFS_O_REPLACE, &wfd) == 0) {
+            for (uint32_t off = 0; off < RB && ok; ) {
+                uint32_t chunk = RB - off;
+                if (chunk > sizeof(g_vfs_chunk)) chunk = sizeof(g_vfs_chunk);
+                for (uint32_t i = 0; i < chunk; i++)
+                    g_vfs_chunk[i] = (uint8_t)(((off + i) * 13u + 5u) & 0xFFu);
+                uint32_t wr = 0;
+                if (vfs_write(wfd, g_vfs_chunk, chunk, &wr) != 0 || wr != chunk) ok = 0;
+                off += chunk;
+            }
+            if (vfs_close(wfd) != 0) { serial_write("[vfs] hrep: REPLACE close FAILED\n"); ok = 0; }
+        } else if (ok) {
+            serial_write("[vfs] hrep: re-open for REPLACE FAILED\n"); ok = 0;
+        }
+        if (ok) fat_statfs(fs, &tot, &freeB);
+        /* Read back — must equal the NEW content (djb2 over the *13+5 formula) and RB. */
+        uint64_t djb2 = 5381u; uint32_t t = 0;
+        int rfd = -1;
+        if (ok && vfs_open("/HREP.DAT", VFS_O_RDONLY, &rfd) == 0) {
+            for (;;) {
+                uint32_t got = 0;
+                if (vfs_read(rfd, g_vfs_chunk, sizeof(g_vfs_chunk), &got) != 0) { ok = 0; break; }
+                if (got == 0) break;
+                for (uint32_t i = 0; i < got; i++)
+                    djb2 = ((djb2 << 5) + djb2) + (uint64_t)g_vfs_chunk[i];
+                t += got;
+            }
+            vfs_close(rfd);
+        } else if (ok) {
+            serial_write("[vfs] hrep: re-open for read FAILED\n"); ok = 0;
+        }
+        if (ok && t != RB) { serial_write("[vfs] hrep: read-back length != replacement\n"); ok = 0; }
+        if (ok && vfs_unlink("/HREP.DAT") != 0) { serial_write("[vfs] hrep: unlink FAILED\n"); ok = 0; }
+        if (ok) fat_statfs(fs, &tot, &freeF);
+        /* Old chain freed: replacement smaller => free went UP vs the first create; a
+         * leaked old chain would make freeB <= freeA. Final delete reclaims everything. */
+        if (ok && !(freeB > freeA)) {
+            serial_write("[vfs] hrep: old chain NOT freed on replace (free did not rise)\n"); ok = 0;
+        }
+        if (ok && freeF != free0) {
+            serial_write("[vfs] hrep: clusters NOT fully reclaimed after delete\n"); ok = 0;
+        }
+        if (ok) {
+            serial_write("[vfs] hrep: replace (");
+            serial_write_dec64((uint64_t)t);
+            serial_write(" bytes) djb2=");
+            serial_write_hex64(djb2);
+            serial_write(" free_afterA=");
+            serial_write_dec64(freeA);
+            serial_write(" free_afterB=");
+            serial_write_dec64(freeB);
+            serial_write(" free_final=");
+            serial_write_dec64(freeF);
+            serial_write("\n[vfs] hrep: big-in-place-replace->readback->reclaimed proven\n");
+        }
+        if (!ok) { pass = 0; }
+    }
+
     serial_write(pass
         ? "[vfs] v0.5 G-E minimal VFS self-test: PASS\n"
         : "[vfs] v0.5 G-E minimal VFS self-test: FAIL\n");
@@ -694,6 +1570,30 @@ static void vfs_selftest(struct fat_fs *fs)
  * a CPU fault. The G-C serial strings are preserved verbatim so ata_pio_test.py
  * (which attaches a zero-filled disk -> blank path) is unaffected.
  */
+/* Mount `bd` as the root FAT16, then dispatch on the on-disk write-authorization
+ * marker: a volume carrying SCRATCH.TAG opted in to the G-E write test; any other
+ * FAT16 volume gets the G-D read-only test and is never written to. Shared by the
+ * superfloppy (offset 0) and MBR-partition (offset +part_start) mount paths. */
+static void fat_mount_and_selftest(struct block_device *bd)
+{
+    static struct fat_fs g_root_fs;
+    int mrc = fat_mount(&g_root_fs, bd);
+    if (mrc != 0) {
+        serial_write("[fat] mount FAILED rc=-");
+        serial_write_dec64((uint64_t)(-mrc));
+        serial_write("\n[fat] ===== end storage self-test (mount fail) =====\n");
+        return;
+    }
+    if (fat_file_exists(&g_root_fs, "SCRATCH.TAG") == 1) {
+        fat_write_selftest(&g_root_fs);
+        vfs_selftest(&g_root_fs);
+    } else {
+        fat_read_selftest(&g_root_fs);
+    }
+    /* v0.6: Ensure root VFS is mounted for ELF loader */
+    vfs_mount_fs("/", &g_root_fs);
+}
+
 static void storage_selftest(void)
 {
     serial_write("\n[storage] ===== v0.5 storage self-test (ATA PIO + FAT16) =====\n");
@@ -715,6 +1615,14 @@ static void storage_selftest(void)
     serial_write(" (");
     serial_write_dec64((uint64_t)dev.total_sectors / 2048u); /* 512B sectors -> MiB */
     serial_write(" MiB)\n");
+
+    /* Bring up bus-master DMA (proves itself against a PIO read of LBA 0 before it
+     * turns on). This is the model-load hot path: PIO issues one VM exit per 16-bit
+     * word, DMA one status poll per 64KB. Reads below already benefit. */
+    ata_dma_init();
+    serial_write(ata_dma_active()
+                 ? "[ata] bus-master DMA read path: ENABLED (proven vs PIO on LBA0)\n"
+                 : "[ata] bus-master DMA unavailable — reads stay on polled PIO\n");
 
     /* Classify LBA 0 non-destructively. On a successful read the buffer holds
      * exactly the 512 on-disk bytes; on error we bail before any write. */
@@ -739,32 +1647,38 @@ static void storage_selftest(void)
             serial_write("[fat] FAIL: ata_block_device() returned NULL after IDENTIFY\n");
             return;
         }
-        /* Mount once, then dispatch on the on-disk write-authorization marker:
-         * a volume carrying SCRATCH.TAG opted in to the G-E write test; any other
-         * FAT16 volume gets the G-D read-only test and is never written to. */
-        static struct fat_fs g_root_fs;
-        int mrc = fat_mount(&g_root_fs, bd);
-        if (mrc != 0) {
-            serial_write("[fat] mount FAILED rc=-");
-            serial_write_dec64((uint64_t)(-mrc));
-            serial_write("\n[fat] ===== end storage self-test (mount fail) =====\n");
-            return;
-        }
-        if (fat_file_exists(&g_root_fs, "SCRATCH.TAG") == 1) {
-            fat_write_selftest(&g_root_fs);
-            vfs_selftest(&g_root_fs);
-        } else {
-            fat_read_selftest(&g_root_fs);
-        }
-        
-        /* v0.6: Ensure root VFS is mounted for ELF loader */
-        vfs_mount_fs("/", &g_root_fs);
-    } else if (is_blank) {
-        ata_scratch_write_readback(dev.total_sectors);
+        fat_mount_and_selftest(bd);
     } else {
-        serial_write("[storage] LBA 0 is neither FAT16 nor blank — leaving this disk "
-                     "untouched (no write onto unknown data)\n");
-        serial_write("[storage] ===== end storage self-test (read-only, unknown disk) =====\n");
+        /* Not a bare FAT16 superfloppy. The combined bootable release disk is
+         * MBR-partitioned (Limine owns LBA0), so probe the partition table for a
+         * FAT partition and, if its VBR is a real FAT16, mount it partition-
+         * relative by offsetting the block device to the partition start. */
+        uint32_t pstart = 0, pcount = 0;
+        if (mbr_find_fat_partition(lba0, dev.total_sectors, &pstart, &pcount)) {
+            if (ata_read_sectors(pstart, 1, ata_probe_buf) == 0 &&
+                fat_parse_bpb(lba0, &probe) == 0 && probe.type == FAT_TYPE_FAT16) {
+                serial_write("[storage] MBR FAT16 partition found @ LBA ");
+                serial_write_dec64((uint64_t)pstart);
+                serial_write(" — mounting partition-relative\n");
+                ata_set_partition_base(pstart);
+                struct block_device *bd = ata_block_device();
+                if (!bd) {
+                    serial_write("[fat] FAIL: ata_block_device() returned NULL after IDENTIFY\n");
+                    return;
+                }
+                fat_mount_and_selftest(bd);
+            } else {
+                serial_write("[storage] MBR FAT partition entry has no FAT16 VBR — "
+                             "leaving disk untouched\n");
+                serial_write("[storage] ===== end storage self-test (read-only, no VBR) =====\n");
+            }
+        } else if (is_blank) {
+            ata_scratch_write_readback(dev.total_sectors);
+        } else {
+            serial_write("[storage] LBA 0 is neither FAT16 nor blank — leaving this disk "
+                         "untouched (no write onto unknown data)\n");
+            serial_write("[storage] ===== end storage self-test (read-only, unknown disk) =====\n");
+        }
     }
 }
 
@@ -799,10 +1713,76 @@ static void net_print_mac(const uint8_t mac[6])
         if (i != 0) {
             serial_write(":");
         }
+
         serial_write_hex8(mac[i]);
     }
 }
 
+
+static int net_try_dhcp(struct netif *iface, const uint8_t mac[6],
+                        struct net_ipv4_config *config)
+{
+    static const uint8_t broadcast[6] = { 0xff,0xff,0xff,0xff,0xff,0xff };
+    const uint32_t xid = 0x42554459u;
+    for (unsigned retry = 0; retry < 3; retry++) {
+        uint8_t *ip = net_frame_buf + ETH_HDR_LEN;
+        uint8_t *udp = ip + IPV4_HDR_LEN;
+        uint8_t *dhcp = udp + UDP_HDR_LEN;
+        uint32_t dhcp_len = net_build_dhcp_discover(dhcp, mac, xid + retry);
+        net_build_udp_header(udp, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, (uint16_t)dhcp_len);
+        net_build_ipv4_header(ip, 0, 0xFFFFFFFFu, (uint8_t)IPV4_PROTO_UDP,
+                              (uint16_t)(UDP_HDR_LEN + dhcp_len), (uint16_t)(0xD100u + retry));
+        net_build_eth_header(net_frame_buf, broadcast, mac, (uint16_t)ETHERTYPE_IPV4);
+        uint16_t frame_len = (uint16_t)(ETH_HDR_LEN + IPV4_HDR_LEN + UDP_HDR_LEN + dhcp_len);
+        if (iface->transmit(net_frame_buf, frame_len) != 0) continue;
+
+        struct net_ipv4_config offer;
+        int got_offer = 0;
+        for (uint32_t wait = 0; wait < 200000u && !got_offer; wait++) {
+            uint16_t rx_len = 0;
+            if (iface->poll_receive(net_frame_buf, (uint16_t)sizeof(net_frame_buf), &rx_len) != 1 ||
+                rx_len < ETH_HDR_LEN + IPV4_HDR_LEN) continue;
+            uint32_t src, dst, off, plen, uoff, uplen;
+            if (net_eth_ethertype(net_frame_buf) != ETHERTYPE_IPV4 ||
+                !net_parse_ipv4_any(net_frame_buf + ETH_HDR_LEN, rx_len - ETH_HDR_LEN,
+                                    (uint8_t)IPV4_PROTO_UDP, &src, &dst, &off, &plen) ||
+                !net_parse_udp(net_frame_buf + ETH_HDR_LEN + off, plen,
+                               DHCP_SERVER_PORT, DHCP_CLIENT_PORT, &uoff, &uplen) ||
+                !net_parse_dhcp(net_frame_buf + ETH_HDR_LEN + off + uoff, uplen,
+                                xid + retry, DHCP_OFFER, &offer)) continue;
+            (void)src; (void)dst;
+            got_offer = 1;
+        }
+        if (!got_offer || offer.server_id == 0) continue;
+
+        dhcp_len = net_build_dhcp_request(dhcp, mac, xid + retry,
+                                          offer.address, offer.server_id);
+        net_build_udp_header(udp, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, (uint16_t)dhcp_len);
+        net_build_ipv4_header(ip, 0, 0xFFFFFFFFu, (uint8_t)IPV4_PROTO_UDP,
+                              (uint16_t)(UDP_HDR_LEN + dhcp_len), (uint16_t)(0xD200u + retry));
+        net_build_eth_header(net_frame_buf, broadcast, mac, (uint16_t)ETHERTYPE_IPV4);
+        frame_len = (uint16_t)(ETH_HDR_LEN + IPV4_HDR_LEN + UDP_HDR_LEN + dhcp_len);
+        if (iface->transmit(net_frame_buf, frame_len) != 0) continue;
+        for (uint32_t wait = 0; wait < 200000u; wait++) {
+            uint16_t rx_len = 0;
+            if (iface->poll_receive(net_frame_buf, (uint16_t)sizeof(net_frame_buf), &rx_len) != 1 ||
+                rx_len < ETH_HDR_LEN + IPV4_HDR_LEN) continue;
+            uint32_t src, dst, off, plen, uoff, uplen;
+            if (net_eth_ethertype(net_frame_buf) != ETHERTYPE_IPV4 ||
+                !net_parse_ipv4_any(net_frame_buf + ETH_HDR_LEN, rx_len - ETH_HDR_LEN,
+                                    (uint8_t)IPV4_PROTO_UDP, &src, &dst, &off, &plen) ||
+                !net_parse_udp(net_frame_buf + ETH_HDR_LEN + off, plen,
+                               DHCP_SERVER_PORT, DHCP_CLIENT_PORT, &uoff, &uplen) ||
+                !net_parse_dhcp(net_frame_buf + ETH_HDR_LEN + off + uoff, uplen,
+                                xid + retry, DHCP_ACK, config)) continue;
+            (void)src; (void)dst;
+            config->server_id = offer.server_id;
+            if (config->gateway == 0 || config->netmask == 0) continue;
+            return 1;
+        }
+    }
+    return 0;
+}
 /*
  * v0.5 G-F networking self-test (Ethernet + ARP + IPv4/ICMP echo — Parts A & B).
  *
@@ -832,7 +1812,12 @@ static void net_selftest(void)
 {
     serial_write("\n[net] ===== v0.5 G-F networking self-test (Ethernet + ARP + ICMP echo) =====\n");
 
-    int rc = rtl8139_init();
+    /* Must outlive this function: net_socket_attach() stores &iface in g_iface,
+     * which userspace socket syscalls dereference long after net_selftest returns.
+     * A stack local would dangle. (config/gw_mac are copied by value in attach, so
+     * only iface needs static storage.) */
+    static struct netif iface;
+    int rc = netif_init(&iface);
     if (rc == -1) {
         serial_write("[net] no RTL8139 (10EC:8139) on the PCI bus — SKIP\n");
         serial_write("[net] (attach `-netdev user,id=n0 -device rtl8139,netdev=n0` to run "
@@ -849,19 +1834,39 @@ static void net_selftest(void)
         serial_write("[net] ===== end G-F self-test (init failure) =====\n");
         return;
     }
+    struct net_ipv4_config config;
+    net_ipv4_config_static(&config);
 
     uint8_t mac[6];
-    rtl8139_get_mac(mac);
-    serial_write("[net] RTL8139 up: MAC=");
+    net_mac_copy(mac, iface.mac);
+    serial_write("[net] ");
+    serial_write(iface.name);
+    serial_write(" up: MAC=");
     net_print_mac(mac);
     serial_write("\n");
+    if (net_try_dhcp(&iface, mac, &config)) {
+        serial_write("[net] DHCP lease acquired\n");
+        if (!config.dns) {
+            config.dns = (10u << 24) | (0u << 16) | (2u << 8) | 3u;
+        }
+    } else {
+        serial_write("[net] DHCP unavailable; using static IPv4 fallback\n");
+        config.address = (10u << 24) | (0u << 16) | (2u << 8) | 15u;
+        config.netmask = (255u << 24) | (255u << 16) | (255u << 8) | 0u;
+        config.gateway = (10u << 24) | (0u << 16) | (2u << 8) | 2u;
+        config.dns = (10u << 24) | (0u << 16) | (2u << 8) | 3u;
+        config.lease_seconds = 0xffffffffu;
+        config.server_id = config.gateway;
+        config.valid = 1;
+        config.dhcp = 0;
+    }
 
     /* Broadcast "who-has 10.0.2.2, tell 10.0.2.15/us". */
-    uint32_t arp_len = net_build_arp_request(net_frame_buf, mac, NET_IP_GUEST, NET_IP_GATEWAY);
+    uint32_t arp_len = net_build_arp_request(net_frame_buf, mac, config.address, config.gateway);
     serial_write("[net] TX ARP request: who-has 10.0.2.2 tell 10.0.2.15 (");
     serial_write_dec64(arp_len);
     serial_write(" bytes)\n");
-    if (rtl8139_transmit(net_frame_buf, (uint16_t)arp_len) != 0) {
+    if (iface.transmit(net_frame_buf, (uint16_t)arp_len) != 0) {
         serial_write("[net] FAIL: ARP request transmit did not complete (TOK timeout)\n");
         serial_write("[net] ===== end G-F self-test (TX failed) =====\n");
         return;
@@ -874,8 +1879,8 @@ static void net_selftest(void)
     int got_reply = 0;
     for (uint32_t attempt = 0; attempt < 2000000u && !got_reply; attempt++) {
         uint16_t rx_len = 0;
-        int prc = rtl8139_poll_receive(net_frame_buf, (uint16_t)sizeof(net_frame_buf), &rx_len);
-        if (prc == 1 && net_parse_arp_reply(net_frame_buf, rx_len, NET_IP_GATEWAY, gw_mac)) {
+        int prc = iface.poll_receive(net_frame_buf, (uint16_t)sizeof(net_frame_buf), &rx_len);
+        if (prc == 1 && net_parse_arp_reply(net_frame_buf, rx_len, config.gateway, gw_mac)) {
             got_reply = 1;
         }
     }
@@ -889,6 +1894,7 @@ static void net_selftest(void)
     serial_write("[net] RX ARP reply: 10.0.2.2 is-at ");
     net_print_mac(gw_mac);
     serial_write("\n");
+    (void)net_socket_attach(&iface, &config, gw_mac);
 
     /*
      * ---- Part B: IPv4 + ICMP echo (ping the SLIRP gateway) ------------------
@@ -913,7 +1919,7 @@ static void net_selftest(void)
     }
     net_build_icmp_echo(icmp, (uint8_t)ICMP_TYPE_ECHO_REQUEST,
                         (uint16_t)NET_ICMP_IDENT, (uint16_t)NET_ICMP_SEQ, NET_ICMP_DATA_LEN);
-    net_build_ipv4_header(ip, NET_IP_GUEST, NET_IP_GATEWAY, (uint8_t)IPV4_PROTO_ICMP,
+    net_build_ipv4_header(ip, config.address, config.gateway, (uint8_t)IPV4_PROTO_ICMP,
                           (uint16_t)(ICMP_HDR_LEN + NET_ICMP_DATA_LEN), (uint16_t)NET_ICMP_IDENT);
     net_build_eth_header(net_frame_buf, gw_mac, mac, (uint16_t)ETHERTYPE_IPV4);
     uint32_t ping_len = ETH_HDR_LEN + IPV4_HDR_LEN + ICMP_HDR_LEN + NET_ICMP_DATA_LEN;
@@ -921,7 +1927,7 @@ static void net_selftest(void)
     serial_write("[net] TX ICMP echo request: ping 10.0.2.2 (id=0xb0dd seq=1, ");
     serial_write_dec64(NET_ICMP_DATA_LEN);
     serial_write("-byte payload)\n");
-    if (rtl8139_transmit(net_frame_buf, (uint16_t)ping_len) != 0) {
+    if (iface.transmit(net_frame_buf, (uint16_t)ping_len) != 0) {
         serial_write("[net] FAIL: ICMP echo request transmit did not complete (TOK timeout)\n");
         serial_write("[net] ===== end G-F self-test (ICMP TX failed) =====\n");
         return;
@@ -931,7 +1937,7 @@ static void net_selftest(void)
     uint16_t pong_paylen = 0;
     for (uint32_t attempt = 0; attempt < 2000000u && !got_pong; attempt++) {
         uint16_t rx_len = 0;
-        if (rtl8139_poll_receive(net_frame_buf, (uint16_t)sizeof(net_frame_buf), &rx_len) != 1) {
+        if (iface.poll_receive(net_frame_buf, (uint16_t)sizeof(net_frame_buf), &rx_len) != 1) {
             continue;
         }
         if (rx_len < ETH_HDR_LEN || net_eth_ethertype(net_frame_buf) != ETHERTYPE_IPV4) {
@@ -939,7 +1945,7 @@ static void net_selftest(void)
         }
         uint32_t off = 0, plen = 0;
         if (!net_parse_ipv4(net_frame_buf + ETH_HDR_LEN, (uint32_t)rx_len - ETH_HDR_LEN,
-                            (uint8_t)IPV4_PROTO_ICMP, NET_IP_GATEWAY, NET_IP_GUEST, &off, &plen)) {
+                            (uint8_t)IPV4_PROTO_ICMP, config.gateway, config.address, &off, &plen)) {
             continue;   /* not ICMP from the gateway to us, or bad IPv4 checksum */
         }
         uint8_t *rmsg = net_frame_buf + ETH_HDR_LEN + off;
@@ -1179,8 +2185,11 @@ void kernel_main(void)
     vga_console_init();
 
     const char *message = "BUDDY KERNEL v0.3\nBoot successful.\n";
-
-    vga_console_write(message);
+    /* Honest boot screen: 0% the moment the framebuffer/console is up. Each real
+     * init stage below advances it; nothing here is timer-driven. INIT.ELF picks
+     * the same visual up at ~92% and carries it to 100% -> desktop. */
+    extern void vga_boot_progress(int pct);
+    vga_boot_progress(0);
     serial_write(message);
 
     /*
@@ -1221,6 +2230,7 @@ void kernel_main(void)
      * strictly before halt.
      */
     pmm_runtime_smoke_test();
+    vga_boot_progress(10);   /* physical + virtual memory allocator online */
 
     /*
      * v0.4 F-A: install the kernel-owned GDT + TSS BEFORE any interrupt
@@ -1250,6 +2260,7 @@ void kernel_main(void)
     idt_init();
     pic_remap_and_mask();
     timer_init(100);
+    vga_boot_progress(25);   /* interrupt controller + PIT timer live */
 
     /*
      * v0.5 G-A: device-foundation acceptance check. Runs here — after the PIC
@@ -1260,6 +2271,7 @@ void kernel_main(void)
      * it (only IRQ0 unmasked).
      */
     device_selftest();
+    vga_boot_progress(35);   /* device foundation + RTC verified */
 
     /*
      * v0.5 G-C/G-D: storage acceptance check. Runs here, still inside the
@@ -1272,6 +2284,7 @@ void kernel_main(void)
      * on a scratch LBA. Purely additive; touches no interrupt or scheduler state.
      */
     storage_selftest();
+    vga_boot_progress(50);   /* block storage + FAT reader verified */
 
     /*
      * v0.5 G-F: networking acceptance check (Ethernet + ARP). Runs here, still
@@ -1285,6 +2298,7 @@ void kernel_main(void)
      * state and leaves the PIC mask as it found it.
      */
     net_selftest();
+    vga_boot_progress(60);   /* network stack probe complete */
 
     /*
      * v0.4 F-B: bring up the kernel-authored virtual memory manager and run
@@ -1300,15 +2314,24 @@ void kernel_main(void)
      */
     vmm_init();
     vmm_selftest();
+    vga_boot_progress(70);   /* virtual memory manager proven */
 
     extern volatile struct limine_rsdp_request rsdp_request;
     if (rsdp_request.response != NULL) {
+        /*
+         * Multi-core bring-up (enabled for the market build). Order matters:
+         * ACPI MADT parse registers every AP + finds the LAPIC/IOAPIC bases and
+         * GSI overrides; the BSP LAPIC + its timer come up; smp_init() SIPIs each
+         * AP all the way to a scheduling CPU (each arms its own LAPIC timer);
+         * then the IOAPIC is mapped (all lines masked) and the legacy 8259 PIC is
+         * disabled. IRQ1 (keyboard) / IRQ12 (mouse) are (re)routed through the
+         * IOAPIC to the BSP by the second keyboard_init()/mouse_init() below,
+         * which run AFTER this block — so input survives the PIC->APIC switch.
+         */
         extern void acpi_init(void *);
         acpi_init(rsdp_request.response->address);
         extern void lapic_init(void);
         lapic_init();
-        extern void lapic_timer_init(uint32_t);
-        lapic_timer_init(1000);
         extern void smp_init(void);
         smp_init();
         extern void ioapic_init(void);
@@ -1317,6 +2340,8 @@ void kernel_main(void)
         pic_disable();
     } else {
         serial_write("[acpi] No RSDP provided by bootloader\n");
+        extern void vga_fill_rect(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+        vga_fill_rect(0, 0, 1920, 1080, 0x0000FF); // SOLID BLUE SCREEN if no ACPI
     }
 
     /*
@@ -1373,6 +2398,7 @@ void kernel_main(void)
      * kernel (the preemption demo below exercises only the preemptive path).
      */
     ipc_selftest();
+    vga_boot_progress(80);   /* ring-3 syscall/separation + IPC proven */
 
     /*
      * v0.5 G-B: PS/2 keyboard echo phase. Placed here — after ipc_selftest()'s
@@ -1400,12 +2426,16 @@ void kernel_main(void)
     scheduler_init(&preempt_sched);
     static struct process init_proc;
 
-    // Satisfy V0.5 integration tests that look for this marker
-    serial_write("[kbd] READY\n");
-
     serial_write("[kernel] Spawning INIT.ELF...\n");
     int ret = process_spawn(&init_proc, "/INIT.ELF", &preempt_sched);
-    if(ret < 0) { serial_write("SPAWN FAILED\n"); } else { serial_write("SPAWN OK\n"); }
+    if(ret < 0) {
+        serial_write("SPAWN FAILED\n");
+        extern void vga_fill_rect(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+        vga_fill_rect(0, 0, 1920, 1080, 0xFF00FF); // MAGENTA on spawn fail
+    } else {
+        serial_write("SPAWN OK\n");
+        vga_boot_progress(88);   /* INIT.ELF loaded + enqueued */
+    }
 
     /* v0.8: INIT is the trusted root — grant it full authority STRUCTURALLY,
      * because the kernel itself launched it, not because of what its path is
@@ -1421,9 +2451,33 @@ void kernel_main(void)
     // Initialize keyboard driver so IRQ1 works under V0.6
     extern void keyboard_init(void);
     keyboard_init();
+    serial_write("[kbd] READY\n");
     extern void mouse_init(void);
     mouse_init();
     serial_write("[kbd] IRQ1 handler installed and line unmasked\n");
+
+    /* v0.8 Workstream B (ADR-0019): bring up the xHCI USB host controller and
+     * enumerate an attached HID boot keyboard/mouse in this interrupts-masked
+     * window. Additive to PS/2 — both feed the same gui_event ring. Absent
+     * controller (no qemu-xhci / real xHCI) is a clean no-op. Steady-state HID
+     * reports are drained by xhci_poll() off the BSP timer tick (no xHCI IRQ). */
+    extern int xhci_init(void);
+    xhci_init();
+
+    /* VBoxVGA host-drawn hardware cursor (HGSMI/VBVA). Upload the arrow sprite
+     * once; the host then composites it at the real pointer position every host
+     * frame — zero-lag, single, pixel-aligned cursor (as Kali gets). No-op on
+     * VBoxSVGA/QEMU where the 80EE:BEEF adapter is absent. */
+    extern void vbox_hgsmi_init(void);
+    vbox_hgsmi_init();
+
+    /* VMMDev absolute-mouse handshake: ask the host for absolute pointing so it
+     * composites the (just-uploaded) hardware cursor. Present under both
+     * VBoxVGA and VMSVGA; no-op on QEMU where 80EE:CAFE is absent. */
+    extern void vbox_vmmdev_init(void);
+    vbox_vmmdev_init();
+
+    vga_boot_progress(90);   /* keyboard + mouse input online */
 
     /*
      * v0.8 Phase 7: probe the AI host bridge (COM2). This only initialises and
@@ -1437,6 +2491,16 @@ void kernel_main(void)
     serial_write(ai_bridge_present()
                  ? "[ai] host bridge: COM2 present (0x2F8), frames enabled\n"
                  : "[ai] host bridge: no COM2 attached — SYS_AI_* return -ENODEV\n");
+    vga_boot_progress(92);   /* AI host bridge probed — kernel init done, INIT takes over */
+
+    /* Auto-fit the display to the VirtualBox window (defect C: "moves like a
+     * website"). MUST be the LAST thing that touches the framebuffer geometry:
+     * after this VBE mode-set the kernel's HHDM mapping no longer covers the
+     * (now larger) scanout, so the kernel must not paint again — INIT maps the
+     * framebuffer itself from the physical base at the new geometry. No-op under
+     * QEMU / no host size / already-matching mode. */
+    extern void vbox_display_autofit(void);
+    vbox_display_autofit();
 
     /*
      * v0.8 SMP: the last single-threaded act of boot. Gives every online CPU
@@ -1453,6 +2517,19 @@ void kernel_main(void)
      */
     extern void smp_start_scheduling(void);
     smp_start_scheduling();
+
+    /*
+     * v0.8 SMP: arm the BSP's LAPIC timer HERE, immediately before its own `sti`
+     * and after the gate is open — exactly where each AP arms its own (smp.c
+     * ap_main). Arming it back in the APIC bring-up block (before smp_init and
+     * the long interrupts-masked selftests) left the BSP's timer in a state
+     * where it never delivered a single tick after `sti`, so the BSP alone never
+     * entered the scheduler while the APs ran normally. Arming it last, with the
+     * scheduler fully live and cpu->idle already created, matches the AP path
+     * and makes the BSP take ticks like every other CPU.
+     */
+    extern void lapic_timer_init(uint32_t);
+    lapic_timer_init(1000);
 
     __asm__ volatile ("sti");
 

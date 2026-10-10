@@ -250,6 +250,7 @@ kernel's own `cap_required_for_syscall()`. So the flag cannot drift into a claim
 | `process.wait` | `tool_wait` → SYS 3 | `CAP_PROC` |
 | `project.detect` | one bounded read of `/SUTRA.PRJ` → SYS 12/13/15 | `CAP_FS_READ` |
 | `project.deps` | the same manifest, `deps=` only | `CAP_FS_READ` |
+| `build.invoke`, `test.run` | manifest `build=`/`test=` ELF → SYS 12/13/15, 2, 3 | `CAP_FS_READ \| CAP_PROC` |
 
 `fs.write` requires **both** FS bits: `SYS_FILE_OPEN`/`CLOSE` are gated by
 `CAP_FS_READ`, so a write-only grant could not even open the file. Pinned by test.
@@ -262,7 +263,6 @@ yet, and fabricating success is forbidden:
 |---|---|
 | `web.search`, `web.fetch`, `web.read` | no TCP stack (ARP/ICMP only) |
 | `pkg.discover`, `pkg.install`, `pkg.remove` | no TCP, no package manager |
-| `build.invoke`, `test.run` | no in-OS toolchain, no shell, no argument passing, no captured output. Their summaries now name the **real route** instead of stopping at the refusal: whatever the project declares as `build=` / `test=` in `/SUTRA.PRJ`, started with `process.spawn` and waited on with `process.wait` for its real exit status. A wrapper would add no capability the OS does not already have, so none was written |
 | `process.terminate` | no kill syscall exists; `sys_exit` is self-only |
 
 `workspace.list` and `system.inspect` were listed here until step 7: the syscall
@@ -331,13 +331,35 @@ Three properties make that honest rather than a rename of the same problem:
   (the QEMU fixture deliberately declares no `test=`, and `declared_test` must
   not appear).
 
-There is deliberately **no build or test runner**. A project that ships something
-runnable declares it (`build=/CHILD.ELF`) and the model runs it with the tools
-that already exist — `process.spawn`, then `process.wait` for a real pid and a
-real exit status. A `build.invoke` wrapper would add no capability the OS does not
-already have, so `build.invoke` and `test.run` stay unimplemented and now say
-that route out loud. What is genuinely missing is stated with them: no in-OS
-toolchain, no argument passing, no captured output.
+The first build/test runner slice is now implemented without introducing a
+shell. A project declares a root-level ELF (`build=/BUILD.ELF` or
+`test=/TEST.ELF`) and the model calls `build.invoke` or `test.run` with the
+literal selector `default` or `manifest`. The handler reads only the selected
+manifest key, validates the path, invokes `process.spawn`, waits with
+`process.wait`, and returns the child's real pid and exit status. It does not
+accept a command string, arguments, PATH lookup, redirection, or pipelines.
+There is still no in-OS toolchain and no captured stdout/stderr, so this is a
+safe runner for project-provided ELF payloads rather than a compiler.
+
+### Current Phase 4 completion addendum
+
+The original runner note above describes the first implementation slice. The
+completed Phase 4 surface now includes verified `fs.edit`, exact-occurrence
+`fs.patch`, session-bounded `fs.rollback`, manifest-declared
+`build.log`/`diagnostics.capture`, compiler-style `diagnostics.parse`,
+`static.check`, `format.run`, `debug.run`, `artifact.inspect`, and
+non-mutating `diff.preview`. `fs.mkdir`, `process.terminate`, and
+`vcs.inspect` are implemented as typed `AI_E_UNSUPPORTED` outcomes because
+the guest filesystem is root-only FAT16, the kernel has no safe cross-process
+kill ABI, and host Git metadata is not mounted into the guest.
+
+The QEMU gate now publishes 34 tools (28 implemented and 6 honestly
+unimplemented), executes 42 contract-checked results, verifies replacement
+content outside the guest with mtools, reads real build and diagnostics
+artifacts, parses two compiler diagnostics, runs all manifest-declared helper
+ELFs through spawn/wait, and confirms the real exit statuses. No operation
+accepts shell syntax, arbitrary arguments, PATH lookup, environment mutation,
+redirection, or pipelines.
 
 Ceiling, stated rather than hidden: one bounded read of the first 480 bytes, no
 continuation syntax, and a value too long for one result is cut on a reported
@@ -600,4 +622,3 @@ log and COM2 wired to the real host bridge, then asserts **all** of:
   Phase 9 (see "Phase 9 boundary" in §6).
 - No change to scheduler, SMP, capability core semantics, Observation, Vision, or
   Context beyond the additive items listed in §3.
-

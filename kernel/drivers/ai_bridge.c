@@ -26,6 +26,7 @@
 
 #define LSR_DATA_READY  0x01
 #define LSR_THR_EMPTY   0x20
+#define LSR_TX_EMPTY    0x40
 
 #define MCR_NORMAL      0x0B    /* DTR|RTS|OUT2                                */
 #define MCR_LOOPBACK    0x1E    /* RTS|OUT1|OUT2|LOOP                          */
@@ -137,7 +138,20 @@ int32_t ai_bridge_send(const uint8_t *buf, uint32_t len)
         while (!tx_ready() && spin < TX_SPIN_MAX) { spin++; }
         if (spin >= TX_SPIN_MAX) { break; }   /* short write, reported honestly */
         outb(COM2_PORT + UART_THR, buf[sent]);
+        outb(0x80, 0); /* I/O delay to pace VirtualBox UART emulation */
         sent++;
+    }
+    /*
+     * A successful write means the complete frame reached the UART, not just
+     * its FIFO.  VirtualBox's TCP serial backend can otherwise observe the
+     * next frame while the previous FIFO contents are still in flight and
+     * lose an early native TOKEN/DONE packet.  TEMT is bounded so a wedged
+     * emulated UART still reports the short transport honestly.
+     */
+    if (sent == len) {
+        uint32_t drain = 0;
+        while (!(inb(COM2_PORT + UART_LSR) & LSR_TX_EMPTY) &&
+               drain < TX_SPIN_MAX) { drain++; }
     }
     spin_unlock_irqrestore(&ai_lock, flags);
     return (int32_t)sent;

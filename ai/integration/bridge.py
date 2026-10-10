@@ -42,6 +42,7 @@ Standard library only (see adapter.py): the bridge must run on a bare python3.
 from __future__ import annotations
 
 import argparse
+import hmac
 import hashlib
 import json
 import os
@@ -61,6 +62,7 @@ from ..runtime.adapter import (
     ModelAdapter,
 )
 from ..runtime.null_adapter import NullAdapter
+from ..runtime.host_adapter import HostAdapter
 
 # --------------------------------------------------------------------------- #
 # The wire format. A deliberate second implementation of user/ai_ast.c: if the C
@@ -72,14 +74,14 @@ MAGIC      = b"SUTA"
 SCHEMA_VER = 1
 HDR_SIZE   = 20
 FRAME_MAX  = 4096
-ARG_MAX    = 6
+ARG_MAX    = 7
 STR_MAX    = 255
 PATH_MAX   = 13
 
 KIND_HELLO, KIND_TOOLS, KIND_REQUEST = 1, 2, 3
-KIND_ACTION, KIND_RESULT, KIND_ERROR, KIND_CANCEL = 4, 5, 6, 7
+KIND_ACTION, KIND_RESULT, KIND_ERROR, KIND_CANCEL, KIND_APPROVAL = 4, 5, 6, 7, 8
 KIND_NAME = {1: "hello", 2: "tools", 3: "request", 4: "action",
-             5: "result", 6: "error", 7: "cancel"}
+             5: "result", 6: "error", 7: "cancel", 8: "approval"}
 
 T_STR, T_U64, T_I64, T_BOOL, T_PATH = 1, 2, 3, 4, 5
 T_NAME = {T_STR: "str", T_U64: "u64", T_I64: "i64", T_BOOL: "bool", T_PATH: "path"}
@@ -95,6 +97,19 @@ OUT_NAME = {0: "none", 1: "text", 2: "key=value"}
 CW_VERIFY_SHIFT, CW_VERIFY_MASK = 0, 0xFFFF
 CW_OUT_SHIFT, CW_OUT_MASK = 16, 0xFF
 CW_ERR_SHIFT, CW_ERR_MASK = 24, 0xFFFFFFFF
+CW_RISK_SHIFT, CW_RISK_MASK = 56, 0x0F
+CW_CONFIRM_SHIFT = 60
+POLICY_MAX_SHIFT, POLICY_MAX_MASK = 16, 0xFFFF
+POLICY_TIMEOUT_SHIFT, POLICY_TIMEOUT_MASK = 32, 0xFFFF
+POLICY_KNOWN_MASK = 0x0000FFFFFFFF01FF
+RISK_NAME = {
+    0: "read-only",
+    1: "reversible-workspace",
+    2: "irreversible-workspace",
+    3: "system-mutation",
+    4: "network-operation",
+    5: "security-policy",
+}
 
 # The capability bits that mean "this tool can change the machine" (CAP_PROC 1<<1,
 # CAP_FS_WRITE 1<<6 — kernel/security/capability.h). Used for exactly one decision:
@@ -106,10 +121,38 @@ MUTATING_CAPS = (1 << 1) | (1 << 6)
 # in a name component, no space, no shell metacharacter. Kept identical so this
 # side never builds a path the OS will reject as AI_REJ_PATH.
 PATH_RE = re.compile(r"^/[A-Za-z0-9_~-]{1,8}(\.[A-Za-z0-9_~-]{1,3})?$")
+CHALLENGE_RE = re.compile(r"\bchallenge=([0-9]+)\b")
+def _load_approval_key():
+    """Load the deployment-provisioned key; absence is an intentional denial."""
+    path = os.environ.get("SUTRA_APPROVAL_KEY_FILE")
+    if path:
+        try:
+            with open(path, "rb") as key_file:
+                key = key_file.read()
+        except OSError as exc:
+            raise WireError("approval key file unavailable: %s" % exc)
+        if len(key) != 32:
+            raise WireError("approval key file must contain exactly 32 bytes")
+        return key
+    # Hex is useful for CI and controlled launchers, while still requiring an
+    # explicit provisioning input. There is deliberately no built-in fallback.
+    encoded = os.environ.get("SUTRA_APPROVAL_KEY_HEX")
+    if encoded:
+        try:
+            key = bytes.fromhex(encoded)
+        except ValueError:
+            raise WireError("SUTRA_APPROVAL_KEY_HEX is not valid hex")
+        if len(key) != 32:
+            raise WireError("SUTRA_APPROVAL_KEY_HEX must encode 32 bytes")
+        return key
+    return None
 
 
 class WireError(Exception):
     """A frame that is not what the schema describes. Never repaired, never guessed."""
+
+
+APPROVAL_KEY = _load_approval_key()
 
 
 def encode_arg(kind: int, value) -> bytes:
@@ -356,9 +399,11 @@ def load_config(path: str) -> dict:
 
 
 def select_adapter(cfg: dict) -> ModelAdapter:
-    """The one place a backend is chosen. Phase 9 adds a branch here for a real
-    backend; today every path leads to an honest `MODEL_UNAVAILABLE`, because
-    there is no model in this phase and no code that pretends otherwise."""
+    """Select null or the explicitly host-local reference backend.
+
+    The host backend is intentionally labelled as such; it is not guest-native
+    inference and must never be inferred from an empty/default configuration.
+    """
     model = cfg.get("model", {})
     backend = str(model.get("backend", "auto")).strip().lower()
     raw_path = str(model.get("path", "")).strip()
@@ -368,10 +413,21 @@ def select_adapter(cfg: dict) -> ModelAdapter:
             return NullAdapter(reason=model.get("reason") or "")
         if not os.path.exists(raw_path):
             return NullAdapter(configured_path=raw_path)
-        # A file exists but this phase has no backend that can load one. Saying so
-        # is the honest answer; loading it with an invented runtime is not.
-        return NullAdapter(reason=("model file present but no runtime backend is "
-                                   "built in this phase: %s" % raw_path))
+        if backend == "null":
+            return NullAdapter(reason="null backend explicitly selected")
+        if not raw_path.lower().endswith(".safetensors"):
+            return NullAdapter(reason=("model file present but host-local backend "
+                                       "requires safetensors: %s" % raw_path))
+        backend = "host"
+    if backend in ("host", "host-local", "qwen3_host", "qwen3-host"):
+        limits = cfg.get("limits", {})
+        return HostAdapter(
+            raw_path,
+            tokenizer_path=model.get("tokenizer_path"),
+            max_context=min(int(limits.get("max_context_tokens", 8)), HostAdapter.MAX_CONTEXT),
+            max_new_tokens=min(int(limits.get("max_new_tokens", 1)), HostAdapter.MAX_NEW_TOKENS),
+            chunk_rows=int(limits.get("chunk_rows", 256)),
+        )
     return NullAdapter(reason=f"unknown backend {backend!r} in the config")
 
 
@@ -388,6 +444,7 @@ class Tool:
     summary: str
     argspec: str                      # "path,u64" | "-" — from ai_argspec()
     contract: int = 0                 # packed word from ai_contract_word(), §3.1
+    policy: int = 0                   # packed mutation/resource policy word
 
     @property
     def arg_types(self) -> tuple:
@@ -411,6 +468,26 @@ class Tool:
         mask = (self.contract >> CW_ERR_SHIFT) & CW_ERR_MASK
         return tuple(ERR_NAME.get(b, "code%d" % b)
                      for b in range(1, 32) if mask & (1 << b))
+
+    @property
+    def risk_class(self) -> int:
+        return (self.contract >> CW_RISK_SHIFT) & CW_RISK_MASK
+
+    @property
+    def risk_name(self) -> str:
+        return RISK_NAME.get(self.risk_class, "unknown")
+
+    @property
+    def requires_confirmation(self) -> bool:
+        return bool((self.contract >> CW_CONFIRM_SHIFT) & 1)
+
+    @property
+    def max_bytes(self) -> int:
+        return (self.policy >> POLICY_MAX_SHIFT) & POLICY_MAX_MASK
+
+    @property
+    def timeout_ms(self) -> int:
+        return (self.policy >> POLICY_TIMEOUT_SHIFT) & POLICY_TIMEOUT_MASK
 
 
 ACTION_FENCE = "sutra-action"
@@ -488,8 +565,20 @@ def parse_action(text: str, tools) -> Optional[Action]:
     if len(raw_args) != len(want):
         raise MalformedOutput("%s takes %d argument(s) (%s), got %d"
                               % (tool.name, len(want), tool.argspec, len(raw_args)))
-    return Action(tool=tool, args=tuple(_coerce(tool, i, want[i], raw_args[i])
-                                        for i in range(len(want))))
+    args = tuple(_coerce(tool, i, want[i], raw_args[i])
+                 for i in range(len(want)))
+    if tool.max_bytes:
+        for i, (kind, value) in enumerate(args):
+            if want[i] == "u64" and value > tool.max_bytes:
+                raise MalformedOutput("%s argument %d exceeds the published "
+                                      "max_bytes=%d" %
+                                      (tool.name, i, tool.max_bytes))
+        text_bytes = sum(len(value.encode("ascii")) for i, (kind, value) in
+                         enumerate(args) if want[i] in ("str", "path"))
+        if text_bytes > tool.max_bytes:
+            raise MalformedOutput("%s text payload exceeds the published "
+                                  "max_bytes=%d" % (tool.name, tool.max_bytes))
+    return Action(tool=tool, args=args)
 
 
 def _coerce(tool: Tool, i: int, want: str, val):
@@ -540,16 +629,19 @@ class Session:
 
     def __init__(self, sock, adapter: ModelAdapter, contract: Contract,
                  log_path: Optional[str] = None, deadline_s: float = 30.0,
-                 max_tokens: int = 512, max_turns: int = 4):
+                 max_tokens: int = 512, max_turns: int = 4,
+                 approve_mutations: bool = False):
         self.sock = sock
         self.adapter = adapter
         self.contract = contract
         self.deadline_s = deadline_s
         self.max_tokens = max_tokens
         self.max_turns = max_turns
+        self.approve_mutations = approve_mutations
         self.reader = Reader()
         self.pending = []            # decoded frames not yet consumed
         self.tools = []
+        self.challenge = None
         self.seq = 0x1000            # host frames live in their own seq range
         self.log_file = open(log_path, "w", encoding="utf-8") if log_path else None
         self.events = []
@@ -619,7 +711,12 @@ class Session:
         if hello.kind != KIND_HELLO:
             raise WireError("first frame was %s, expected hello" % hello.describe())
         banner, n_tools = hello.arg(0, T_STR), hello.arg(1, T_U64)
-        self.log("hello", seq=hello.seq, banner=banner, tools_announced=n_tools)
+        match = CHALLENGE_RE.search(banner)
+        if match is None:
+            raise WireError("HELLO did not publish an operator challenge")
+        self.challenge = int(match.group(1), 10)
+        self.log("hello", seq=hello.seq, banner=banner, challenge=self.challenge,
+                 tools_announced=n_tools)
 
         for _ in range(n_tools):
             f = self.recv(timeout)
@@ -628,7 +725,14 @@ class Session:
             tool = Tool(name=f.arg(0, T_STR), opcode=f.opcode,
                         implemented=bool(f.arg(1, T_U64)),
                         required_caps=f.arg(2, T_U64), summary=f.arg(3, T_STR),
-                        argspec=f.arg(4, T_STR), contract=f.arg(5, T_U64))
+                        argspec=f.arg(4, T_STR), contract=f.arg(5, T_U64),
+                        policy=f.arg(6, T_U64))
+            if tool.policy & ~POLICY_KNOWN_MASK:
+                raise WireError("%s publishes reserved policy bits" % tool.name)
+            if ((tool.policy & 0xFF) != tool.risk_class or
+                    bool((tool.policy >> 8) & 1) != tool.requires_confirmation):
+                raise WireError("%s has inconsistent contract/policy metadata"
+                                % tool.name)
             self.tools.append(tool)
         if len(self.tools) != n_tools:
             raise WireError("the OS announced %d tools and published %d"
@@ -638,8 +742,12 @@ class Session:
                  tools=[dict(name=t.name, opcode=t.opcode, args=t.argspec,
                              implemented=t.implemented, caps=t.required_caps,
                              out=t.out_shape, errors=list(t.failures),
-                             verify=by_op.get(t.verify_op, "") if t.verify_op else "")
-                        for t in self.tools],
+                              verify=by_op.get(t.verify_op, "") if t.verify_op else "",
+                              risk=t.risk_name,
+                              confirm=t.requires_confirmation,
+                              max_bytes=t.max_bytes,
+                              timeout_ms=t.timeout_ms)
+                         for t in self.tools],
                  n=len(self.tools),
                  implemented=sum(1 for t in self.tools if t.implemented))
 
@@ -720,6 +828,53 @@ class Session:
             return EXIT_TRANSPORT
         return EXIT_NO_MODEL
 
+    def confirm_action(self, action: Action) -> bool:
+        """Obtain operator approval outside the model output.
+
+        A model action is never treated as approval. In interactive operation the
+        operator must explicitly type `y`; in non-interactive operation the safe
+        default is denial unless the caller deliberately selected --approve-
+        mutations for a controlled harness.
+        """
+        if not action.tool.requires_confirmation:
+            return True
+        prompt = ("SUTRA requests %s (%s) for tool %s with args %r. "
+                  "Approve? [y/N] " %
+                  (action.tool.risk_name, "irreversible" if action.tool.risk_class == 2
+                   else "reversible" if action.tool.risk_class == 1 else "system",
+                   action.tool.name, [v for _, v in action.args]))
+        if self.approve_mutations:
+            self.log("confirmation_approved", tool=action.tool.name,
+                     mode="explicit-harness-approval")
+            return True
+        if not sys.stdin.isatty():
+            self.log("confirmation_denied", tool=action.tool.name,
+                     reason="non-interactive bridge has no operator confirmation")
+            return False
+        try:
+            answer = input(prompt)
+        except EOFError:
+            self.log("confirmation_denied", tool=action.tool.name,
+                     reason="operator input closed")
+            return False
+        approved = answer.strip().lower() in ("y", "yes")
+        self.log("confirmation_" + ("approved" if approved else "denied"),
+                 tool=action.tool.name, mode="operator")
+        return approved
+
+    def send_approval(self, action: Action, action_seq: int, action_frame: bytes):
+        if self.challenge is None:
+            raise WireError("operator challenge is not established")
+        if APPROVAL_KEY is None:
+            raise WireError("approval key is not provisioned")
+        msg = struct.pack("<Q", self.challenge) + action_frame
+        token = hmac.new(APPROVAL_KEY, msg, hashlib.sha256).hexdigest()
+        self.send(KIND_APPROVAL, self.next_seq(), action.tool.opcode,
+                  ((T_U64, action_seq), (T_U64, action.tool.opcode),
+                   (T_STR, token)))
+        self.log("approval_authenticated", tool=action.tool.name,
+                 action_seq=action_seq)
+
     def run(self, user_request: str, context_tools) -> int:
         """The closed loop: OBSERVE -> REASON -> ACT -> OBSERVE AGAIN -> REPORT.
 
@@ -761,10 +916,22 @@ class Session:
                 self.log("final_answer", turn=turn)
                 return EXIT_OK
 
+            if not self.confirm_action(action):
+                history.append(dict(tool=action.tool.name, refused=True,
+                                    reason="operator confirmation denied"))
+                continue
+
             seq = self.next_seq()
+            action_frame = encode(KIND_ACTION, seq, action.tool.opcode, action.args)
+            if action.tool.requires_confirmation:
+                self.send_approval(action, seq, action_frame)
             self.send(KIND_ACTION, seq, action.tool.opcode, action.args)
             try:
-                f = self.recv(self.deadline_s)
+                action_deadline = self.deadline_s
+                if action.tool.timeout_ms:
+                    action_deadline = min(action_deadline,
+                                          action.tool.timeout_ms / 1000.0)
+                f = self.recv(action_deadline)
             except TimeoutError as exc:
                 self.log("no_result", tool=action.tool.name, reason=str(exc))
                 return EXIT_PROTOCOL
@@ -832,6 +999,9 @@ def main(argv=None) -> int:
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--log", default=None, help="JSONL audit log")
+    ap.add_argument("--approve-mutations", action="store_true",
+                    help="explicitly approve mutations for a controlled harness; "
+                         "without this flag, interactive operator approval is required")
     ap.add_argument("--connect-timeout", type=float, default=60.0)
     args = ap.parse_args(argv)
 
@@ -862,6 +1032,11 @@ def main(argv=None) -> int:
 
     cfg = load_config(args.config)
     adapter = select_adapter(cfg)
+    if not isinstance(adapter, NullAdapter):
+        try:
+            adapter.load()
+        except AdapterError as exc:
+            early("adapter_load_failed", code=exc.code.name, detail=exc.detail)
     st = adapter.status()
     early("adapter", name=adapter.name, state=st.state.value, detail=st.detail,
           capabilities=sorted(c.value for c in adapter.capabilities()),
@@ -879,7 +1054,8 @@ def main(argv=None) -> int:
     sess = Session(sock, adapter, contract, log_path=args.log,
                    deadline_s=float(cfg["limits"].get("deadline_s", 30.0)),
                    max_tokens=int(cfg["limits"].get("max_output_tokens", 512)),
-                   max_turns=int(cfg["limits"].get("max_turns", 4)))
+                   max_turns=int(cfg["limits"].get("max_turns", 4)),
+                   approve_mutations=args.approve_mutations)
     flush_early(sess)
     status = EXIT_PROTOCOL
     try:

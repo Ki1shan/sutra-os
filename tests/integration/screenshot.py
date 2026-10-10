@@ -138,6 +138,12 @@ def main():
         "-cdrom", args.iso, "-boot", "d",
         "-serial", "file:%s" % args.serial,
         "-accel", "tcg", "-display", "none",
+        # Real RTL8139 on SLIRP user-mode net (real outbound internet via the host).
+        # An explicit -device rtl8139 also suppresses QEMU's default e1000, so the
+        # guest sees exactly the 10EC:8139 our driver binds. Without this the NIC
+        # prints SKIP and telemetry shows "down".
+        "-netdev", "user,id=n0",
+        "-device", "rtl8139,netdev=n0",
         "-qmp", "unix:%s,server,nowait" % qmp_sock,
         "-no-reboot", "-no-shutdown", "-m", args.mem,
     ]

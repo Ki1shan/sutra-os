@@ -41,6 +41,14 @@
 #define VMM_PWT     (1ULL << 3) /* Page-level Write-Through */
 #define VMM_PCD     (1ULL << 4) /* Page-level Cache Disable (UC memory) */
 #define VMM_HUGE    (1ULL << 7) /* PS: this entry maps a large page, not a table */
+#define VMM_SHARED  (1ULL << 9) /* software bit (bit 9 is CPU-ignored and inside the
+                                 * low-12 field vmm_make_entry preserves): the leaf
+                                 * frame is NOT owned by this address space (SHM /
+                                 * framebuffer), so vmm_destroy_address_space must
+                                 * free the page tables but NOT the data frame — else
+                                 * it double-frees a shared frame / frees device MMIO
+                                 * into the PMM. The page-table levels are still per-
+                                 * address-space and are always reclaimed. */
 #define VMM_NX      (1ULL << 63) /* No-eXecute (v0.4 F-F): needs EFER.NXE — set by
                                   * vmm_enable_nx(). Lives in bit 63, ABOVE the
                                   * low-12 flag field, so it is masked/carried

@@ -59,6 +59,7 @@ void lapic_init(void) {
      */
     if (lapic_base_ptr != 0) {
         lapic_write(LAPIC_SIVR, lapic_read(LAPIC_SIVR) | 0x1FF);
+        lapic_write(LAPIC_TPR, 0);   /* accept all interrupt priorities — see below */
         return;
     }
 
@@ -80,6 +81,17 @@ void lapic_init(void) {
     
     // Enable LAPIC (set bit 8 of SIVR) and set Spurious Interrupt Vector to 0xFF
     lapic_write(LAPIC_SIVR, lapic_read(LAPIC_SIVR) | 0x1FF);
+
+    /*
+     * Clear the Task Priority Register. TPR is never written elsewhere, so it
+     * keeps whatever value the previous owner of this LAPIC left in it: an AP's
+     * LAPIC is reset to TPR=0 by INIT-SIPI so it accepts every vector, but the
+     * BSP's LAPIC carries the firmware/bootloader's TPR — if that is >= 0x20 it
+     * silently blocks priority class 2 (vector 32, the LAPIC timer), so the BSP
+     * arms its periodic timer, enables interrupts, and never takes a single tick
+     * while the APs schedule normally. TPR=0 = accept all priorities.
+     */
+    lapic_write(LAPIC_TPR, 0);
     
     serial_write("[lapic] Local APIC initialized.\n");
 }

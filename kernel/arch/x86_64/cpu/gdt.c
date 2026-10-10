@@ -58,6 +58,13 @@ struct gdtr {
 static struct gdt_layout gdt;
 static struct tss        tss;
 
+/* The TSS layout is hardware-mandated and must stay `packed`, which drops its
+ * alignment to 1. We hand the CPU and the per-CPU-local the address of the
+ * 64-bit `rsp0` slot (at offset 4); x86_64 performs unaligned 8-byte accesses
+ * in hardware, so these &tss.rsp0 / &ap_tss->rsp0 pointers are safe. Silence
+ * the (correct-in-general, moot-here) packed-member address warning. */
+#pragma GCC diagnostic ignored "-Waddress-of-packed-member"
+
 /*
  * Dedicated ring-0 stack loaded into TSS.RSP0. Not exercised until ring 3
  * exists (F-C) — set up now so the TSS is complete and `ltr` loads a

@@ -7,6 +7,9 @@
  * development-first OS needs a correct, dependency-free way to get bytes on and
  * off a disk before it needs a fast one, and polled PIO is the smallest such
  * mechanism that this kernel's existing masked-interrupt boot window can prove.
+ * v0.8 adds an OPTIONAL polled bus-master DMA read path on top (ata_dma_init) for
+ * the model-load hot path; PIO stays the always-correct fallback and the DMA
+ * self-test's byte-for-byte reference.
  *
  * Split exactly as everywhere else in this project (cf. rtc.h/rtc.c,
  * keyboard.h/keyboard_decode.c): the hardware-INDEPENDENT logic — IDENTIFY-word
@@ -120,9 +123,29 @@ int ata_identify(struct ata_device *dev);
 /* Read/write `count` sectors (count==0 means 256) starting at 28-bit `lba` on the
  * previously-identified primary master. `buf` must hold count*512 bytes. Returns
  * 0 on success, -1 on validation failure, no device, drive error, or timeout.
- * Writes are followed by a FLUSH CACHE so bytes reach the backing store. */
+ * Writes are followed by a FLUSH CACHE so bytes reach the backing store.
+ *
+ * ata_read_sectors uses bus-master DMA when ata_dma_init() has proven it works on
+ * this controller (see below); otherwise it falls back to polled PIO byte-for-byte
+ * identical to before. Writes are always PIO (small, rare — config commits only). */
 int ata_read_sectors(uint32_t lba, uint8_t count, void *buf);
 int ata_write_sectors(uint32_t lba, uint8_t count, const void *buf);
+
+/*
+ * Bring up the optional bus-master DMA read path (the model-load / streaming hot
+ * path — polled PIO issues one port read per 16-bit word, i.e. a VM exit each,
+ * ~600M of them per GB; DMA replaces that with a handful of port writes and one
+ * status poll per 64KB). Finds the PIIX3/PIIX4 IDE controller on PCI, enables bus
+ * master, allocates a PRDT + a 64KB-aligned bounce buffer, then PROVES the path by
+ * DMA-reading LBA 0 and comparing it byte-for-byte against a PIO read of LBA 0 —
+ * only on an exact match does ata_read_sectors start using DMA. If the controller
+ * is unknown, allocation fails, or the read-back disagrees, DMA stays off and every
+ * read remains PIO (no regression). Call once after a successful ata_identify().
+ * Safe with interrupts masked: the transfer is polled, never IRQ14-driven. */
+void ata_dma_init(void);
+
+/* 1 if ata_dma_init() proved and enabled bus-master DMA reads, else 0 (PIO). */
+int ata_dma_active(void);
 
 /* Return a struct block_device (kernel/fs/block.h) view of the identified primary
  * master, so the filesystem layer talks to a generic block interface rather than
@@ -131,5 +154,10 @@ int ata_write_sectors(uint32_t lba, uint8_t count, const void *buf);
  * chunk a 32-bit sector count into the driver's 8-bit (<=256) requests. */
 struct block_device;   /* forward decl; the adapter is defined in ata.c */
 struct block_device *ata_block_device(void);
+
+/* Offset every subsequent block request by `base` sectors, so a FAT that lives
+ * inside an MBR partition mounts with partition-relative sector 0 at the VBR.
+ * 0 (the default) = whole disk. Call before ata_block_device() at mount time. */
+void ata_set_partition_base(uint32_t base);
 
 #endif /* BUDDY_ATA_H */

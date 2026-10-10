@@ -172,6 +172,8 @@ static void report_fault_and_halt(int vector, struct interrupt_frame *frame,
     serial_write("[FAULT] ===================================\n");
     serial_write("[FAULT] halting — no recovery attempted, see ADR-0011 for why\n");
 
+    extern void vga_fill_rect(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    vga_fill_rect(0, 0, 1920, 1080, 0xFF0000);
     arch_halt_forever();
 }
 
@@ -256,9 +258,18 @@ static void exception_handler_14(struct interrupt_frame *frame, uint64_t error_c
     __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
 
     if (vmm_service_page_fault(cr2, error_code)) {
-        serial_write("[#PF] serviced on demand, CR2=");
-        serial_write_hex64(cr2);
-        serial_write(" — retrying faulting instruction\n");
+        /* Rate-limit this line. Demand paging a large region (the ~1.3GB resident
+         * model buffer is ~325k pages) fires one #PF per page; printing each to
+         * serial was minutes of pure serial I/O and buried real events. Keep the
+         * first few (proof demand paging works) and periodic milestones after, so
+         * the flood is ~a dozen lines, not 325k, without losing the signal. */
+        static uint64_t serviced;
+        uint64_t n = serviced++;
+        if (n < 8u || (n & 0xFFFFu) == 0u) {
+            serial_write("[#PF] serviced on demand, CR2=");
+            serial_write_hex64(cr2);
+            serial_write(" — retrying faulting instruction\n");
+        }
         return; /* iretq: re-run the faulting instruction against the new mapping */
     }
 

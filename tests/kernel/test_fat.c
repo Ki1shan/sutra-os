@@ -36,6 +36,17 @@ static const char MAGIC_DATA[] = "BUDDYFAT";
 #define BIG_LEN 10000
 static uint8_t big_byte(int i) { return (uint8_t)((i * 31 + 7) & 0xFF); }
 
+/* VFAT long-name fixture (must match make_fat_image.py LONGNAME_FILES). mtools
+ * authored real LFN slots for these; our fat_lfn_* helpers must recover the exact
+ * name. All three need LFN (4-char ext / mixed case), so an 8.3-only reader can't
+ * see them — a pass proves reassembly, not luck. */
+static const char INDEX_NAME[] = "index.html";
+static const char INDEX_TEXT[] = "<!doctype html><title>SUTRA</title>\n";
+static const char PKG_NAME[]   = "package.json";
+static const char PKG_TEXT[]   = "{\"name\":\"sutra\",\"version\":\"0.8.0\"}\n";
+static const char JAVA_NAME[]  = "Main.java";
+static const char JAVA_TEXT[]  = "class Main { public static void main(String[] a){} }\n";
+
 static const uint8_t *g_img;   /* the whole image in memory */
 static uint32_t       g_img_sectors;
 
@@ -111,6 +122,73 @@ done_scan:
         if (fat16_is_eoc(next)) {
             break;
         }
+        cluster = next;
+    }
+    return (long)copied;
+}
+
+/* Case-insensitive ASCII compare (VFAT match rule). */
+static int ci_eq(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        char ca = *a, cb = *b;
+        if (ca >= 'a' && ca <= 'z') ca = (char)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z') cb = (char)(cb - 'a' + 'A');
+        if (ca != cb) return 0;
+        if (ca == '\0') return 1;
+    }
+}
+
+/*
+ * Read a whole file by its VFAT LONG name, reassembling the LFN run with the pure
+ * fat_lfn_* helpers (the same ones fat.c uses). Proves reassembly against mtools'
+ * independently-authored LFN slots. Returns byte count, -1 not found.
+ */
+static long read_file_lfn(const struct fat_bpb_info *b, const char *longname,
+                          uint8_t *out, uint32_t cap)
+{
+    struct fat_lfn_acc acc;
+    fat_lfn_reset(&acc);
+    const uint8_t *ent = NULL;
+    for (uint32_t s = 0; s < b->root_dir_sectors && !ent; s++) {
+        const uint8_t *sec = sector(b->root_dir_start_lba + s);
+        for (uint32_t o = 0; o < 512u; o += FAT_DIRENT_SIZE) {
+            const uint8_t *e = sec + o;
+            if (e[0] == FAT_DIRENT_END) {
+                goto done_scan;
+            }
+            if (fat_dirent_is_lfn(e)) { fat_lfn_feed(&acc, e); continue; }
+            if (e[0] == FAT_DIRENT_FREE) { fat_lfn_reset(&acc); continue; }
+            char name[FAT_LFN_MAX + 1];
+            int is_long = fat_lfn_finish(&acc, e, name, sizeof name);
+            if (!fat_dirent_is_visible(e)) continue;
+            if (is_long && ci_eq(name, longname)) { ent = e; break; }
+        }
+    }
+done_scan:
+    if (!ent) {
+        return -1;
+    }
+    uint32_t size = fat_dirent_file_size(ent);
+    if (size > cap) {
+        return -2;
+    }
+    uint32_t cluster = fat_dirent_first_cluster(ent);
+    uint32_t copied = 0, guard = 0;
+    while (copied < size) {
+        if (!fat_cluster_in_range(b, cluster)) return -3;
+        if (++guard > b->count_of_clusters + 2u) return -4;
+        uint32_t lba = fat_cluster_to_lba(b, cluster);
+        for (uint8_t sc = 0; sc < b->sectors_per_cluster && copied < size; sc++) {
+            const uint8_t *data = sector(lba + sc);
+            uint32_t n = size - copied;
+            if (n > 512u) n = 512u;
+            memcpy(out + copied, data, n);
+            copied += n;
+        }
+        const uint8_t *fsec = sector(fat16_entry_sector(b, cluster));
+        uint16_t next = fat16_entry_in_sector(b, fsec, cluster);
+        if (fat16_is_eoc(next)) break;
         cluster = next;
     }
     return (long)copied;
@@ -238,6 +316,73 @@ int main(int argc, char **argv)
         memcpy(e, "NOEXT      ", 11);
         fat_dirent_format_name(e, nm);
         CHECK(strcmp(nm, "NOEXT") == 0, "fat_dirent_format_name: no extension -> no trailing dot");
+    }
+
+    /* ---- VFAT LONG names: read back by full long name, byte-for-byte ---- */
+    {
+        uint8_t buf[128];
+        long n = read_file_lfn(&b, INDEX_NAME, buf, sizeof(buf));
+        CHECK(n == (long)(sizeof(INDEX_TEXT) - 1), "index.html read by long name (LFN reassembled)");
+        CHECK(n > 0 && memcmp(buf, INDEX_TEXT, (size_t)n) == 0, "index.html content byte-for-byte");
+
+        n = read_file_lfn(&b, PKG_NAME, buf, sizeof(buf));
+        CHECK(n == (long)(sizeof(PKG_TEXT) - 1), "package.json read by long name (LFN reassembled)");
+        CHECK(n > 0 && memcmp(buf, PKG_TEXT, (size_t)n) == 0, "package.json content byte-for-byte");
+
+        n = read_file_lfn(&b, JAVA_NAME, buf, sizeof(buf));
+        CHECK(n == (long)(sizeof(JAVA_TEXT) - 1), "Main.java read by long name (LFN reassembled)");
+        CHECK(n > 0 && memcmp(buf, JAVA_TEXT, (size_t)n) == 0, "Main.java content byte-for-byte");
+
+        /* case-insensitive VFAT match: opening by a differently-cased long name works */
+        n = read_file_lfn(&b, "INDEX.HTML", buf, sizeof(buf));
+        CHECK(n == (long)(sizeof(INDEX_TEXT) - 1), "long-name match is case-insensitive (INDEX.HTML)");
+
+        /* an 8.3-only lookup cannot see a 4-char-extension long name */
+        CHECK(read_file(&b, "index.html", buf, sizeof(buf)) == -1,
+              "8.3 reader cannot open a long name (proves LFN was required)");
+    }
+
+    /* ---- LFN WRITE round-trip: fat_lfn_put_chars is the inverse of the reader ----
+     * Build the LFN slots in memory exactly as fat_write_lfn_slots does (seq, attr,
+     * checksum, 13 UCS-2 units per slot, physical-first = highest seq, 0x40 on the
+     * last logical slot), then feed them + a short alias entry back through the read
+     * accumulator. If the name reassembles byte-for-byte, put_chars round-trips. */
+    {
+        const char *longname = "LongMixedCase.Config.YAML"; /* 25 chars, needs LFN */
+        uint8_t alias[11];
+        memcpy(alias, "LONGMI~1YAM", 11);                   /* any legal 8.3 alias */
+        uint8_t cksum = fat_lfn_checksum(alias);
+        uint32_t len = (uint32_t)strlen(longname);
+        uint32_t nslots = (len + FAT_LFN_PER_SLOT - 1) / FAT_LFN_PER_SLOT;
+
+        struct fat_lfn_acc acc;
+        fat_lfn_reset(&acc);
+        for (uint32_t i = 0; i < nslots; i++) {             /* physical order */
+            int seq = (int)(nslots - i);
+            uint32_t base = (uint32_t)(seq - 1) * FAT_LFN_PER_SLOT;
+            uint16_t chars[13];
+            for (int k = 0; k < 13; k++) {
+                uint32_t idx = base + (uint32_t)k;
+                chars[k] = (idx < len) ? (uint16_t)(uint8_t)longname[idx]
+                         : (idx == len) ? 0x0000u : 0xFFFFu;
+            }
+            uint8_t e[FAT_DIRENT_SIZE];
+            memset(e, 0, sizeof e);
+            e[0]  = (uint8_t)(seq | ((i == 0) ? 0x40 : 0));
+            e[11] = FAT_ATTR_LFN;
+            e[13] = cksum;
+            fat_lfn_put_chars(e, chars);
+            fat_lfn_feed(&acc, e);
+        }
+        uint8_t shortent[FAT_DIRENT_SIZE];
+        memset(shortent, 0, sizeof shortent);
+        memcpy(shortent, alias, 11);
+        shortent[11] = FAT_ATTR_ARCHIVE;
+
+        char name[FAT_LFN_MAX + 1];
+        int is_long = fat_lfn_finish(&acc, shortent, name, sizeof name);
+        CHECK(is_long == 1, "LFN write round-trip: finish recovers a long name");
+        CHECK(strcmp(name, longname) == 0, "LFN write round-trip: put_chars is the inverse of the reader");
     }
 
     free(img);

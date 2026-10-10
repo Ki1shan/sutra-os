@@ -237,6 +237,24 @@ external FAT tool after the run, without corrupting a pre-existing file* — IS 
 and verified in QEMU; the boundary above is what "verified in QEMU" specifically
 does and does not cover.
 
+### 8. VM-first crash recovery journal (v0.8)
+
+The FAT mechanism now records every create/replace metadata mutation in a
+bounded, checksummed record in the unused boot-code area of sector 0
+(`SFJ1`). The record contains the target directory slot, its prior 32-byte
+entry, and bounded old/new cluster chains. The ordering is:
+`journal prepared → data → journal data → FAT copies → journal FAT → directory
+entry → journal DIR → release old chain → clear journal`.
+
+On the next mount, an intact record is either rolled back (the directory entry
+was not published) or completed (a replacement whose new entry was published).
+An invalid or out-of-range record fails the mount rather than guessing or
+performing unrestricted writes. The static chain bound is now 64 clusters so
+the complete recovery record fits in the 376-byte journal window; this also
+bounds recovery work and the existing writer's memory. The journal is only for
+FAT metadata; data-sector torn writes remain detectable by the post-commit
+readback and require the existing external image check.
+
 ## Alternatives considered
 - **A build-time flag or kernel command-line switch to enable writing:** rejected —
   it puts the authorization in the *kernel's* configuration, not on the *medium*,

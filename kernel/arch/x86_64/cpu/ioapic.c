@@ -60,6 +60,8 @@ void ioapic_init(void) {
     }
 }
 
+int ioapic_active(void) { return ioapic_base_ptr != 0; }
+
 void ioapic_route_irq(uint8_t irq, uint8_t vector) {
     uint32_t gsi;
     uint16_t flags;

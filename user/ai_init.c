@@ -60,6 +60,7 @@ static inline void sys_exit(int code)
 void _start(void)
 {
     print("\n[ai-init] up (CAP_ALL); spawning /AI_SVC.ELF with POLICY caps\n");
+    print("[ai-init] AI-SERVICE START requested\n");
 
     int pid = (int)sys_spawn("/AI_SVC.ELF");
     if (pid <= 0) {
@@ -88,6 +89,7 @@ void _start(void)
     } else {
         print("[ai-init] AI-SERVICE REPORTED FAIL\n");
     }
+    print("[ai-init] AI-SERVICE SHUTDOWN observed\n");
 
     sys_exit(0);
     for (;;) { }

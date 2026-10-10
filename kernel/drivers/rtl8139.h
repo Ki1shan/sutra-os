@@ -132,6 +132,7 @@ int rtl8139_init(void);
 
 /* 1 if rtl8139_init() succeeded and the card is usable, else 0. */
 int rtl8139_present(void);
+int rtl8139_is_pcnet(void);
 
 /* Copy the card's 6-byte MAC (read from IDR0..5) into out[6]. */
 void rtl8139_get_mac(uint8_t out[6]);

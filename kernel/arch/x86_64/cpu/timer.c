@@ -16,16 +16,18 @@
 #define PIT_BASE_FREQUENCY 1193182u
 
 static volatile uint64_t timer_ticks = 0;
-static uint32_t timer_frequency_hz = 0; /* recorded by timer_init() for uptime math */
+static uint32_t timer_frequency_hz = 0;
 
 void timer_init(uint32_t frequency_hz)
 {
     timer_frequency_hz = frequency_hz;
-    /* 
-     * V0.7: The PIT is completely removed from the hardware path.
-     * The legacy outb(PIT_COMMAND, ...) calls have been deleted.
-     * This frequency is now considered the target frequency of the LAPIC timer.
-     */
+    uint32_t divisor = PIT_BASE_FREQUENCY / frequency_hz;
+    outb(PIT_COMMAND, 0x36);
+    io_wait();
+    outb(PIT_CHANNEL0_DATA, (uint8_t)(divisor & 0xFF));
+    io_wait();
+    outb(PIT_CHANNEL0_DATA, (uint8_t)((divisor >> 8) & 0xFF));
+    io_wait();
 }
 
 void timer_tick(void)
@@ -43,14 +45,6 @@ uint32_t timer_get_frequency(void)
     return timer_frequency_hz;
 }
 
-/*
- * Monotonic uptime in milliseconds, derived from the live PIT tick counter and
- * the frequency timer_init() was configured with. The pure tick->ms conversion
- * lives in timer.h (timer_ticks_to_ms) and is host-tested; this wrapper just
- * supplies the recorded frequency. Advances only once interrupts are enabled
- * (the PIT IRQ increments the counter) — its runtime liveness is demonstrated by
- * the end-of-boot preemption demo, which logs thousands of ticks.
- */
 uint64_t timer_uptime_ms(void)
 {
     return timer_ticks_to_ms(timer_get_ticks(), timer_frequency_hz);

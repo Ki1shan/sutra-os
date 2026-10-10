@@ -120,14 +120,12 @@ def test_codec():
     # decode, or the bridge would refuse frames the OS considers valid.
     check(B.decode(every_type + b"\x00").args == f.args,
           "bytes past body_len are left to the framer, exactly as ai_decode() does")
-    # AI_ARG_MAX is 6 since the registry gained its contract word (schema §3, an
-    # APPENDED argument, so args 0-4 keep their layout and the version stays 1).
-    # A 6-argument TOOLS frame is exactly what the OS now sends, so it must encode;
-    # 7 must not.
-    check(len(B.decode(B.encode(B.KIND_TOOLS, 1, 1, [(B.T_U64, 0)] * 6)).args) == 6,
-          "six arguments encode (AI_ARG_MAX is 6)")
-    rejects(lambda: B.encode(B.KIND_ACTION, 1, 1, [(B.T_U64, 0)] * 7),
-            "seven arguments (AI_ARG_MAX is 6)")
+    # AI_ARG_MAX is 7 since the registry gained its packed policy word (schema §3,
+    # an appended argument, so args 0-5 keep their layout and the version stays 1).
+    check(len(B.decode(B.encode(B.KIND_TOOLS, 1, 1, [(B.T_U64, 0)] * 7)).args) == 7,
+          "seven arguments encode (AI_ARG_MAX is 7)")
+    rejects(lambda: B.encode(B.KIND_ACTION, 1, 1, [(B.T_U64, 0)] * 8),
+            "eight arguments (AI_ARG_MAX is 7)")
     rejects(lambda: B.encode(B.KIND_ACTION, 1, 1, ((B.T_STR, ""),)),
             "a zero-length string argument")
     rejects(lambda: B.encode(B.KIND_ACTION, 1, 1, ((B.T_STR, "a\nb"),)),
@@ -195,7 +193,7 @@ def test_adapter_selection():
           "a configured path that does not exist is named in the reason")
     with tempfile.NamedTemporaryFile(suffix=".bin") as tf:
         a = B.select_adapter({"model": {"path": tf.name}})
-        check("no runtime backend" in a.status().detail,
+        check("requires safetensors" in a.status().detail,
               "a model file that DOES exist still reports no backend in this phase")
     a = B.select_adapter({"model": {"backend": "llamacpp", "path": "/x"}})
     check(isinstance(a, NullAdapter) and "llamacpp" in a.status().detail,
@@ -339,7 +337,7 @@ class FakeOS:
 
     def publish(self, tools):
         self.sock.sendall(B.encode(B.KIND_HELLO, 1, 0,
-                                   ((B.T_STR, "sutra-ai-service ast-v1"),
+                                   ((B.T_STR, "sutra-ai-service ast-v1 challenge=123"),
                                     (B.T_U64, len(tools)))))
         for i, t in enumerate(tools):
             self.sock.sendall(B.encode(B.KIND_TOOLS, 2 + i, t.opcode,
@@ -348,7 +346,8 @@ class FakeOS:
                                         (B.T_U64, t.required_caps),
                                         (B.T_STR, t.summary),
                                         (B.T_STR, t.argspec),
-                                        (B.T_U64, t.contract))))
+                                        (B.T_U64, t.contract),
+                                        (B.T_U64, t.policy))))
 
     def serve(self, frames: int, timeout: float = 5.0):
         """Answer up to `frames` incoming frames, then return. Every ACTION gets a

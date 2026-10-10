@@ -41,6 +41,21 @@ struct process {
     uint64_t thread_count;
     uint64_t cr3; /* physical address of the PML4 */
     uint64_t caps; /* v0.8 capability bitmask (kernel/security/capability.h). The authority this process holds; the syscall dispatcher denies (-EPERM) + audits any syscall whose required capability is not set here. Set to 0 (least privilege) by process_init; granted by kernel_main (INIT -> CAP_ALL) or sys_spawn (policy & parent). */
+    struct process *parent; /* only this process may request child cancellation */
+    volatile uint32_t cancel_requested;
+    int32_t cancel_code;
+    /*
+     * v0.8 desktop: demand-paged BSS window [demand_lo, demand_hi), page-aligned.
+     * elf_load records the pure-BSS tail of a PT_LOAD segment (pages beyond
+     * p_filesz) here instead of eagerly committing a physical frame per page, so a
+     * large .bss (the AI service's ~591MB qwen buffers) loads without OOM and is
+     * backed by RAM only as pages are actually touched — the model loads like any
+     * local process and stays resident boot→shutdown. vmm_service_page_fault
+     * alloc+zero+maps a page on a ring-3 fault landing in this window. Both 0 when
+     * the process declares no demand region (nothing is demand-paged by default).
+     */
+    uint64_t demand_lo;
+    uint64_t demand_hi;
 };
 
 /*

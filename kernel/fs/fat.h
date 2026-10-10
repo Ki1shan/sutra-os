@@ -18,9 +18,9 @@
  * algorithm) but REJECTED at mount with a clear reason — see ADR-0015 for why
  * FAT16 is the chosen variant. Long file names (LFN) are skipped; only short 8.3
  * names are read/written. G-D added reading; G-E (ADR-0016) adds CREATING a file
- * in the root directory: allocate a cluster chain, write the data, keep all FAT
- * copies in sync, and add the directory entry. Overwrite/append/delete and
- * subdirectories remain later work.
+ * in the root directory. Phase 4 adds bounded replacement of an existing regular
+ * file: the new chain is written and linked before the directory entry changes,
+ * and the old chain is released only after the new entry is durable.
  */
 #ifndef BUDDY_FS_FAT_H
 #define BUDDY_FS_FAT_H
@@ -233,8 +233,12 @@ static inline void fat16_put_entry_in_sector(const struct fat_bpb_info *b,
 static inline uint8_t  fat_dirent_attr(const uint8_t *e)      { return e[11]; }
 static inline uint16_t fat_dirent_first_cluster(const uint8_t *e)
 {
-    /* FstClusHI (offset 20) is always 0 on FAT12/16; combine for generality. */
-    return (uint16_t)(fat_rd16(e, 26) | (uint16_t)(fat_rd16(e, 20)));
+    /* FAT16: the cluster number is the 16-bit FstClusLO (offset 26). FstClusHI
+     * (offset 20) is always 0 here; the old code OR-ed it into the low word
+     * WITHOUT the <<16 shift, so a hostile dirent with a nonzero HI word would
+     * corrupt the returned cluster. Return LO only — the one correct value on
+     * a 16-bit volume (callers still screen it through fat_cluster_in_range). */
+    return fat_rd16(e, 26);
 }
 static inline uint32_t fat_dirent_file_size(const uint8_t *e) { return fat_rd32(e, 28); }
 
@@ -253,6 +257,31 @@ static inline int fat_dirent_is_regular_file(const uint8_t *e)
         return 0;  /* volume label or subdirectory (root-only reader) */
     }
     return 1;
+}
+
+/* Is this entry a subdirectory (not the volume label, not an LFN fragment)? */
+static inline int fat_dirent_is_dir(const uint8_t *e)
+{
+    if (e[0] == FAT_DIRENT_END || e[0] == FAT_DIRENT_FREE) {
+        return 0;
+    }
+    uint8_t attr = fat_dirent_attr(e);
+    if ((attr & FAT_ATTR_LFN) == FAT_ATTR_LFN) {
+        return 0;
+    }
+    if (attr & FAT_ATTR_VOLUME_ID) {
+        return 0;
+    }
+    return (attr & FAT_ATTR_DIRECTORY) != 0;
+}
+
+/* Is this slot a LISTABLE entry — a regular file OR a subdirectory (but not a
+ * free/end slot, LFN fragment, or the volume label)? The read-side directory
+ * walk (Phase A subdir support) uses this so folders show up in a listing;
+ * fat_dirent_is_regular_file stays the file-only predicate the write path uses. */
+static inline int fat_dirent_is_visible(const uint8_t *e)
+{
+    return fat_dirent_is_regular_file(e) || fat_dirent_is_dir(e);
 }
 
 /*
@@ -350,6 +379,127 @@ static inline int fat_dirent_name_eq(const uint8_t *e, const uint8_t packed[11])
     return 1;
 }
 
+/* ======================================================================== *
+ *  VFAT long-file-name (LFN) read support.
+ *
+ *  A long name is stored UCS-2 across N 32-byte slots (attr == FAT_ATTR_LFN)
+ *  that PRECEDE the real 8.3 short entry, laid down last-to-first: the slot
+ *  with the 0x40 "last logical" bit (highest sequence) sits physically first,
+ *  the seq-1 slot sits just above the short entry. Each slot carries 13 UTF-16
+ *  units at fixed offsets and a 1-byte checksum (byte 13) of the short-name
+ *  alias, tying the run to its short entry. We reassemble on read; a run whose
+ *  checksum does not match its short entry, or that is partial, degrades to the
+ *  visible 8.3 name (never a crash, never a fabricated name).
+ *
+ *  ponytail: non-ASCII UCS-2 renders lossily to '_' (this OS has no Unicode
+ *  font); the on-disk name is untouched — only the ASCII view is lossy.
+ * ======================================================================== */
+#define FAT_LFN_MAX      255u   /* max long-name chars (VFAT limit)            */
+#define FAT_LFN_PER_SLOT 13u    /* UTF-16 units carried by one LFN slot        */
+#define FAT_LFN_MAX_SLOTS 20u   /* ceil(255/13) = 20 slots for a full name     */
+
+/* Standard LFN checksum of the 11-byte short-name field (rotate-right + add). */
+static inline uint8_t fat_lfn_checksum(const uint8_t name11[11])
+{
+    uint8_t sum = 0;
+    for (int i = 0; i < 11; i++) {
+        sum = (uint8_t)((uint8_t)((sum & 1u) ? 0x80u : 0u) + (uint8_t)(sum >> 1) + name11[i]);
+    }
+    return sum;
+}
+
+/* Is `e` a live (not deleted/end) LFN fragment slot? */
+static inline int fat_dirent_is_lfn(const uint8_t *e)
+{
+    if (e[0] == FAT_DIRENT_END || e[0] == FAT_DIRENT_FREE) {
+        return 0;
+    }
+    return (fat_dirent_attr(e) & FAT_ATTR_LFN) == FAT_ATTR_LFN;
+}
+static inline int fat_lfn_seq(const uint8_t *e)     { return e[0] & 0x3F; }
+static inline int fat_lfn_is_last(const uint8_t *e) { return (e[0] & 0x40) != 0; }
+
+/* Extract the 13 UTF-16 (LE) units an LFN slot carries, at their fixed offsets. */
+static inline void fat_lfn_copy_chars(const uint8_t *e, uint16_t out13[13])
+{
+    static const uint8_t off[13] = { 1,3,5,7,9, 14,16,18,20,22,24, 28,30 };
+    for (int i = 0; i < 13; i++) {
+        out13[i] = (uint16_t)((uint16_t)e[off[i]] | (uint16_t)((uint16_t)e[off[i] + 1] << 8));
+    }
+}
+
+/* Store 13 UTF-16 (LE) units into an LFN slot at their fixed offsets — the inverse
+ * of fat_lfn_copy_chars, used by the write path. Bytes 0 (seq), 11 (attr), 13
+ * (checksum) and 26-27 (cluster, must be 0) are set by the caller. */
+static inline void fat_lfn_put_chars(uint8_t *e, const uint16_t in13[13])
+{
+    static const uint8_t off[13] = { 1,3,5,7,9, 14,16,18,20,22,24, 28,30 };
+    for (int i = 0; i < 13; i++) {
+        e[off[i]]     = (uint8_t)(in13[i] & 0xFFu);
+        e[off[i] + 1] = (uint8_t)((in13[i] >> 8) & 0xFFu);
+    }
+}
+
+/* LFN reassembly accumulator. Fed each entry of a directory in on-disk order;
+ * fat_lfn_finish() resolves the pending run against the short entry it precedes. */
+struct fat_lfn_acc {
+    char    name[FAT_LFN_MAX + 1]; /* ASCII view being reassembled */
+    int     have;                  /* a valid run is in progress   */
+    int     maxseq;                /* logical seq of the 0x40 slot */
+    int     count;                 /* slots merged so far          */
+    uint8_t cksum;                 /* checksum the run declares     */
+};
+
+static inline void fat_lfn_reset(struct fat_lfn_acc *a) { a->have = 0; a->maxseq = 0; a->count = 0; }
+
+/* Merge one LFN slot into the accumulator (call only when fat_dirent_is_lfn). */
+static inline void fat_lfn_feed(struct fat_lfn_acc *a, const uint8_t *e)
+{
+    int seq = fat_lfn_seq(e);
+    if (seq < 1 || seq > (int)FAT_LFN_MAX_SLOTS) { a->have = 0; return; }
+    if (fat_lfn_is_last(e)) {                 /* start of a fresh run */
+        a->have = 1; a->maxseq = seq; a->count = 0; a->cksum = e[13];
+        for (unsigned i = 0; i <= FAT_LFN_MAX; i++) a->name[i] = '\0';
+    }
+    if (!a->have) return;                     /* continuation with no start */
+    if (e[13] != a->cksum) { a->have = 0; return; }
+    unsigned base = (unsigned)(seq - 1) * FAT_LFN_PER_SLOT;
+    if (base + FAT_LFN_PER_SLOT > FAT_LFN_MAX) { a->have = 0; return; }
+    uint16_t ch[13];
+    fat_lfn_copy_chars(e, ch);
+    for (int k = 0; k < 13; k++) {
+        uint16_t u = ch[k];
+        if (u == 0x0000u) { a->name[base + (unsigned)k] = '\0'; break; }
+        if (u == 0xFFFFu) { continue; }       /* padding past the terminator */
+        a->name[base + (unsigned)k] = (u < 0x80u) ? (char)u : '_';  /* ponytail: lossy */
+    }
+    a->count++;
+}
+
+/* Resolve the pending run against the short entry `se` it precedes. If a complete
+ * run's checksum matches, copies the reassembled long name into `out` (capacity
+ * `cap`, always NUL-terminated, truncated if it would overflow) and returns 1;
+ * otherwise writes the 8.3 short name and returns 0. Resets the accumulator. */
+static inline int fat_lfn_finish(struct fat_lfn_acc *a, const uint8_t *se,
+                                 char *out, unsigned cap)
+{
+    int used_long = 0;
+    if (a->have && a->count == a->maxseq && a->name[0] != '\0'
+        && fat_lfn_checksum(se) == a->cksum) {
+        unsigned i = 0;
+        for (; a->name[i] != '\0' && i + 1u < cap; i++) out[i] = a->name[i];
+        out[i] = '\0';
+        used_long = 1;
+    } else if (cap >= 13u) {
+        fat_dirent_format_name(se, out);      /* 8.3 fallback (needs >=13) */
+    } else if (cap > 0u) {
+        out[0] = '\0';
+    }
+    fat_lfn_reset(a);
+    return used_long;
+}
+
+
 /* ---- write-side directory-entry helpers (G-E) ----
  * A fixed, valid timestamp stamped onto created entries. FAT packs the date as
  * ((year-1980) << 9) | (month << 5) | day and the time as
@@ -414,6 +564,12 @@ struct fat_fs {
  * but unsupported FAT type (FAT12/FAT32 — see ADR-0015). */
 int fat_mount(struct fat_fs *fs, struct block_device *bd);
 
+/* Report total and free capacity of a mounted volume, in BYTES. total = data
+ * clusters * cluster size; free = count of FAT16_FREE entries * cluster size
+ * (one FAT walk, sector-cached). Report-only; mutates nothing. Returns 0, or -4
+ * if a FAT sector read failed. */
+int fat_statfs(struct fat_fs *fs, uint64_t *out_total, uint64_t *out_free);
+
 /* Read the whole file named `name83` ("HELLO.TXT", case-insensitive) into `buf`
  * (capacity `cap` bytes), following its FAT16 cluster chain. On success returns
  * 0 and sets *out_size to the byte count copied. Errors: -1 not found; -2 buffer
@@ -442,11 +598,65 @@ int fat_stat(struct fat_fs *fs, const char *name83, uint32_t *out_size,
 int fat_read_file_at(struct fat_fs *fs, const char *name83, uint32_t file_off,
                      void *buf, uint32_t cap, uint32_t *out_read);
 
+/* Cursor-aware variant used by VFS read handles. When the requested offset is
+ * the cached next offset, the FAT chain resumes from the cached cluster
+ * instead of being walked again from the file start. */
+int fat_read_file_at_cached(struct fat_fs *fs, const char *name83,
+                            uint32_t file_off, void *buf, uint32_t cap,
+                            uint32_t *out_read, uint32_t *cache_offset,
+                            uint32_t *cache_cluster, int *cache_valid);
+
 /* Enumerate regular files in the root directory, invoking `cb(ctx, name, size)`
  * for each. Returns the count visited, or -1 on a block read error. */
 int fat_list_root(struct fat_fs *fs,
                   void (*cb)(void *ctx, const char *name, uint32_t size),
                   void *ctx);
+
+/* ---- Phase A: read-side subdirectory traversal --------------------------------
+ * A directory is identified by its first cluster. dir_cluster == 0 means the fixed
+ * FAT16 root-directory region (which is NOT a cluster chain); any other value is a
+ * real subdirectory whose entries live in the cluster chain starting there. These
+ * are read-only walks — they never allocate or mutate. */
+
+/* Look up the 8.3 name `name83` inside directory `dir_cluster`. On a match, copies
+ * the 32-byte entry into `out_ent` (if non-NULL). Returns 1 found, 0 not present,
+ * -3 an out-of-range/cyclic directory chain, -4 a block read error. */
+int fat_dir_find(struct fat_fs *fs, uint32_t dir_cluster, const char *name83,
+                 uint8_t out_ent[32]);
+
+/* Enumerate the LISTABLE entries (regular files and subdirectories) of directory
+ * `dir_cluster`, invoking `cb(ctx, name, size, is_dir)` for each. Returns the count
+ * visited, -3 a bad chain, or -4 a block read error. */
+int fat_dir_list(struct fat_fs *fs, uint32_t dir_cluster,
+                 void (*cb)(void *ctx, const char *name, uint32_t size, int is_dir),
+                 void *ctx);
+
+/*
+ * Resolve `path_rem` (the in-mount remainder, e.g. "DOCS/NOTES/A.TXT" or "" for the
+ * mount root, no leading '/') starting from the root directory. Walks each '/'-
+ * separated component: every component except the last must be a subdirectory.
+ *
+ * If `want_dir` is non-zero, the FINAL component must also be a directory and its
+ * first cluster is returned in *out_cluster (0 for the mount root itself).
+ * If `want_dir` is zero, the final component must be a regular file; *out_cluster
+ * gets its first cluster and *out_size its byte size.
+ *
+ * Returns 0 on success; -1 not found / not an 8.3 component / a non-dir used as a
+ * dir / wrong leaf type; -3 a bad directory chain; -4 a block read error. Pure of
+ * allocation; bounded component depth by FAT_MAX_PATH_DEPTH. */
+#define FAT_MAX_PATH_DEPTH 8u
+int fat_resolve(struct fat_fs *fs, const char *path_rem, int want_dir,
+                uint32_t *out_cluster, uint32_t *out_size);
+
+/* Cursor-aware ranged read of a file identified by its FIRST CLUSTER and SIZE
+ * (not by a root-directory name lookup — this is what lets the VFS read a file
+ * living in a subdirectory). Same semantics/return codes and cache protocol as
+ * fat_read_file_at_cached. */
+int fat_read_chain_at_cached(struct fat_fs *fs, uint32_t first_cluster,
+                             uint32_t size, uint32_t file_off, void *buf,
+                             uint32_t cap, uint32_t *out_read,
+                             uint32_t *cache_offset, uint32_t *cache_cluster,
+                             int *cache_valid);
 
 /* Does a regular file named `name83` exist in the root directory? Returns 1 if
  * present, 0 if absent, -4 on a block read error. (A thin, side-effect-free peek
@@ -455,9 +665,10 @@ int fat_file_exists(struct fat_fs *fs, const char *name83);
 
 /* Largest file the G-E writer will create, in clusters. Bounds the on-stack/
  * static cluster list and keeps the writer lightweight (rule 5); a create beyond
- * this returns -33. At the usual 1-sector clusters that is 64 KiB, ample for the
- * multi-cluster write proof. Larger/growable files are later work. */
-#define FAT_MAX_FILE_CLUSTERS 128u
+ * this returns -33. At the usual 1-sector clusters that is 32 KiB; the lower
+ * bound keeps the on-disk crash journal fully bounded. Larger/growable files
+ * are later work. */
+#define FAT_MAX_FILE_CLUSTERS 64u
 
 /*
  * Create a NEW regular file `name83` in the root directory with `size` bytes from
@@ -475,5 +686,86 @@ int fat_file_exists(struct fat_fs *fs, const char *name83);
  */
 int fat_create_file(struct fat_fs *fs, const char *name83,
                     const void *data, uint32_t size);
+
+/* Replace an existing regular root file with a bounded payload. The replacement
+ * ordering leaves either the old or new file readable across an interruption. */
+int fat_replace_file(struct fat_fs *fs, const char *name83,
+                     const void *data, uint32_t size);
+
+/*
+ * Phase B: create a file / make a directory at an IN-MOUNT PATH (no leading '/',
+ * e.g. "DOCS/NOTES/A.TXT" or "DOCS/NEWDIR"). The parent directory is resolved via
+ * fat_resolve (must already exist); the leaf is created inside it with the same
+ * journalled commit order as the root create — so crash recovery covers a subdir
+ * create/mkdir unchanged (the journal is LBA-based). Return codes match
+ * fat_create_file, plus -1 if the parent path does not resolve to a directory.
+ *
+ * ponytail: no directory GROWTH — creating into a directory whose single cluster
+ * is full returns -32 rather than allocating+linking another dir cluster (that
+ * allocation is not modelled by the crash journal). A freshly-made subdir holds
+ * 14 entries after "." / "..". Growable directories are gated behind a journal
+ * that also models the directory-cluster allocation.
+ */
+int fat_create_file_path(struct fat_fs *fs, const char *path_rem,
+                         const void *data, uint32_t size);
+int fat_mkdir_path(struct fat_fs *fs, const char *path_rem);
+
+/* Phase B (replace): overwrite an existing regular file at an in-mount PATH (may
+ * live in a subdirectory, e.g. "DOCS/README.TXT"). The parent is resolved via
+ * fat_resolve; the leaf is replaced in place with the same journalled ordering as
+ * the root replace (fat_replace_file), which is the parent==0 case of the shared
+ * fat_replace_at. Return codes match fat_replace_file, plus -1 if the parent path
+ * does not resolve to a directory. */
+int fat_replace_file_path(struct fat_fs *fs, const char *path_rem,
+                          const void *data, uint32_t size);
+
+/* Phase 1 (delete/rename): remove or relink at an in-mount PATH.
+ *
+ * fat_unlink_path: permanently remove the file/dir. Frees the data chain, marks
+ * the short + LFN slots 0xE5. A directory must be empty. Journalled (commit =
+ * dir-entry free; recovery finishes the chain free). Phase 4: the chain is freed
+ * by an UNCAPPED walk (fat16_free_chain_walk), so a large file's erase is no
+ * longer bounded by FAT_MAX_FILE_CLUSTERS. Returns 0; -1 parent not a dir;
+ * -2 not found; -4 I/O; -34 no SCRATCH.TAG; -35 directory not empty.
+ *
+ * fat_rename_path: rename/move old_rem -> new_rem with NO data copy (the moved
+ * entry reuses the same cluster chain), so a large file moves in O(1) — this is
+ * what makes move-to-Bin cheap. Journalled MOVE (write dst entry, commit, free
+ * src). Returns 0; -1 parent not a dir / bad name; -2 src not found; -4 I/O;
+ * -30 ENOSPC; -31 dst exists; -32 dst dir full; -34 no SCRATCH.TAG.
+ *
+ * Both refuse a write without the on-medium SCRATCH.TAG marker exactly like the
+ * create/replace paths; the 3 protected system ELFs are guarded one layer up in
+ * the VFS. */
+int fat_unlink_path(struct fat_fs *fs, const char *path_rem);
+int fat_rename_path(struct fat_fs *fs, const char *old_rem, const char *new_rem);
+
+/* Phase 4 (large files): a STREAMING create that writes a file one cluster at a
+ * time, so its size is bounded only by free space — NOT by FAT_MAX_FILE_CLUSTERS
+ * (which still caps the whole-payload fat_create_file/fat_replace_file paths).
+ * This is the write side of "tens-of-MB files": the VFS accumulates one cluster
+ * of bytes, hands it here, and repeats. Single active stream at a time (shares
+ * fat.c's static sector buffers + one static context, matching the VFS single
+ * writer). Journalled STREAM: the dir entry is written LAST (commit); an
+ * interrupted stream rolls back on the next mount (restore the free slot, walk-
+ * free the partial chain), exactly like an interrupted create.
+ *
+ * fat_stream_begin[_path]: reserve the leaf's dir slot (root name, or an in-mount
+ *   path whose parent already exists) and open the journal. The file must NOT
+ *   already exist. Returns 0; -1 bad name / parent not a dir; -4 I/O; -31 exists;
+ *   -32 dir full; -34 no SCRATCH.TAG.
+ * fat_stream_append: append ONE cluster of `len` bytes (len <= bytes-per-cluster;
+ *   len < bpc only on the final chunk). Returns 0; -4 I/O; -30 ENOSPC.
+ * fat_stream_commit: write the LFN + short dir entry with the accumulated size
+ *   (commit point), clear the journal. Returns 0; -3/-4 I/O.
+ * fat_stream_abort: discard an open stream (roll back like recovery). Returns 0/-4.
+ * fat_stream_cluster_bytes: bytes-per-cluster of a mounted volume (the chunk size
+ *   the caller must feed to fat_stream_append). */
+int fat_stream_begin(struct fat_fs *fs, const char *name83);
+int fat_stream_begin_path(struct fat_fs *fs, const char *path_rem);
+int fat_stream_append(struct fat_fs *fs, const void *cluster_data, uint32_t len);
+int fat_stream_commit(struct fat_fs *fs);
+int fat_stream_abort(struct fat_fs *fs);
+uint32_t fat_stream_cluster_bytes(struct fat_fs *fs);
 
 #endif /* BUDDY_FS_FAT_H */

@@ -136,6 +136,19 @@ done:
 /* ---- part 1: pure VFS logic (no image) ---- */
 static void test_pure_logic(void)
 {
+    CHECK(vfs_path_bounded("/") == 1, "root path is bounded");
+    CHECK(vfs_path_bounded("/HELLO.TXT") == 1, "short path is bounded");
+    CHECK(vfs_path_bounded("relative") == 0, "relative path is rejected");
+    CHECK(vfs_path_bounded("/a//b") == 0,
+          "empty interior path components are rejected");
+    CHECK(VFS_MAX_PATH == 512u && VFS_MAX_DEPTH == 8u &&
+          VFS_COMPONENT_MAX == 256u,
+          "hierarchical path limits are explicit and finite");
+    CHECK(vfs_path_bounded("/index.html") == 1, "long extension is bounded");
+    CHECK(vfs_path_bounded("/DOCS/package.json") == 1, "long subdir leaf is bounded");
+    CHECK((VFS_CAP_DIR_TRAVERSE & VFS_CAP_LONG_NAMES) == 0,
+          "hierarchy and long-name capabilities are independent");
+
     /* flag validation */
     CHECK(vfs_flags_ok(VFS_O_RDONLY) == 1, "RDONLY is a valid flag combo");
     CHECK(vfs_flags_ok(VFS_O_WRONLY | VFS_O_CREAT) == 1, "WRONLY|CREAT is valid");

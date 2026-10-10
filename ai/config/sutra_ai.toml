@@ -1,16 +1,18 @@
 # ai/config/sutra_ai.toml — SUTRA AI host-bridge configuration.
 #
-# Phase 7 ships with NO model. `model.path` is empty on purpose: the bridge then
-# selects `NullAdapter`, and every request fails with a real MODEL_UNAVAILABLE that
-# travels the same wire path a real backend's answer will use. Phase 9 sets a path
-# and adds the backend that can load it; nothing else in this file changes.
+# The checked-in model package is validated by `make test`, but no bootable-OS
+# inference backend is activated by default. `model.path` is empty on purpose:
+# the bridge then selects `NullAdapter`, and every request fails with a real
+# MODEL_UNAVAILABLE that travels the same wire path a real backend's answer will
+# use. Setting backend = "host" opts into the host-local reference backend. This
+# is not guest-native inference.
 #
-# Filling `model.path` in now does NOT enable inference — no runtime backend is
-# built in this phase, and the bridge says exactly that rather than pretending.
+# Filling `model.path` in now does NOT enable inference. The bridge says exactly
+# that rather than pretending a validated package is an executable runtime.
 
 [model]
 path    = ""        # absolute path to model weights; empty = no model configured
-backend = "auto"    # "auto" resolves to the only backend that exists here: null
+backend = "auto"    # auto + existing path selects host-local; empty path selects null
 
 [bridge]
 host = "127.0.0.1"
@@ -32,4 +34,6 @@ context_tools = ["workspace.list", "system.context"]
 [limits]
 deadline_s        = 30.0   # per inference call, honoured by the adapter
 max_output_tokens = 512
+max_context_tokens = 8
+max_new_tokens    = 1
 max_turns         = 4      # OBSERVE -> REASON -> ACT -> OBSERVE AGAIN cycles

@@ -11,6 +11,8 @@
 #define SYS_GET_FB_INFO 5
 #define SYS_READ_EVENT  6
 #define SYS_YIELD       16
+#define SYS_HOST_CURSOR 51
+#define SYS_DISPLAY_POLL 52
 #define SYS_EXIT        60
 
 struct fb_info {
@@ -51,4 +53,19 @@ static inline int sys_read_event(struct gui_event *ev) {
     uint64_t ret;
     asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_READ_EVENT), "D"(ev) : "memory");
     return ret;
+}
+
+/* 1 if the host composites the hardware cursor (suppress our software one). */
+static inline int sys_host_cursor(void) {
+    uint64_t ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_HOST_CURSOR) : "memory");
+    return (int)ret;
+}
+
+/* Poll host-controlled display geometry. Returns 1 after a resize, 0 when
+ * unchanged/unavailable, or a negative kernel error. */
+static inline int sys_display_poll(void) {
+    int64_t ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_DISPLAY_POLL) : "memory");
+    return (int)ret;
 }

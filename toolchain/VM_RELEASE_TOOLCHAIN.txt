@@ -1,0 +1,10 @@
+# SUTRA VM release toolchain lock (see manifest.json for the machine-readable
+# contract). This file documents the required environment; it does not assert
+# that these tools are installed on the current host.
+compiler=gcc (Debian 15.3.0-2) 15.3.0
+assembler=NASM version 3.01
+emulator=QEMU emulator version 11.0.3 (Debian 1:11.0.3+ds-2)
+image_tools=mtools 4.0.49
+python=Python 3.14.6
+preferred_target=x86_64-elf-gcc (manifest-matching cross profile)
+development_target=host-gcc (explicit fallback only; never valid for release)

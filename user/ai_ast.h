@@ -23,9 +23,10 @@
 #define AI_FRAME_MAX     4096u                       /* never spans a page      */
 #define AI_HDR_SIZE      20u
 #define AI_BODY_MAX      (AI_FRAME_MAX - AI_HDR_SIZE)
-#define AI_ARG_MAX       6u                          /* widened for the tools   */
+#define AI_ARG_MAX       7u                          /* tool policy metadata     */
 #define AI_STR_MAX       255u
-#define AI_PATH_MAX      13u                         /* "/" + 8 + "." + 3       */
+#define AI_PATH_MAX      255u                        /* == AI_STR_MAX arg buffer; fits kernel 512 staging. ponytail: a 255-char name in root works; a 255-char leaf deep in subdirs exceeds this whole-path cap and is UI/kernel-only */
+#define AI_PATH_DEPTH    8u                           /* mirrors kernel FAT_MAX_PATH_DEPTH */
 
 /* Frame kinds (ai/schema/sutra_ast_v1.md §2). No lenient/reserved values. */
 #define AI_KIND_HELLO    1u
@@ -35,6 +36,7 @@
 #define AI_KIND_RESULT   5u
 #define AI_KIND_ERROR    6u
 #define AI_KIND_CANCEL   7u
+#define AI_KIND_APPROVAL 8u
 
 /* Argument types (§3). */
 #define AI_T_STR         1u
@@ -81,6 +83,11 @@ typedef struct {
 /* CRC-32, IEEE 802.3 reflected (poly 0xEDB88320) — byte-identical to Python's
  * zlib.crc32(), which is what the host bridge uses. */
 uint32_t ai_crc32(const uint8_t *p, uint32_t n);
+
+/* HMAC-SHA-256 for authenticated operator approvals. */
+void ai_hmac_sha256(const uint8_t *key, uint32_t key_len,
+                    const uint8_t *msg, uint32_t msg_len,
+                    uint8_t out[32]);
 
 /* 1 if `s` (len bytes, no NUL required) is a legal SUTRA path per §4. Stricter
  * than the kernel's fat_pack_83() on purpose: a strict subset, never a superset. */

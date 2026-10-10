@@ -1,0 +1,85 @@
+{
+  "description": "Golden IDs produced by Hugging Face tokenizers for the checked-in tokenizer.json.",
+  "generator": "tokenizers.Tokenizer.from_file(tokenizer.json)",
+  "cases": [
+    {
+      "name": "ascii",
+      "text": "Hello, world!",
+      "tokens": [
+        9707,
+        11,
+        1879,
+        0
+      ],
+      "decoded": "Hello, world!"
+    },
+    {
+      "name": "utf8",
+      "text": "café — 日本語 😀",
+      "tokens": [
+        924,
+        58858,
+        1959,
+        75402,
+        21894,
+        102819,
+        90316
+      ],
+      "decoded": "café — 日本語 😀"
+    },
+    {
+      "name": "whitespace",
+      "text": "\t leading\ntrailing  ",
+      "tokens": [
+        197,
+        6388,
+        198,
+        376,
+        14277,
+        256
+      ],
+      "decoded": "\t leading\ntrailing  "
+    },
+    {
+      "name": "special",
+      "text": "<|im_start|>user\nHi<|im_end|>",
+      "tokens": [
+        151644,
+        872,
+        198,
+        13048,
+        151645
+      ],
+      "decoded": "<|im_start|>user\nHi<|im_end|>"
+    },
+    {
+      "name": "chat_template",
+      "text": "<|im_start|>system\nYou are concise.<|im_end|>\n<|im_start|>user\nHello, 世界!<|im_end|>\n<|im_start|>assistant\n",
+      "tokens": [
+        151644,
+        8948,
+        198,
+        2610,
+        525,
+        63594,
+        13,
+        151645,
+        198,
+        151644,
+        872,
+        198,
+        9707,
+        11,
+        220,
+        99489,
+        0,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "decoded": "<|im_start|>system\nYou are concise.<|im_end|>\n<|im_start|>user\nHello, 世界!<|im_end|>\n<|im_start|>assistant\n"
+    }
+  ]
+}

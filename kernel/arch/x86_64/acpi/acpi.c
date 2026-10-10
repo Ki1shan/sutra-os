@@ -1,5 +1,6 @@
 #include "acpi.h"
 #include "../mm/vmm.h"
+#include "../cpu/io.h"
 #include "../../../drivers/serial.h"
 #include <stddef.h>
 extern void serial_write(const char *);
@@ -166,4 +167,45 @@ void acpi_init(void *rsdp_address) {
     }
     
     parse_madt();
+}
+
+struct fadt {
+    struct acpi_sdt_header header;
+    uint32_t firmware_ctrl;
+    uint32_t dsdt;
+    uint8_t reserved;
+    uint8_t preferred_power_management;
+    uint16_t sci_interrupt;
+    uint32_t smi_command_port;
+    uint8_t acpi_enable;
+    uint8_t acpi_disable;
+    uint8_t s4_bios_req;
+    uint8_t pstate_control;
+    uint32_t pm1a_event_block;
+    uint32_t pm1b_event_block;
+    uint32_t pm1a_control_block;
+    uint32_t pm1b_control_block;
+    /* other fields omitted for brevity */
+} __attribute__((packed));
+
+void acpi_shutdown(void) {
+    struct fadt *fadt = (struct fadt *)acpi_find_table("FACP");
+    if (!fadt) {
+        serial_write("[acpi] No FADT found, cannot shutdown.\n");
+        return;
+    }
+    
+    // Send ACPI ENABLE
+    if (fadt->smi_command_port && fadt->acpi_enable) {
+        outb(fadt->smi_command_port, fadt->acpi_enable);
+        for (volatile int i=0; i<100000; i++) {} // brief delay
+    }
+    
+    // S5 sleep type for VirtualBox / QEMU
+    // Usually bit 10-12 contains the SLP_TYPa. In VirtualBox/QEMU, outw(pm1a_control_block, 0x2000 | (5<<10)) works
+    if (fadt->pm1a_control_block) {
+        outw(fadt->pm1a_control_block, (1<<13) | (5<<10));
+        // Also try 0<<10 just in case
+        outw(fadt->pm1a_control_block, (1<<13) | (0<<10));
+    }
 }

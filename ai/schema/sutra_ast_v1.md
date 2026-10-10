@@ -35,9 +35,14 @@ All integers little-endian, unaligned-safe (decoded byte-wise).
 | 5 | `tool_result` | OS → host | real result of executing it |
 | 6 | `error` | either | typed error code + reason |
 | 7 | `cancel` | either | abort the in-flight request |
+| 8 | `approval` | host → OS | authenticate one confirmation-required action |
 
 Any other value is rejected (`AI_REJ_KIND`). There are no reserved-for-future
 kinds that decode leniently.
+
+The `session_hello` banner includes a decimal `challenge=<u64>` value. The
+challenge is per service session and is part of the approval MAC input; it is
+not an action authorization by itself.
 
 ## 3. Body: argument encoding
 
@@ -47,7 +52,7 @@ special-cased parser. A body is never shorter than 4 bytes.
 ```
  off  size  field
    0     2  opcode     tool opcode (kind 4), else message-specific code
-   2     2  n_args     0 <= n_args <= AI_ARG_MAX (5)
+   2     2  n_args     0 <= n_args <= AI_ARG_MAX (7)
    4   ...  args, packed back-to-back
 ```
 
@@ -74,10 +79,11 @@ accounted for: leftover bytes after `n_args` arguments are a rejection
 (`AI_REJ_TRAILING`).
 
 `AI_ARG_MAX` was 4 while the registry was published as
-`name, implemented, required_caps, summary`; it is 6 so that a `tools` frame can
+`name, implemented, required_caps, summary`; it is 7 so that a `tools` frame can
 also publish the tool's **input schema** (`ai_argspec()`), which the model needs in
 order to emit an action the validator will accept, and its **output/failure/
-verification contract** (`ai_contract_word()` — see §3.1). This is a widening of an
+verification contract** (`ai_contract_word()` — see §3.1), and its packed
+mutation/resource policy (`ai_policy_word()` — see §3.2). This is a widening of an
 unreleased schema: every frame that was valid at 4 decodes byte-identically and
 means the same thing, no field moved, and no previously-rejected frame silently
 becomes an action — so `AI_SCHEMA_VER` stays 1. A change that altered the meaning
@@ -95,12 +101,66 @@ a schema decision and this is not worth one:
 | 0–15 | `verify_op` | opcode of the tool that independently confirms this one's effect; `0` = nothing to verify (the tool is itself an observation) |
 | 16–23 | `out_shape` | `0` none, `1` free-form printable text, `2` leading `key=value` |
 | 24–55 | `err_mask` | bit *n* set = this tool can really return `AI_E_*` code *n*; `AI_E_OK` (bit 0) is never set |
+| 56–59 | `risk_class` | `0` read-only, `1` reversible workspace, `2` irreversible workspace, `3` system mutation, `4` network operation, `5` security-policy change |
+| 60 | `requires_confirmation` | `1` means the host must obtain explicit operator approval before sending an action; `0` means no confirmation is required |
 
 `err_mask` and `out_shape` are declarations the OS **enforces against itself**:
 `user/ai_service.c` compares every real handler result with them and counts a
 mismatch as a contract violation, which fails the session. A tool cannot quietly
 return an error it never declared, and the model is never told a result shape the
 OS does not produce.
+
+### 3.2 The tool policy word (`tools` frame, argument 6)
+
+A second `u64` carries bounded resource metadata. It is separate from the result
+contract so policy values cannot consume failure-code bits.
+
+| bits | field | meaning |
+|---|---|---|
+| 0–7 | `risk_class` | duplicated for simple host-side policy inspection; it must match §3.1 |
+| 8 | `requires_confirmation` | duplicated confirmation bit; it must match §3.1 |
+| 16–31 | `max_bytes` | maximum input or mutation payload in bytes; `0` means no byte ceiling is declared |
+| 32–47 | `timeout_ms` | maximum host-side wait for the action result; `0` means the tool supplies no additional deadline |
+
+The host bridge rejects a policy word that is malformed or inconsistent with the
+contract word. These values are ceilings, not permission: the guest handler and
+kernel remain authoritative and enforce their own bounds. A timeout limits the
+bridge wait; it does not claim that a blocking guest process can already be
+cancelled safely.
+
+### 3.3 Authenticated operator approval (`approval` frame)
+
+Before sending an action whose policy requires confirmation, the host bridge
+sends a kind-8 frame and then the exact action frame. The approval body is:
+
+| argument | type | meaning |
+|---|---|---|
+| 0 | `u64` | sequence number of the action being approved |
+| 1 | `u64` | opcode of the action being approved |
+| 2 | `str` | 64 lowercase hexadecimal characters containing HMAC-SHA-256 |
+
+The approval MAC is:
+
+```text
+HMAC-SHA-256(provisioned approval key,
+             little_endian(session_challenge) || exact_action_frame_bytes)
+```
+
+The guest binds the approval to the exact sequence, opcode, and encoded
+arguments. It consumes a valid approval once and rejects replayed sequence
+numbers, wrong keys, changed arguments, malformed tokens, and mismatched
+sequence/opcode values. Authentication failures use the typed error-frame
+policy refusal (`AI_REJ_NOCAPS`) and are audited separately from capability
+denials.
+
+The approval key is provisioned externally as exactly 32 random bytes. The
+image author copies it to the root-directory file `AI_KEY.BIN` only when
+`SUTRA_APPROVAL_KEY_FILE` (or the explicit CI-only
+`SUTRA_APPROVAL_KEY_HEX`) is supplied. The host bridge reads the same file
+through `SUTRA_APPROVAL_KEY_FILE`; with no key configured both sides fail
+closed. `AI_KEY.BIN` must not be committed or shipped as a reusable fixture.
+The session challenge is protocol replay protection, not hardware-backed
+entropy.
 
 
 ## 4. `path` semantics
@@ -160,4 +220,3 @@ that authorizes anything.
 - Adding a tool does not bump the schema version — the registry is discovered at
   runtime (`kind=2`), so the wire format is unchanged.
 - The decoder never allocates and never trusts a length before bounds-checking it.
-

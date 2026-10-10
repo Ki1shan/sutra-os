@@ -105,6 +105,21 @@ int main(void)
         static const uint8_t v[5] = { 0, 1, 2, 3, 255 };
         CHECK(ai_crc32(v, 5) == 0x7B35F858u, "crc32 binary vector matches zlib");
     }
+    {
+        static const uint8_t want[32] = {
+            0xf7, 0xbc, 0x83, 0xf4, 0x30, 0x53, 0x84, 0x24,
+            0xb1, 0x32, 0x98, 0xe6, 0xaa, 0x6f, 0xb1, 0x43,
+            0xef, 0x4d, 0x59, 0xa1, 0x49, 0x46, 0x17, 0x59,
+            0x97, 0x47, 0x9d, 0xbc, 0x2d, 0x1a, 0x3c, 0xd8
+        };
+        uint8_t got[32];
+        ai_hmac_sha256((const uint8_t *)"key", 3u,
+                       (const uint8_t *)"The quick brown fox jumps over the lazy dog",
+                       43u, got);
+        int same = 1;
+        for (uint32_t i = 0u; i < 32u; i++) { if (got[i] != want[i]) { same = 0; } }
+        CHECK(same, "hmac-sha256 known vector");
+    }
 
     /* -------- 2. path semantics (spec §4) -------------------------------- */
     CHECK(path_ok("/A"),             "path: shortest legal name");
@@ -114,17 +129,38 @@ int main(void)
     CHECK(path_ok("/12345678.ELF"),  "path: full 8.3 width");
     CHECK(!path_ok("/"),             "path: bare root names no file");
     CHECK(!path_ok("A.TXT"),         "path: relative rejected");
-    CHECK(!path_ok("/SUB/F.TXT"),    "path: subdirectory rejected (root-only FS)");
+    CHECK(path_ok("/SUB/F.TXT"),     "path: subdirectory accepted (multi-component)");
+    CHECK(path_ok("/WORK/HELLO.TXT"), "path: nested 8.3 components accepted");
+    CHECK(path_ok("/A/B/C.TXT"),     "path: three components accepted");
+    CHECK(path_ok("/SRC/MAIN.C"),    "path: source-tree style path accepted");
     CHECK(!path_ok("/../F.TXT"),     "path: traversal rejected");
     CHECK(!path_ok("/.."),           "path: dot-dot rejected");
-    CHECK(!path_ok("/123456789.TXT"),"path: base > 8 rejected");
-    CHECK(!path_ok("/F.TOOLONG"),    "path: ext > 3 rejected");
-    CHECK(!path_ok("/F."),           "path: trailing dot rejected");
-    CHECK(!path_ok("/.TXT"),         "path: empty base rejected");
+    CHECK(!path_ok("/SUB/../F.TXT"), "path: mid-path traversal rejected");
+    CHECK(!path_ok("/SUB/"),         "path: trailing slash rejected");
+    CHECK(!path_ok("/A//B"),         "path: empty component rejected");
+    CHECK(!path_ok("/A/A/A/A/A/A/A/A/A"), "path: depth > 8 rejected");
+    /* VFAT long names: long basenames, any extension, dotfiles and multi-dot
+     * names are now ACCEPTED (the dev-OS requirement). Traversal, wildcards,
+     * spaces, control bytes, empty components and over-cap stay rejected. */
+    CHECK(path_ok("/123456789.TXT"), "path: base > 8 accepted (long name)");
+    CHECK(path_ok("/index.html"),    "path: 4-char extension accepted");
+    CHECK(path_ok("/Main.java"),     "path: mixed-case long name accepted");
+    CHECK(path_ok("/package.json"),  "path: long base + long ext accepted");
+    CHECK(path_ok("/.gitignore"),    "path: dotfile accepted");
+    CHECK(path_ok("/my.test.js"),    "path: multi-dot name accepted");
+    CHECK(path_ok("/A.B.C"),         "path: second dot accepted (multi-dot)");
+    CHECK(path_ok("/SRC/render_pipeline.cpp"), "path: long leaf in subdir accepted");
+    CHECK(!path_ok("/..."),          "path: all-dots component rejected");
+    CHECK(!path_ok("/../F.TXT"),     "path: leading dot-dot rejected");
     CHECK(!path_ok("/A B.TXT"),      "path: space rejected");
     CHECK(!path_ok("/A*.TXT"),       "path: wildcard rejected");
-    CHECK(!path_ok("/A.B.C"),        "path: second dot rejected");
-    CHECK(!path_ok("/12345678.ELFX"),"path: over AI_PATH_MAX rejected");
+    {
+        char over[300];             /* one component past the 255-char cap */
+        over[0] = '/';
+        for (int k = 1; k < 258; k++) over[k] = 'A';
+        over[258] = '\0';
+        CHECK(!path_ok(over), "path: component/path over 255 chars rejected");
+    }
     {
         const char ctl[] = { '/', 'A', 0x01, 0 };
         CHECK(!path_ok(ctl), "path: control byte rejected");
@@ -156,6 +192,53 @@ int main(void)
         CHECK(a.args[2].u == 0xDEADBEEFCAFEBABEull, "round trip: u64 exact");
         CHECK(a.args[3].i == -12345,                "round trip: i64 sign preserved");
     }
+
+    /* -------- 3b. OS change #1 Phase 1b: interactive APPROVAL wire + verdict ----
+     * INIT holds no /AI_KEY.BIN, so it approves a model-proposed mutation by
+     * sending an APPROVAL carrying [u64 seq, u64 opcode] and NO HMAC. This pins
+     * the exact wire the service's approval_interactive_ok() reads: a 2-arg
+     * APPROVAL round-trips, is distinguishable from the 3-arg HMAC form, and the
+     * verdict is bound to the proposal's seq+opcode and single-use. */
+    {
+        /* Mirror of ai_service.c:approval_interactive_ok's contract — a drift is
+         * a review item; this fails if the WIRE the verdict reads ever changes. */
+        #define INTERACTIVE_OK(a, seq, op, consumed) \
+            ((a).n_args == 2u && (a).args[0].type == AI_T_U64 && (a).args[1].type == AI_T_U64 && \
+             (uint32_t)(a).args[0].u == (seq) && (uint16_t)(a).args[1].u == (op) && (consumed) != (seq))
+
+        ai_arg_t ap[2];
+        ap[0].type = AI_T_U64; ap[0].len = 8; ap[0].u = 0x80000005u;  /* a proposal seq */
+        ap[1].type = AI_T_U64; ap[1].len = 8; ap[1].u = 2u;           /* opcode fs.write */
+        uint32_t n = ai_encode(AI_KIND_APPROVAL, 0x80000005u, 2u, ap, 2, fr, sizeof(fr));
+        CHECK(n > 0u, "interactive approval: 2-arg frame encodes");
+
+        ai_ast_t a;
+        CHECK(ai_decode(fr, n, &a) == AI_REJ_OK, "interactive approval: decodes");
+        CHECK(a.kind == AI_KIND_APPROVAL,  "interactive approval: kind=APPROVAL");
+        CHECK(a.n_args == 2u,              "interactive approval: two args, no HMAC (vs HMAC's three)");
+        CHECK(INTERACTIVE_OK(a, 0x80000005u, 2u, 0u),
+              "interactive approval: accepted when seq+opcode match and unconsumed");
+        CHECK(!INTERACTIVE_OK(a, 0x80000006u, 2u, 0u),
+              "interactive approval: refused on seq mismatch (not THIS proposal)");
+        CHECK(!INTERACTIVE_OK(a, 0x80000005u, 3u, 0u),
+              "interactive approval: refused on opcode mismatch (seq bound to its action)");
+        CHECK(!INTERACTIVE_OK(a, 0x80000005u, 2u, 0x80000005u),
+              "interactive approval: refused on replay (seq already consumed)");
+
+        /* The HMAC form (3 args) must NOT satisfy the interactive predicate — the
+         * two sources are told apart by arg count, never confused. */
+        ai_arg_t h3[3];
+        h3[0].type = AI_T_U64; h3[0].len = 8; h3[0].u = 0x80000005u;
+        h3[1].type = AI_T_U64; h3[1].len = 8; h3[1].u = 2u;
+        ai_arg_set_str(&h3[2], AI_T_STR,
+                       "0011223344556677889900112233445566778899001122334455667788990011");
+        uint32_t n3 = ai_encode(AI_KIND_APPROVAL, 0x80000005u, 2u, h3, 3, fr, sizeof(fr));
+        CHECK(n3 > 0u && ai_decode(fr, n3, &a) == AI_REJ_OK,
+              "hmac approval: 3-arg frame round-trips");
+        CHECK(a.n_args == 3u && !INTERACTIVE_OK(a, 0x80000005u, 2u, 0u),
+              "hmac approval: 3-arg form is never taken as an interactive (no-HMAC) approval");
+        #undef INTERACTIVE_OK
+    }
     {
         ai_arg_t b;
         b.type = AI_T_BOOL; b.len = 1; b.u = 1; b.s[0] = 0; b.i = 0;
@@ -170,6 +253,20 @@ int main(void)
         CHECK(n == AI_HDR_SIZE + 4u, "encode: zero-arg frame is header + 4-byte body");
         CHECK(ai_decode(fr, n, &a) == AI_REJ_OK && a.n_args == 0u,
               "decode: zero-arg cancel accepted");
+    }
+    {   /* STR carries real text: tab + newline must round-trip so multi-line
+         * source is representable. PATH stays strict (tested in §2/§4). */
+        ai_arg_t args[2];
+        ai_arg_set_str(&args[0], AI_T_PATH, "/SRC/MAIN.C");
+        ai_arg_set_str(&args[1], AI_T_STR,  "line1\n\tline2\n");
+        uint32_t n = ai_encode(AI_KIND_ACTION, 5u, 3u, args, 2, fr, sizeof(fr));
+        ai_ast_t a;
+        CHECK(n > 0, "encode: STR with \\n and \\t accepted (not self-owned)");
+        CHECK(n > 0 && ai_decode(fr, n, &a) == AI_REJ_OK,
+              "decode: STR with \\n and \\t accepted");
+        CHECK(n > 0 && a.args[1].len == 13u && a.args[1].s[5] == '\n' &&
+              a.args[1].s[6] == '\t' && a.args[1].s[12] == '\n',
+              "round trip: STR tab/newline preserved verbatim");
     }
 
     /* -------- 4. every rejection class, with the right reason ------------- */
@@ -192,7 +289,7 @@ int main(void)
 
     build_ok(); set16(fr + 6, 0u);
     CHECK_REJ(fr, frlen, AI_REJ_KIND, "kind 0");
-    build_ok(); set16(fr + 6, 8u);
+    build_ok(); set16(fr + 6, 9u);
     CHECK_REJ(fr, frlen, AI_REJ_KIND, "kind above the last defined");
 
     build_ok(); set32(fr + 12, AI_BODY_MAX + 1u); refresh_crc(fr);
@@ -221,11 +318,20 @@ int main(void)
     CHECK_REJ(fr, frlen, AI_REJ_NONASCII, "control byte inside a text argument");
     build_ok(); fr[AI_HDR_SIZE + 8u] = 0x7Fu; refresh_crc(fr);
     CHECK_REJ(fr, frlen, AI_REJ_NONASCII, "DEL byte inside a text argument");
+    /* PATH stays strict even for the whitespace STR now tolerates: a newline
+     * in a path is still a rejection, not a legal grammar element. */
+    build_ok(); fr[AI_HDR_SIZE + 8u] = 0x0Au; refresh_crc(fr);
+    CHECK_REJ(fr, frlen, AI_REJ_NONASCII, "newline inside a PATH argument still rejected");
+    /* The STR arg ("hi") payload starts at body offset 23: 4 body hdr + 4 arg0
+     * hdr + 11 path + 4 arg1 hdr. Tab/newline pass; other control bytes don't. */
+    build_ok(); fr[AI_HDR_SIZE + 23u] = 0x01u; refresh_crc(fr);
+    CHECK_REJ(fr, frlen, AI_REJ_NONASCII, "non-whitespace control byte in a STR still rejected");
 
-    /* Valid ASCII, illegal path: "/AI_OUT.TXT" -> "/AI/OUT.TXT". Only the
-     * semantic layer can catch this, which is the point of having one. */
-    build_ok(); fr[AI_HDR_SIZE + 11u] = '/'; refresh_crc(fr);
-    CHECK_REJ(fr, frlen, AI_REJ_PATH, "printable-ASCII path with a subdirectory separator");
+    /* Valid ASCII, illegal path: "/AI_OUT.TXT" -> "/AI*OUT.TXT" (wildcard). The
+     * subdir separator is now legal grammar, so the case that only the semantic
+     * layer can catch is a metacharacter, not a '/'. */
+    build_ok(); fr[AI_HDR_SIZE + 11u] = '*'; refresh_crc(fr);
+    CHECK_REJ(fr, frlen, AI_REJ_PATH, "printable-ASCII path with a wildcard metacharacter");
 
     build_ok(); fr[frlen] = 0u; set32(fr + 12, get32(fr + 12) + 1u); refresh_crc(fr);
     CHECK_REJ(fr, frlen + 1u, AI_REJ_TRAILING, "unconsumed byte after the last argument");
@@ -258,9 +364,9 @@ int main(void)
         CHECK(ai_encode(AI_KIND_ACTION, 1u, 1u, 0, 1, fr, sizeof(fr)) == 0,
               "encode refuses n_args > 0 with a NULL argument array");
 
-        ai_arg_set_str(&a, AI_T_PATH, "/SUB/F.TXT");
+        ai_arg_set_str(&a, AI_T_PATH, "/A*.TXT");
         CHECK(ai_encode(AI_KIND_ACTION, 1u, 1u, &a, 1, fr, sizeof(fr)) == 0,
-              "encode refuses an illegal path argument");
+              "encode refuses an illegal path argument (wildcard)");
         ai_arg_set_str(&a, AI_T_STR, "x");
         a.s[0] = 0x07; /* BEL */
         CHECK(ai_encode(AI_KIND_ACTION, 1u, 1u, &a, 1, fr, sizeof(fr)) == 0,
@@ -283,4 +389,3 @@ int main(void)
     }
     return 1;
 }
-

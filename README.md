@@ -1,21 +1,38 @@
 # SUTRA OS
 
-A native, AI-powered operating system built from scratch.
+SUTRA OS is a native x86_64 operating-system project with a kernel,
+userspace, capability security, filesystem support, and an OS-side AI
+bridge.
 
-## Project Structure
-- \kernel/\: Core operating system kernel (VMM, PMM, Scheduling, SMP, IPC, Networking).
-- \user/\: User-space applications and libraries (Graphical compositor, AI Observation Layer).
-- \	ests/\: Host and QEMU integration testing harnesses.
-- \oot/\: Bootloader and EFI configurations.
-- \i/\: AI components and future embeddings.
+## Project structure
 
-## Building and Running
-To build the OS and boot it in QEMU, run:
-\\ash
-make all iso run
-\
-## Testing
-To run the kernel regression tests:
-\\ash
+- `kernel/` - kernel memory management, scheduling, SMP, IPC, devices, and networking.
+- `user/` - freestanding userspace programs and AI services.
+- `ai/` - host-side AI protocol, runtime boundary, configuration, and model assets.
+- `boot/` - Limine bootloader configuration and vendored boot files.
+- `tests/` - host regression tests and QEMU integration tests.
+- `docs/` - architecture, development, and release documentation.
+
+## Build and test
+
+Build the kernel and userspace:
+
+```sh
+make all
+```
+
+Generate the bootable ISO:
+
+```sh
+make iso
+```
+
+Run the host regression suite:
+
+```sh
 make test
-\EOF
+```
+
+The current release baseline is documented in
+`docs/release/v0.8-virtualization-preview.md`. It is intended for virtual
+machines only; no bare-metal installation is required.

@@ -22,7 +22,9 @@
  */
 
 #include "rtl8139.h"
+#include "pcnet.h"
 #include "pci.h"
+#include "serial.h"
 #include "../arch/x86_64/cpu/io.h"
 #include "../mm/pmm.h"
 
@@ -32,6 +34,7 @@
 
 static struct pci_device g_dev;
 static int      g_present   = 0;
+static int      g_backend   = 0; /* 1=RTL8139, 2=PCnet */
 static uint16_t g_iobase    = 0;
 static uint8_t *g_rx        = 0;   /* HHDM virt of the RX ring base   */
 static uint16_t g_rx_offset = 0;   /* ring read pointer, 0..ring-1    */
@@ -65,13 +68,21 @@ static inline uint32_t rtl_in32 (uint8_t reg)             { return inl((uint16_t
 
 int rtl8139_init(void)
 {
+    g_present = 0;
+    g_backend = 0;
     g_present   = 0;
     g_rx_offset = 0;
     g_tx_cur    = 0;
 
     if (!pci_find_device(RTL8139_VENDOR, RTL8139_DEVICE, &g_dev)) {
-        return -1;   /* no RTL8139 present — caller SKIPs networking */
+        int pc_rc = pcnet_init();
+        if (pc_rc == 0) {
+            g_backend = 2;
+            g_present = 1;
+        }
+        return pc_rc; /* PCnet is the VirtualBox-compatible backend */
     }
+    serial_write("[net] PCI discovered 10EC:8139 RTL8139\n");
     pci_enable_bus_master_io(&g_dev);
 
     /* BAR0 is the RTL8139's I/O register bank. */
@@ -128,16 +139,21 @@ int rtl8139_init(void)
     rtl_out8(RTL_CMD, (uint8_t)(RTL_CMD_RE | RTL_CMD_TE));
 
     g_present = 1;
+    g_backend = 1;
     return 0;
 }
 
 int rtl8139_present(void)
 {
+    if (g_backend == 2) return pcnet_present();
     return g_present;
 }
 
+int rtl8139_is_pcnet(void) { return g_backend == 2; }
+
 void rtl8139_get_mac(uint8_t out[6])
 {
+    if (g_backend == 2) { pcnet_get_mac(out); return; }
     for (uint8_t i = 0; i < 6; i++) {
         out[i] = rtl_in8((uint8_t)(RTL_IDR0 + i));
     }
@@ -145,6 +161,7 @@ void rtl8139_get_mac(uint8_t out[6])
 
 int rtl8139_transmit(const void *frame, uint16_t len)
 {
+    if (g_backend == 2) return pcnet_transmit(frame, len);
     if (!g_present) {
         return -1;
     }
@@ -184,6 +201,7 @@ int rtl8139_transmit(const void *frame, uint16_t len)
 
 int rtl8139_poll_receive(uint8_t *buf, uint16_t cap, uint16_t *out_len)
 {
+    if (g_backend == 2) return pcnet_poll_receive(buf, cap, out_len);
     if (!g_present) {
         return -1;
     }
@@ -214,7 +232,11 @@ int rtl8139_poll_receive(uint8_t *buf, uint16_t cap, uint16_t *out_len)
             n = cap;
         }
         rtl_copy(buf, hdr + 4, n);   /* WRAP+slack guarantees a linear copy */
-        *out_len = frame_len;
+        /* Report what was actually COPIED, not the on-wire frame_len: when
+         * frame_len > cap we clamp the copy to n, and telling the caller
+         * frame_len would make it parse up to ~82 bytes past its buffer
+         * (OOB read into adjacent kernel BSS). PCnet already does this. */
+        *out_len = n;
     } else {
         rc = -1;   /* hardware flagged a bad packet; still advance to skip it */
     }

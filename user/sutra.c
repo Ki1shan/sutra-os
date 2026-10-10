@@ -31,6 +31,14 @@ static inline int64_t sys_file_close(int fd) {
     return ret;
 }
 
+static inline int64_t sys_file_seek(int fd, uint32_t offset) {
+    int64_t ret;
+    __asm__ volatile("int $0x80" : "=a"(ret)
+                     : "a"(21), "D"(fd), "S"((uint64_t)offset)
+                     : "memory");
+    return ret;
+}
+
 static inline int64_t sys_spawn(const char *path) {
     int64_t ret;
     __asm__ volatile("int $0x80" : "=a"(ret) : "a"(2), "D"(path) : "memory");
@@ -45,12 +53,22 @@ int obs_poll(obs_event_t *ev) {
 // 2. SUTRA VISION
 static uint32_t *v_fb;
 static int v_w, v_h;
-static uint32_t v_snap[1280*720];
+#define VSNAP_PIXELS (1280*720)
+static uint32_t v_snap[VSNAP_PIXELS];
 
 void vision_init(uint32_t *fb, int w, int h) {
     v_fb = fb;
     v_w = w;
     v_h = h;
+    /* v_snap is a fixed 1280x720 buffer, but SUTRA runs up to 1920x1080. Clamp the
+     * scanned region so v_w*v_h never exceeds the buffer — snapshot/detect both index
+     * v_snap[y*v_w+x]. ponytail: diffs only the top VSNAP_PIXELS worth of rows on a
+     * larger display (graceful, no OOB); grow v_snap or tile it if full-screen vision
+     * on 1080p is ever needed. */
+    if (v_w <= 0 || v_h <= 0) { v_w = 0; v_h = 0; return; }
+    if ((long)v_w * v_h > VSNAP_PIXELS) {
+        v_h = VSNAP_PIXELS / v_w;        /* v_w*v_h <= VSNAP_PIXELS by construction */
+    }
 }
 
 int vision_detect_changes(vision_rect_t *out_rects, int max_rects) {
@@ -138,6 +156,18 @@ void ctx_push_observation(const obs_event_t *ev) {
         ctx_append_str(s, &p, cap, " exited");
     } else if (ev->type == OBS_EV_FILE_OPEN) {
         current_ctx.recent_file_opens++;
+    } else if (ev->type == OBS_EV_SECURITY_DENIAL) {
+        int p = 0;
+        current_ctx.last_error[0] = 0;
+        ctx_append_str(current_ctx.last_error, &p,
+                       (int)sizeof(current_ctx.last_error),
+                       "capability denied: pid ");
+        ctx_append_uint(current_ctx.last_error, &p,
+                        (int)sizeof(current_ctx.last_error), ev->pid);
+        ctx_append_str(current_ctx.last_error, &p,
+                       (int)sizeof(current_ctx.last_error), " syscall ");
+        ctx_append_uint(current_ctx.last_error, &p,
+                        (int)sizeof(current_ctx.last_error), ev->data1);
     }
 }
 
@@ -192,4 +222,48 @@ int tool_write_file(const char *path, const char *buf, uint32_t len) {
     int64_t bytes = sys_file_write((int)fd, buf, len);
     sys_file_close((int)fd);
     return (int)bytes;
+}
+
+// 5. NETWORKING
+
+int sys_socket(void) {
+    int64_t ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(30) : "memory");
+    return (int)ret;
+}
+
+int sys_connect(int fd, uint32_t ip, uint16_t port) {
+    int64_t ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(31), "D"(fd), "S"((uint64_t)ip), "d"((uint64_t)port) : "memory");
+    return (int)ret;
+}
+
+int sys_send(int fd, const void *buf, uint32_t len) {
+    int64_t ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(32), "D"(fd), "S"(buf), "d"((uint64_t)len) : "memory");
+    return (int)ret;
+}
+
+int sys_recv(int fd, void *buf, uint32_t len) {
+    int64_t ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(33), "D"(fd), "S"(buf), "d"((uint64_t)len) : "memory");
+    return (int)ret;
+}
+
+int sys_dns_resolve(const char *hostname, uint32_t *out_ip) {
+    int64_t ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(34), "D"(hostname), "S"(out_ip) : "memory");
+    return (int)ret;
+}
+
+int sys_net_state(void) {
+    int64_t ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(36) : "memory");
+    return (int)ret;
+}
+
+int sys_socket_close(int fd) {
+    int64_t ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(35), "D"(fd) : "memory");
+    return (int)ret;
 }

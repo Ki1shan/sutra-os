@@ -35,7 +35,7 @@
  * (0x00-0x7F); callers strip break codes (bit 7) before calling. Defined in
  * keyboard_decode.c — hardware-independent, host-tested.
  */
-char keyboard_decode_scancode(uint8_t make, int shift);
+char keyboard_decode_scancode(uint8_t make, uint32_t modifiers);
 
 /*
  * Pure shift-state transition: given the current shift-held flag and a raw
@@ -43,7 +43,7 @@ char keyboard_decode_scancode(uint8_t make, int shift);
  * make (0x2A/0x36) -> held; their break codes (0xAA/0xB6) -> released;
  * everything else leaves the state unchanged. Host-tested.
  */
-int keyboard_update_shift(int shift_held, uint8_t scancode);
+uint32_t keyboard_update_shift(uint32_t modifiers, uint8_t scancode);
 
 /*
  * Single-producer (the IRQ1 handler) / single-consumer (keyboard_poll_char())

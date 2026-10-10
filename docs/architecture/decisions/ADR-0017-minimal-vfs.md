@@ -110,6 +110,23 @@ is what QEMU exercises; multi-mount longest-prefix is **structured for and
 host-tested but UNVERIFIED in QEMU** (stated so it is not implied). Subdirectories
 are out of scope: a remainder containing `/` is rejected.
 
+### 5a. Bounded hierarchy and capability discovery
+Every path is validated against finite limits before mount resolution: it must
+be absolute, at most 64 bytes including the terminating NUL (63 path
+characters), have at most 8
+components, and each component is at most 12 bytes. Empty interior components
+are rejected. These are safety limits for future hierarchical backends, not a
+claim that the current FAT16 backend supports hierarchy.
+
+`vfs_get_capabilities()` exposes the backend contract. FAT16 advertises file
+reads, root-directory listing, and bounded create-only files, but neither
+`VFS_CAP_DIR_TRAVERSE` nor `VFS_CAP_LONG_NAMES`. `vfs_list()` returns
+`VFS_ENOTSUP` for a path requiring unsupported traversal and `VFS_ENOTDIR` when
+the path names a regular file. Callers can therefore feature-check directory
+operations instead of treating an unsupported subdirectory as empty. The exact
+current limits remain root-directory-only short 8.3 names, an 8192-byte maximum
+staged VFS write, and no LFN decoding.
+
 ### 6. nm-clean preserved — no implicit `mem*` (unchanged discipline)
 `vfs.c` moves bytes only through `vfs_copy`/`vfs_name_copy`, byte-wise copies through
 **`volatile`** pointers (so `-O2` cannot synthesize a `memcpy`/`memset`), the same
