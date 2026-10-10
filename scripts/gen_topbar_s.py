@@ -14,7 +14,7 @@ from PIL import Image
 TS = 28   # top-bar draw size (see draw_shell: draw_bitmap(.,.,28,28,...))
 
 logo = Image.open("user/logo_s.png").convert("RGBA")
-s = int(TS * 1.18)                      # logo_s.png carries glow padding
+s = TS - 2                              # CONTAIN within the cell (full S, never clipped)
 logo = logo.resize((s, s), Image.LANCZOS)
 out = Image.new("RGBA", (TS, TS), (0, 0, 0, 0))
 out.alpha_composite(logo, ((TS - s) // 2, (TS - s) // 2))

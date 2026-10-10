@@ -122,18 +122,20 @@ def std_folder_seeds():
     REAL image files in two locations so the type-aware photo aggregate has actual
     photos to collect — proving "photos go to the photos section" across folders."""
     seeds = {
-        "DESKTOP/README.TXT":  b"Your desktop folder.\n",
-        "DOWNLOAD/README.TXT": b"Downloaded files land here.\n",
-        "PICTURES/README.TXT": b"Photos routed here.\n",
-        "VIDEOS/README.TXT":   b"Videos folder.\n",
+        "HOME/Desktop/Welcome.txt":  b"Welcome to SUTRA OS.\n",
+        "HOME/Documents/Readme.txt": b"Your documents live here.\n",
+        "HOME/Downloads/Readme.txt": b"Downloaded files land here.\n",
+        "HOME/Pictures/Readme.txt":  b"Your pictures live here.\n",
+        "HOME/Videos/Readme.txt":    b"Your videos live here.\n",
+        "HOME/Music/Readme.txt":     b"Your music lives here.\n",
     }
     # Real photos: a genuine PNG dropped into two folders. The Pictures view scans
     # root + every standard folder and collects image-extension files, so both show.
     for src in ("user/logo_s.png",):
         if os.path.isfile(src):
             data = open(src, "rb").read()
-            seeds["PICTURES/LOGO.PNG"] = data      # a real photo in Pictures
-            seeds["DESKTOP/SHOT.PNG"]  = data      # a real photo elsewhere -> still shows in Pictures
+            seeds["HOME/Pictures/Logo.png"] = data     # a real photo in Pictures
+            seeds["HOME/Desktop/Logo.png"]  = data     # a real photo elsewhere -> still shows in Pictures
             break
     return seeds
 

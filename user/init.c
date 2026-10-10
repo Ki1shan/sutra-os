@@ -59,6 +59,7 @@ typedef struct window {
     int is_minimized;
     int saved_x, saved_y, saved_w, saved_h;
     int is_maximized;
+    int app_chrome;   /* 1 = app window (min/max/close controls); 0 = launcher/panel, no controls (e.g. Quick Access) */
     void (*draw_cb)(struct window *win, uint32_t *buf, int pitch);
     void (*kbd_cb)(struct window *win, char c);
     void (*click_cb)(struct window *win, int mx, int my);
@@ -195,6 +196,7 @@ static int cursor_down = 0;
  * Stays 0 under QEMU / no-VMMDev, where the software cursor is the only one. */
 static int host_draws_cursor = 0;
 static int wifi_panel_visible = 0;   /* top-bar Wi-Fi glyph -> network status popup */
+static int g_caret_blink = 1;        /* toggled on the idle refresh so the chat input caret blinks */
 static window_t *drag_win = 0;
 static int drag_off_x = 0;
 static int drag_off_y = 0;
@@ -421,14 +423,23 @@ static void draw_glyph_tinted(int dx, int dy, const unsigned char *mask, uint32_
 
 static void draw_char(int dx, int dy, char c, uint32_t color) {
     if (c < 32 || c > 126) return;
-    const uint8_t *glyph = font_bitmap[(int)c];
+    const uint8_t *g = &font_bitmap[(int)c][0][0];   /* 16*8 alpha-coverage bytes */
+    uint32_t cr = (color >> 16) & 0xFF, cg = (color >> 8) & 0xFF, cb = color & 0xFF;
     for (int y = 0; y < 16; y++) {
         int ry = dy + y;
         if (ry < clip_y || ry >= clip_y + clip_h) continue;
         for (int x = 0; x < 8; x++) {
             int rx = dx + x;
             if (rx < clip_x || rx >= clip_x + clip_w) continue;
-            if (glyph[y] & (1 << (7 - x))) fb_back[ry * fb_info.width + rx] = color;
+            uint32_t a = g[y * 8 + x];
+            if (!a) continue;                            /* transparent: skip */
+            if (a == 255) { fb_back[ry * fb_info.width + rx] = color; continue; }
+            uint32_t bg = fb_back[ry * fb_info.width + rx];
+            uint32_t br = (bg >> 16) & 0xFF, bgc = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+            uint32_t rr = (cr * a + br * (255 - a)) / 255;
+            uint32_t rg = (cg * a + bgc * (255 - a)) / 255;
+            uint32_t rb = (cb * a + bb * (255 - a)) / 255;
+            fb_back[ry * fb_info.width + rx] = (rr << 16) | (rg << 8) | rb;  /* AA blend */
         }
     }
 }
@@ -547,7 +558,7 @@ window_t *create_window(int x, int y, int w, int h, const char *title,
     for (int i = 0; i < 63 && title[i]; i++) win->title[i] = title[i];
     win->title[63] = 0;
     win->is_visible = 0; win->is_focused = 0;
-    win->is_minimized = 0; win->is_maximized = 0;
+    win->is_minimized = 0; win->is_maximized = 0; win->app_chrome = 1;
     win->saved_x = x; win->saved_y = y; win->saved_w = w; win->saved_h = h;
     win->draw_cb = draw_cb; win->kbd_cb = kbd_cb; win->click_cb = click_cb;
     win->text_len = 0; win->text_buf[0] = 0; win->scroll_offset = 0;
@@ -576,12 +587,23 @@ static void draw_window_frame(window_t *win) {
     draw_border(win->x, win->y, win->w, win->h, win->is_focused ? 0x00FFCC : 0x555555);
     /* Title bar */
     draw_rect(win->x, win->y, win->w, 28, win->is_focused ? 0x0A2233 : 0x222222);
-    /* Traffic light buttons: red=close, yellow=minimize, green=maximize */
-    draw_circle(win->x + 14, win->y + 14, 5, 0xFF5555);   /* Close */
-    draw_circle(win->x + 30, win->y + 14, 5, 0xFFBB33);   /* Minimize */
-    draw_circle(win->x + 46, win->y + 14, 5, 0x33DD66);   /* Maximize */
-    /* Title text */
-    draw_string(win->x + 60, win->y + 7, win->title, 0x00FFCC);
+    /* Title text (left margin; no macOS traffic-light dots) */
+    draw_string(win->x + 12, win->y + 7, win->title, 0x00FFCC);
+    /* Simple Windows-style controls on the RIGHT -- apps only. Launchers/panels
+     * (app_chrome==0, e.g. Quick Access) show none. */
+    if (win->app_chrome) {
+        int cy = win->y + 14;
+        uint32_t ic = win->is_focused ? 0xDCE6F0 : 0x8A94A0;
+        int cxc = win->x + win->w - 16;   /* close    (X)      */
+        int cxm = win->x + win->w - 38;   /* maximise (square) */
+        int cxn = win->x + win->w - 60;   /* minimise (dash)   */
+        draw_rect(cxn - 5, cy + 3, 10, 2, ic);
+        draw_border(cxm - 5, cy - 5, 10, 10, ic);
+        for (int k = 0; k < 9; k++) {
+            draw_rect(cxc - 4 + k, cy - 4 + k, 1, 1, ic);   /* X: top-left -> bottom-right */
+            draw_rect(cxc - 4 + k, cy + 4 - k, 1, 1, ic);   /* X: bottom-left -> top-right */
+        }
+    }
     /* Resize grip: three diagonal ticks in the bottom-right corner (only when
      * not maximized, matching the resize hit-test in the event loop). */
     if (!win->is_maximized) {
@@ -1003,8 +1025,9 @@ static void terminal_kbd(window_t *win, char c) {
  * ================================================================ */
 static char fm_files[32][260];   /* VFAT long name (<=255) + optional '/' + NUL. ponytail: 32*260≈8KB static */
 static int fm_num_files = -1;
-static char fm_path[128] = "/";
-static int fm_sidebar_sel = 6; /* default: This PC (root) */
+static char fm_path[128] = "/HOME";
+static int fm_scroll = 0;   /* Files grid vertical scroll offset, pixels */
+static int fm_sidebar_sel = 0; /* default: Home (a clean user folder, not raw root) */
 static int fm_sel_index = -1;  /* selected fm_files[] row (-1 = none); drives the Delete button */
 
 static const char *fm_sidebar_names[] = {
@@ -1014,7 +1037,7 @@ static const char *fm_sidebar_names[] = {
  * so the folder actually exists). Home/This PC are the root; the rest are genuine
  * directories the Files grid lists dynamically via sys_dir_list. */
 static const char *fm_sidebar_paths[] = {
-    "/", "/DESKTOP", "/DOWNLOAD", "/DOCS", "/PICTURES", "/VIDEOS", "/"
+    "/HOME", "/HOME/Desktop", "/HOME/Downloads", "/HOME/Documents", "/HOME/Pictures", "/HOME/Videos", "/"
 };
 #define FM_SIDEBAR_COUNT 7
 #define FM_PICTURES_IDX  4
@@ -1024,7 +1047,7 @@ static const char *fm_sidebar_paths[] = {
  * added anywhere shows up here. Non-Pictures views list a single directory. */
 static int fm_photos_view = 0;
 static const char *fm_photo_dirs[] = {
-    "/", "/DESKTOP", "/DOWNLOAD", "/DOCS", "/PICTURES", "/VIDEOS"
+    "/HOME", "/HOME/Desktop", "/HOME/Downloads", "/HOME/Documents", "/HOME/Pictures", "/HOME/Videos"
 };
 #define FM_PHOTO_DIRS 6
 
@@ -1111,6 +1134,7 @@ static void fm_list_into(const char *dir, int images_only) {
 
 static void fm_refresh(void) {
     fm_num_files = 0;
+    fm_scroll = 0;              /* new listing -> back to the top */
     if (fm_photos_view) {
         for (int d = 0; d < FM_PHOTO_DIRS && fm_num_files < 32; d++)
             fm_list_into(fm_photo_dirs[d], 1);
@@ -1269,18 +1293,32 @@ static void fm_draw(window_t *win, uint32_t *buf, int pitch) {
      * user can tell what's navigable, exactly as the dir_list trailing slash says. */
     if (fm_num_files == -1) fm_refresh();
     int at_root = (fm_path[0] == '/' && fm_path[1] == 0);
+    /* Clamp the vertical scroll so it never runs past the last row. */
+    {
+        int total_slots = fm_num_files + (at_root ? 0 : 1);
+        int lrx, lry; fm_cell(total_slots > 0 ? total_slots - 1 : 0, win->w, &lrx, &lry);
+        int max_scroll = lry + 70 - (win->h - 12);
+        if (max_scroll < 0) max_scroll = 0;
+        if (fm_scroll > max_scroll) fm_scroll = max_scroll;
+        if (fm_scroll < 0) fm_scroll = 0;
+    }
     int slot = 0;
     if (!at_root) {
         int rx, ry; fm_cell(slot, win->w, &rx, &ry);
-        int cx = win->x + rx, cy = win->y + ry;
-        draw_rect_alpha(cx, cy, 40, 40, 0x554400, 200);   /* up = amber folder */
-        draw_rect(cx + 6, cy + 12, 28, 18, 0xFFCC00);
-        draw_string(cx + 14, cy + 45, "..", 0xFFCC00);
+        int rely = ry - fm_scroll;
+        if (rely >= 56 && rely + 56 <= win->h) {
+            int cx = win->x + rx, cy = win->y + rely;
+            draw_rect_alpha(cx, cy, 40, 40, 0x554400, 200);   /* up = amber folder */
+            draw_rect(cx + 6, cy + 12, 28, 18, 0xFFCC00);
+            draw_string(cx + 14, cy + 45, "..", 0xFFCC00);
+        }
         slot++;
     }
     for (int i = 0; i < fm_num_files; i++, slot++) {
         int rx, ry; fm_cell(slot, win->w, &rx, &ry);
-        int cx = win->x + rx, cy = win->y + ry;
+        int rely = ry - fm_scroll;
+        if (rely < 56 || rely + 56 > win->h) continue;   /* scrolled out of view */
+        int cx = win->x + rx, cy = win->y + rely;
         if (i == fm_sel_index)   /* selection highlight behind the icon + label */
             draw_rect_alpha(cx - 6, cy - 4, 52, 62, 0x15304A, 210);
         int is_dir = fm_is_dir(fm_files[i]);
@@ -1363,8 +1401,9 @@ static void fm_click(window_t *win, int mx, int my) {
     int total = fm_num_files + (at_root ? 0 : 1);
     for (int slot = 0; slot < total; slot++) {
         int rx, ry; fm_cell(slot, win->w, &rx, &ry);
-        /* icon box is [rx,rx+40)x[ry,ry+40); include the ~15px label below it */
-        if (mx >= rx && mx < rx + 44 && my >= ry && my < ry + 56) {
+        int rely = ry - fm_scroll;
+        /* icon box [rx,rx+40)x[rely,rely+40) + ~15px label below (scroll-adjusted) */
+        if (mx >= rx && mx < rx + 44 && my >= rely && my < rely + 56) {
             if (!at_root && slot == 0) { fm_up(); }
             else {
                 int i = at_root ? slot : slot - 1;
@@ -2249,16 +2288,34 @@ static void ai_draw(window_t *win, uint32_t *buf, int pitch) {
         }
     } else {
         /* Conversation scrollback: '>' lines are the user's echo (muted), the rest
-         * are real service replies (cyan). Only the last rows that fit are shown. */
+         * are real service replies (cyan). Long lines WRAP to the window width and
+         * the newest wrapped rows that fit are shown (so text is readable without
+         * resizing the window). */
         int top = cy + 36;
-        int rows = (input_y - top) / 15;
-        if (rows < 1) rows = 1;
-        int start = ai_num_lines > rows ? ai_num_lines - rows : 0;
-        int y = top;
-        for (int i = start; i < ai_num_lines; i++) {
+        int maxchars = (win->w - 24) / 8; if (maxchars < 8) maxchars = 8;
+        if (maxchars > 120) maxchars = 120;
+        int maxrows = (input_y - top) / 15; if (maxrows < 1) maxrows = 1;
+        /* Count total wrapped rows so we can drop the oldest and keep the newest. */
+        int total = 0;
+        for (int i = 0; i < ai_num_lines; i++) {
+            int len = 0; while (ai_lines[i][len]) len++;
+            int r = (len + maxchars - 1) / maxchars; if (r < 1) r = 1;
+            total += r;
+        }
+        int skip = total > maxrows ? total - maxrows : 0;
+        int y = top, drawn = 0;
+        for (int i = 0; i < ai_num_lines && y + 15 <= input_y; i++) {
             uint32_t color = (ai_lines[i][0] == '>') ? 0x8895A0 : 0x00E5FF;
-            draw_string(cx + 12, y, ai_lines[i], color);
-            y += 15;
+            int len = 0; while (ai_lines[i][len]) len++;
+            for (int off = 0; off == 0 || off < len; off += maxchars) {
+                if (drawn++ < skip) continue;
+                if (y + 15 > input_y) break;
+                char seg[128]; int k = 0;
+                for (int j = off; j < len && k < maxchars && k < 127; j++) seg[k++] = ai_lines[i][j];
+                seg[k] = 0;
+                draw_string(cx + 12, y, seg, color);
+                y += 15;
+            }
         }
     }
 
@@ -2271,8 +2328,8 @@ static void ai_draw(window_t *win, uint32_t *buf, int pitch) {
     int sbx = cx + win->w - 26, sby = input_y + 14;
     draw_circle(sbx, sby, 10, 0x00A9CC);
     draw_string(sbx - 4, sby - 8, ">", 0x08121A);
-    if (win->is_focused && win->text_len > 0)
-        draw_rect(cx + 22 + win->text_len * 8, input_y + 6, 8, 16, 0x00E5FF);
+    if (win->is_focused && g_caret_blink)
+        draw_rect(cx + 22 + win->text_len * 8, input_y + 6, 2, 16, 0x00E5FF);   /* blinking caret: chat ready for typing */
 }
 
 /* Chip hit-test: chips exist only in the empty-greeting state. A hit sends the
@@ -2378,7 +2435,7 @@ static void ai_kbd(window_t *win, char c) {
 
 #define QA_TILES 7
 static const char *qa_labels[QA_TILES] = {
-    "Hardware", "AI Terminal", "Terminal", "AI Memory", "Settings", "Files",
+    "Hardware", "Chats", "Terminal", "AI Memory", "Settings", "Files",
     "Apps",
 };
 
@@ -2672,6 +2729,13 @@ static void draw_bin_desktop_icon(void) {
 }
 
 /* ============================ DESKTOP SHELL ============================ */
+/* Taskbar: running/minimised app windows shown as buttons in the top bar, so a
+ * minimised app stays visible and one click restores it. Rebuilt each frame in
+ * draw_shell; the top-bar click handler hit-tests this array. */
+#define MAX_TASKBAR 10
+static struct { window_t *w; int x, bw; } taskbar_btns[MAX_TASKBAR];
+static int taskbar_count = 0;
+
 static void draw_shell(void) {
 
     /* Wallpaper — "cover" fit to the real framebuffer (whatever resolution
@@ -2704,16 +2768,38 @@ static void draw_shell(void) {
      * top-bar click block hit-tests this region and opens Quick Access (w_qa). */
     draw_bitmap(8, 3, 28, 28, asset_topbar_sutra_data);
 
+    /* Taskbar: one button per running/minimised app (not launchers). A minimised
+     * app stays here so you can see it's alive in the background and restore it. */
+    taskbar_count = 0;
+    int tbx = 44;
+    for (window_t *w = win_head; w && taskbar_count < MAX_TASKBAR; w = w->next) {
+        if (!w->app_chrome) continue;                       /* skip Quick Access */
+        if (!w->is_visible && !w->is_minimized) continue;   /* only running apps */
+        int bw = 108;
+        if (tbx + bw > (int)SCREEN_W - 190) break;          /* keep clear of the status icons */
+        uint32_t bg = w->is_focused ? 0x1E3A52 : 0x121E2B;
+        uint32_t fg = w->is_minimized ? 0x8895A0
+                      : (w->is_focused ? 0xFFFFFF : 0xBFD0DC);
+        draw_rounded_rect_alpha(tbx, 5, bw, 25, 6, bg, 235);
+        char t[14]; int k = 0; for (; w->title[k] && k < 13; k++) t[k] = w->title[k]; t[k] = 0;
+        draw_string(tbx + 9, 11, t, fg);
+        taskbar_btns[taskbar_count].w = w;
+        taskbar_btns[taskbar_count].x = tbx;
+        taskbar_btns[taskbar_count].bw = bw;
+        taskbar_count++;
+        tbx += bw + 6;
+    }
+
     /* Right side: system indicators, drawn as tinted glyph masks (statusglyphs.h)
      * so they match the mockup's icon look while the TINT still carries real state.
      * BT and sound have no hardware driver in SUTRA yet (planned as real features
      * in a later milestone), so they stay dimmed grey — never a fabricated
      * connection or volume level. Wi-Fi tints cyan only when the NIC is really up. */
-    int ix = SCREEN_W - 300, iy = 9;
-    draw_glyph_tinted(ix,        iy, glyph_bt,   0x3A424E);                                   /* no BT controller */
-    draw_glyph_tinted(ix + 28,   iy, glyph_wifi, (sys_net_state() > 0) ? 0x00FFCC : 0x3A424E); /* real NIC state */
-    draw_glyph_tinted(ix + 56,   iy, glyph_snd,  0x3A424E);                                   /* no audio driver */
-    draw_glyph_tinted(ix + 84,   iy, glyph_hw,   0x00FFFF);                                   /* telemetry live */
+    int ix = SCREEN_W - 170, iy = 9;    /* grouped next to the clock (was -300: big gap) */
+    draw_glyph_tinted(ix,        iy, glyph_bt,   0x3A424E);                                     /* no BT controller: honest dim */
+    draw_glyph_tinted(ix + 28,   iy, glyph_wifi, (sys_net_state() > 0) ? 0xFFFFFF : 0x3A424E);  /* working -> white */
+    draw_glyph_tinted(ix + 56,   iy, glyph_snd,  0x3A424E);                                     /* no audio driver: honest dim */
+    draw_glyph_tinted(ix + 84,   iy, glyph_hw,   0xFFFFFF);                                     /* system monitor live -> white */
 
     /* Clock */
     struct rtc_time current_time;
@@ -2838,10 +2924,10 @@ static void draw_cursor(int x, int y) {
  * kernel's boot_glyph, so the percentage looks the same across the handoff. */
 static void boot_glyph_scaled(int dx, int dy, char c, uint32_t color, int scale) {
     if (c < 0) return;
-    const uint8_t *g = font_bitmap[(int)(unsigned char)c];
+    const uint8_t *g = &font_bitmap[(int)(unsigned char)c][0][0];  /* 16*8 alpha */
     for (int gy = 0; gy < 16; gy++)
         for (int gx = 0; gx < 8; gx++)
-            if (g[gy] & (1 << (7 - gx)))
+            if (g[gy * 8 + gx] >= 128)        /* AA coverage -> threshold for scaled boot text */
                 for (int sy = 0; sy < scale; sy++)
                     for (int sx = 0; sx < scale; sx++) {
                         int rx = dx + gx * scale + sx, ry = dy + gy * scale + sy;
@@ -3003,11 +3089,12 @@ void _start(void) {
     w_code = create_window(350, 150, 480, 380, "Sutra Studio", codestudio_draw, codestudio_kbd, codestudio_click);
     w_set  = create_window(400, 120, 360, 300, "Settings", settings_draw, 0, settings_click);
     w_cap  = create_window(300, 120, 450, 320, "Capabilities", cap_draw, 0, 0);
-    w_ai   = create_window(500, 80, 288, 430, "Sutra AI", ai_draw, ai_kbd, ai_click);
+    w_ai   = create_window(470, 70, 440, 520, "Chats", ai_draw, ai_kbd, ai_click);
     w_apps = create_window(330, 120, 360, 300, "Apps", apps_draw, 0, apps_click);
     /* Quick Access (top-left S) + AI Memory (a Quick Access tile). Both start
      * hidden; create_window already zeroes is_visible. */
     w_qa   = create_window(10, 42, 232, 408, "Quick Access", qa_draw, 0, qa_click);
+    w_qa->app_chrome = 0;   /* launcher panel: no window controls (controls are for apps only) */
     w_mem  = create_window(300, 90, 430, 360, "AI Memory", mem_draw, mem_kbd, mem_click);
     w_bin  = create_window(300, 110, 420, 320, "Recycle Bin", bin_draw, 0, bin_click);
 
@@ -3198,8 +3285,13 @@ void _start(void) {
                         cw = cw->next;
                     }
                     if (sc) {
-                        sc->scroll_offset -= scroll_z * 3; /* 3 lines per notch */
-                        if (sc->scroll_offset < 0) sc->scroll_offset = 0;
+                        if (sc == w_fm) {
+                            fm_scroll -= scroll_z * 28;         /* Files grid: pixels per notch */
+                            if (fm_scroll < 0) fm_scroll = 0;
+                        } else {
+                            sc->scroll_offset -= scroll_z * 3; /* 3 lines per notch */
+                            if (sc->scroll_offset < 0) sc->scroll_offset = 0;
+                        }
                         mark_window_dirty(sc);
                     }
                 }
@@ -3222,8 +3314,8 @@ void _start(void) {
                      * or inside the panel dismisses it. */
                     if (wifi_panel_visible) {
                         int on_glyph = (cursor_y < 35 &&
-                                        cursor_x >= (int)SCREEN_W - 274 &&
-                                        cursor_x <= (int)SCREEN_W - 246);
+                                        cursor_x >= (int)SCREEN_W - 146 &&
+                                        cursor_x <= (int)SCREEN_W - 118);
                         int pw = 236, ph = 116, ppx = (int)SCREEN_W - pw - 8, ppy = 37;
                         int in_panel = (cursor_x >= ppx && cursor_x < ppx + pw &&
                                         cursor_y >= ppy && cursor_y < ppy + ph);
@@ -3289,8 +3381,16 @@ void _start(void) {
 
                     /* ==== TOP BAR CLICKS ==== */
                     if (cursor_y < 35) {
+                        /* Taskbar buttons: restore/toggle the clicked running app. */
+                        int tb_hit = -1;
+                        for (int t = 0; t < taskbar_count; t++)
+                            if (cursor_x >= taskbar_btns[t].x &&
+                                cursor_x < taskbar_btns[t].x + taskbar_btns[t].bw) { tb_hit = t; break; }
+                        if (tb_hit >= 0) {
+                            dock_toggle(taskbar_btns[tb_hit].w);
+                        }
                         /* S glyph (drawn at x8..36) opens the Quick Access panel. */
-                        if (cursor_x >= 6 && cursor_x <= 40) {
+                        else if (cursor_x >= 6 && cursor_x <= 40) {
                             dock_toggle(w_qa);
                         }
                         /* Clock toggle (12/24h) */
@@ -3300,12 +3400,12 @@ void _start(void) {
                         }
                         /* HW telemetry glyph (drawn at ix+84 = SCREEN_W-216) opens
                          * the Hardware Telemetry window. */
-                        else if (cursor_x >= (int)SCREEN_W - 220 && cursor_x <= (int)SCREEN_W - 190) {
+                        else if (cursor_x >= (int)SCREEN_W - 90 && cursor_x <= (int)SCREEN_W - 62) {
                             dock_toggle(w_sys);
                         }
                         /* Wi-Fi glyph (drawn at ix+28 = SCREEN_W-272) toggles the
                          * network status popup. */
-                        else if (cursor_x >= (int)SCREEN_W - 274 && cursor_x <= (int)SCREEN_W - 246) {
+                        else if (cursor_x >= (int)SCREEN_W - 146 && cursor_x <= (int)SCREEN_W - 118) {
                             wifi_panel_visible = !wifi_panel_visible;
                             mark_all_dirty();
                         }
@@ -3326,42 +3426,25 @@ void _start(void) {
                             curr = curr->next;
                         }
                         if (hit) {
+                            for (window_t *w = win_head; w; w = w->next) w->is_focused = 0;
                             hit->is_focused = 1;
                             bring_to_front(hit);
                             int rel_x = cursor_x - hit->x;
                             int rel_y = cursor_y - hit->y;
-                            /* Traffic light buttons (y 8..20) */
-                            if (rel_y >= 6 && rel_y <= 22) {
-                                /* Close button (circle at x=14) */
-                                if (rel_x >= 8 && rel_x <= 20) {
+                            /* App window controls on the RIGHT (minimise /
+                             * maximise / close). Launchers (app_chrome==0) have
+                             * none, so their whole title bar is drag. */
+                            if (hit->app_chrome && rel_y >= 6 && rel_y <= 22 &&
+                                rel_x >= hit->w - 68 && rel_x <= hit->w - 6) {
+                                if (rel_x >= hit->w - 24) {              /* close */
                                     hit->is_focused = 0; hit->is_visible = 0;
                                     mark_all_dirty();
-                                }
-                                /* Minimize button (circle at x=30) */
-                                else if (rel_x >= 24 && rel_x <= 36) {
+                                } else if (rel_x >= hit->w - 46) {       /* maximise/restore */
+                                    toggle_maximize(hit);
+                                } else {                                 /* minimise */
                                     hit->is_minimized = 1; hit->is_visible = 0;
                                     hit->is_focused = 0;
                                     mark_all_dirty();
-                                }
-                                /* Maximize button (circle at x=46) */
-                                else if (rel_x >= 40 && rel_x <= 52) {
-                                    toggle_maximize(hit);
-                                }
-                                /* Title bar drag (rest of title bar) */
-                                else if (rel_y < 28) {
-                                    if (last_click_win == hit &&
-                                        ui_events - last_click_tick <= DBLCLICK_TICKS) {
-                                        toggle_maximize(hit);           /* double-click */
-                                        last_click_win = 0;
-                                    } else {
-                                        drag_win = hit;
-                                        drag_off_x = cursor_x - hit->x;
-                                        drag_off_y = cursor_y - hit->y;
-                                        drag_start_x = cursor_x; drag_start_y = cursor_y;
-                                        drag_active = 0;
-                                        last_click_win = hit;
-                                        last_click_tick = ui_events;
-                                    }
                                 }
                             }
                             /* Title bar drag / double-click to maximize */
@@ -3488,6 +3571,8 @@ void _start(void) {
                 ps_cache_stale = 1;
                 mark_dirty(0, 0, SCREEN_W, 35);           /* top bar (clock) */
                 if (w_sys && w_sys->is_visible) mark_window_dirty(w_sys); /* live telemetry */
+                g_caret_blink = !g_caret_blink;           /* blink the chat input caret */
+                if (w_ai && w_ai->is_visible && w_ai->is_focused) mark_window_dirty(w_ai);
             }
             stat_yields++;
             sys_yield();

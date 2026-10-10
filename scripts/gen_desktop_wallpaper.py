@@ -119,6 +119,21 @@ def river_polygon(sun_x, sun_y, w, h):
 
 
 def build():
+    # Prefer a user-supplied wallpaper image if present (user/wallpaper_src.*):
+    # load it, scale to the panel geometry, and emit splash.bgra directly. Falls
+    # back to the procedural flat-2D scene below when no source image exists, so a
+    # clean checkout still builds. Reproducible either way.
+    for _ext in ("webp", "png", "jpg", "jpeg"):
+        _src = "user/wallpaper_src." + _ext
+        if os.path.exists(_src):
+            _img = Image.open(_src).convert("RGB").resize((W, H), Image.LANCZOS)
+            _img.save(OUT_PNG)
+            np.dstack([np.asarray(_img, np.uint8),
+                       np.full((H, W), 255, np.uint8)]).tofile(OUT_BGRA)
+            print("wrote", OUT_BGRA, os.path.getsize(OUT_BGRA),
+                  "from", _src, "(user wallpaper)")
+            return
+
     w, h = W * SS, H * SS
     rng = __import__("random").Random(SEED)
 

@@ -96,14 +96,20 @@ def gear():
     return img
 
 
-def sutra_rgba():
-    """Downscale the exact extracted hex-S into a 50x50 cyan dock glyph."""
-    logo = Image.open("user/logo_s.png").convert("RGBA")
-    s = int(G * 1.18)          # logo_s.png carries glow padding -> scale up to match
-    logo = logo.resize((s, s), Image.LANCZOS)
-    out = Image.new("RGBA", (G, G), (0, 0, 0, 0))
-    out.alpha_composite(logo, ((G - s) // 2, (G - s) // 2))
-    return np.asarray(out, np.uint8).reshape(-1)
+def hex_s():
+    """Flat line-art hexagonal S (the SUTRA mark), NOT the glowing wallpaper S --
+    matches the other dock glyphs' flat cyan look (user: normal, not glowing)."""
+    img, d = canvas()
+    cx, cy = W * 0.5, H * 0.5
+    r = H * 0.40
+    hexpts = [(cx + r * math.cos(math.radians(60 * k - 90)),
+               cy + r * math.sin(math.radians(60 * k - 90))) for k in range(6)]
+    d.line(hexpts + [hexpts[0]], fill=255, width=LW, joint="curve")
+    sx0, sx1 = cx - r * 0.42, cx + r * 0.42
+    yt, ym, yb = cy - r * 0.44, cy, cy + r * 0.44
+    d.line([(sx1, yt), (sx0, yt), (sx0, ym), (sx1, ym), (sx1, yb), (sx0, yb)],
+           fill=255, width=LW, joint="curve")
+    return img
 
 
 def to_rgba_bytes(mask):
@@ -121,7 +127,7 @@ def to_rgba_bytes(mask):
 ICONS = [
     ("asset_dock_files_data", to_rgba_bytes(folder())),
     ("asset_dock_term_data",  to_rgba_bytes(terminal())),
-    ("asset_dock_sutra_data", sutra_rgba()),
+    ("asset_dock_sutra_data", to_rgba_bytes(hex_s())),
     ("asset_dock_stack_data", to_rgba_bytes(layers())),
     ("asset_dock_note_data",  to_rgba_bytes(note())),
     ("asset_dock_mon_data",   to_rgba_bytes(monitor())),
