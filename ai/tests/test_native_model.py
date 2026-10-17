@@ -215,13 +215,13 @@ def test_real_qwen3_bounded_projection_gate():
         "q", "k", "v", "o_projection", "mlp_gate", "mlp_up", "mlp_down", "hidden"
     )} == {"q": 128, "k": 128, "v": 128, "o_projection": 4,
            "mlp_gate": 4, "mlp_up": 4, "mlp_down": 4, "hidden": 4}
-    # Golden values below are regenerated for the S4 fine-tuned model
-    # (2026-10-08) and cross-checked against HF transformers — the greedy token
-    # 38297 matches (see test_real_qwen3_all_layers_generation_gate). This is
+    # Golden values below are regenerated for the S5 fine-tuned model
+    # (2026-10-17) and cross-checked against HF transformers — the greedy token
+    # 126591 matches (see test_real_qwen3_all_layers_generation_gate). This is
     # fixture maintenance for a legitimately changed model; the assertion is as
     # strict as before, just pinned to the new weights.
     assert [bf16_to_float(value) for value in result["hidden"]] == [
-        15.5, -167.0, -0.9765625, 48.0
+        15.5625, -168.0, -0.98828125, 48.5
     ]
 
 
@@ -233,14 +233,14 @@ def test_real_qwen3_host_forward_golden():
         logit_token_ids=[0, 1, 151645])
     assert [len(row) for row in result["hidden"]] == [1024, 1024]
     assert result["checksum"] == (
-        "d247e5d803f1e5fe8f659e4ad09b05eca496acc2c45a3609df3820cffd7a0dee"
+        "6956a2715f87df96515ee4e04c9cf2613e17524d863a5bcd7919a28d1afd63bb"
     )
     assert [[bf16_to_float(value) for value in row[:8]]
             for row in result["hidden"]] == [
-        [-17.375, 49.5, 0.34765625, -17.75, 5.09375, -6.21875, -4.3125, 16.625],
-        [-11.625, 39.0, 0.2431640625, -10.4375, 4.1875, -2.96875, -6.46875, 8.6875],
+        [-17.0, 48.5, 0.3515625, -17.375, 5.3125, -6.0625, -4.03125, 16.75],
+        [-11.4375, 38.0, 0.2421875, -10.1875, 4.34375, -2.671875, -6.34375, 8.75],
     ]
-    assert result["logits"] == [[16267, 16540, 49205], [48298, 16622, 48974]]
+    assert result["logits"] == [[16248, 16541, 49187], [48684, 16625, 48918]]
 
 
 def test_real_qwen3_production_limits_are_explicit():
@@ -263,15 +263,15 @@ def test_real_qwen3_all_layers_generation_gate():
     result = qwen3_host_generate(
         reader, [151644], max_new_tokens=1, max_context=2, chunk_rows=256)
     assert result["layers"] == 28
-    assert result["generated_ids"] == [38297]
+    assert result["generated_ids"] == [126591]
     assert result["generated_checksum"] == (
-        "49a7cb442ac193d50d9663c1e82906d0a598eddc036687d6e90504d0e09a548e"
+        "2963ad100a255ad8be2dfe4a5e465a4dda4038ca1fff2a5612339041eeb61d92"
     )
     assert result["token_checksum"] == (
-        "f996bf66f5ab1837ce80225aaea83538ec145eccce5735985b41508857c3cea9"
+        "4ef719e035d2984ebdbde17f4cd0b6cf594e9d4cd8e053a3d25548b7fbc19933"
     )
     assert result["logit_checksums"] == [
-        "642e33e6df3bb64481c277d25fe77a2b52c593010b7051c282d14d002d1d36e2"
+        "cd21b2ff953a6df2a8a9e2def257708b26a9a766d7355abf51ff67b30e8956cd"
     ]
     try:
         import torch
