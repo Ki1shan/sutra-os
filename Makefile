@@ -158,7 +158,8 @@ USER_HEADERS   := $(wildcard user/*.h)
 USER_ELVES_ALL := user/init.elf user/child.elf user/sutra_test.elf \
 	user/sutra_observer.elf user/ipc_recv.elf user/ipc_init.elf user/ai_ipc_init.elf \
 	user/cap_child.elf user/cap_init.elf user/ai_loop.elf user/ai_svc.elf \
-	user/ai_init.elf user/qwen_infer.elf user/net_test.elf user/ai_dump.elf
+	user/ai_init.elf user/qwen_infer.elf user/net_test.elf user/ai_dump.elf \
+	user/ai_chat_probe.elf
 $(USER_ELVES_ALL): $(USER_HEADERS) check-target-toolchain
 
 KERNEL_ELF := $(BUILD_DIR)/kernel.elf
@@ -426,6 +427,10 @@ test: check-host-toolchain validate-model-package
 	else \
 		echo "SKIP test_tokenizer_tables: ai/model/tokenizer.json not present (model blob not in this checkout)"; \
 	fi
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
+		-Ikernel/include -o $(BUILD_DIR)/test_qwen_sampler \
+		tests/kernel/test_qwen_sampler.c user/qwen_runtime.c
+	$(BUILD_DIR)/test_qwen_sampler
 	# Phase 7: the AST/schema boundary that guards every AI-originated action.
 	# Sanitizers are ON for this one: "the decoder never reads outside the frame"
 	# is a security claim, so it is machine-checked, not asserted in a comment.

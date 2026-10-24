@@ -63,6 +63,8 @@
 #define LOCAL_FIXTURE_MARKER "/AI.LOC"
 #define LOCAL_FIXTURE_VALUE "LOCAL-FIXTURE-V1\n"
 #define NATIVE_TIMEOUT_MAX_MS 3600000u
+#define GEN_TOP_K 20u
+#define GEN_TEMP_Q16 39322  /* 0.6, matching the packaged generation config */
 
 #define VERDICT_OK   77
 #define VERDICT_FAIL 33
@@ -1106,7 +1108,8 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
         uint32_t candidate_count = logits.seen < 256u ? logits.seen : 256u;
         generated = qwen_runtime_sample_logits(
             logits.candidate_logits, candidate_count,
-            candidate_count < 32u ? candidate_count : 32u, 65536,
+            candidate_count < GEN_TOP_K ? candidate_count : GEN_TOP_K,
+            GEN_TEMP_Q16,
             &sample_state, &selected);
         if (generated != QWEN_STREAM_OK) { break; }
         selected = logits.candidate_ids[selected];
@@ -1202,6 +1205,9 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
 #define CHAT_MAX         8192u   /* holds the whole growing agentic transcript */
 #define PROMPT_IDS_MAX   4096u   /* transcript re-tokenized in full each step  */
 #define GEN_MAX_TOKENS   256u    /* per turn (a tool call or one answer chunk) */
+#ifndef CHAT_MAX_TOKENS
+#define CHAT_MAX_TOKENS   64u    /* bound ordinary chat/terminal response latency */
+#endif
 #define MONITOR_MAX_TOKENS 48u   /* concise proactive notices, bounded separately */
 #define REPLY_TEXT_MAX   (AI_STR_MAX + 1u)
 #define TURN_MAX         2048u   /* one assistant turn's decoded bytes         */
@@ -1223,17 +1229,19 @@ static int send_frame(uint16_t kind, uint32_t seq, uint16_t opcode, uint16_t n);
 /*
  * Reply streaming protocol (RESULT frames, one AST frame each):
  *   args[0] = AI_E_* status   args[1] = 1 => more chunks follow, 0 => final
- *   args[2] = text chunk
+ * args[2] = non-empty text chunk when present; the final empty chunk omits it
  * A short reply is one final frame; a long reply is many "more" frames then one
- * final frame. Receivers append args[2] until args[1]==0. This removes the
- * single-frame 255-byte cap AND lets the desktop render tokens as they arrive.
+ * final frame. Receivers append any args[2] text and finish when args[1]==0.
+ * This removes the single-frame 255-byte cap and allows incremental rendering.
  */
 static int emit_reply_chunk(uint32_t seq, uint16_t opcode, int err, int more,
                             const char *text)
 {
     arg_u64(&args[0], (uint64_t)err);
     arg_u64(&args[1], more ? 1u : 0u);
-    ai_arg_set_str(&args[2], AI_T_STR, text ? text : "");
+    if (!text || !text[0])
+        return send_frame(AI_KIND_RESULT, seq, opcode, 2);
+    ai_arg_set_str(&args[2], AI_T_STR, text);
     return send_frame(AI_KIND_RESULT, seq, opcode, 3);
 }
 
@@ -1285,6 +1293,18 @@ static int chat_append_n(uint32_t *at, const char *s, uint32_t n)
     for (uint32_t i = 0u; i < n; i++) {
         if (*at >= CHAT_MAX) return 0;
         g_chat[(*at)++] = s[i];
+    }
+    return 1;
+}
+
+static int chat_append_tool_summary(uint32_t *at, const char *summary)
+{
+    if (!summary) return 1;
+    for (uint32_t i = 0u; summary[i]; i++) {
+        char c = summary[i];
+        if (!chat_append_n(at, &c, 1u)) return 0;
+        if (c == '.' && (summary[i + 1u] == ' ' || summary[i + 1u] == '\0'))
+            return 1;
     }
     return 1;
 }
@@ -1356,14 +1376,33 @@ static int emit_text_chunked(uint32_t seq, uint16_t opcode,
                              const char *text, uint32_t len)
 {
     uint32_t off = 0u;
+    uint32_t chunk_len = 0u;
+    static const char hex[] = "0123456789ABCDEF";
+    /* AST strings are printable ASCII; expose any other model bytes as \xNN. */
     while (off < len) {
-        uint32_t take = len - off;
-        if (take > AI_STR_MAX) take = AI_STR_MAX;
-        for (uint32_t i = 0u; i < take; i++) g_reply_bytes[i] = (uint8_t)text[off + i];
-        g_reply_bytes[take] = 0;
+        uint8_t byte = (uint8_t)text[off++];
+        int printable = byte >= 0x20u && byte <= 0x7Eu;
+        int whitespace = byte == '\t' || byte == '\n';
+        uint32_t encoded_len = (printable || whitespace) ? 1u : 4u;
+        if (chunk_len + encoded_len > AI_STR_MAX) {
+            g_reply_bytes[chunk_len] = 0;
+            if (!emit_reply_chunk(seq, opcode, AI_E_OK, 1,
+                                  (const char *)g_reply_bytes)) return 0;
+            chunk_len = 0u;
+        }
+        if (encoded_len == 1u) {
+            g_reply_bytes[chunk_len++] = byte;
+        } else {
+            g_reply_bytes[chunk_len++] = '\\';
+            g_reply_bytes[chunk_len++] = 'x';
+            g_reply_bytes[chunk_len++] = (uint8_t)hex[byte >> 4];
+            g_reply_bytes[chunk_len++] = (uint8_t)hex[byte & 0x0Fu];
+        }
+    }
+    if (chunk_len != 0u) {
+        g_reply_bytes[chunk_len] = 0;
         if (!emit_reply_chunk(seq, opcode, AI_E_OK, 1,
                               (const char *)g_reply_bytes)) return 0;
-        off += take;
     }
     return 1;
 }
@@ -1416,6 +1455,7 @@ static int generate_turn(uint32_t at, uint32_t *turn_len, uint32_t max_tokens)
     print("\n");
 
     uint64_t start = sys_uptime_ms();
+    uint64_t prefill_start = start;
     uint32_t timeout_ms = NATIVE_TIMEOUT_MAX_MS;
     for (uint32_t p = 0u; p < n_prompt; p++) {
         g_native_hidden_offset = p * QWEN_RUNTIME_HIDDEN_ELEMENTS;
@@ -1442,11 +1482,17 @@ static int generate_turn(uint32_t at, uint32_t *turn_len, uint32_t max_tokens)
         print("\n");
         return AI_E_IO;
     }
+    print("[ai-svc] prefill_ms=");
+    print_i64((int64_t)(sys_uptime_ms() - prefill_start));
+    print(" prompt_tokens=");
+    print_i64((int64_t)token_count);
+    print("\n");
 
     uint32_t emitted = 0u;
     uint32_t sample_state = 0x5355544eu;
     int final_err = AI_E_OK;
     while (emitted < max_tokens) {
+        uint64_t logits_start = sys_uptime_ms();
         struct native_full_logit_context lc = {
             0u, 0u, {0}, {0}, start, timeout_ms, sample_state, 0, 0, 0 };
         rc = qwen_runtime_stream_full_logits(
@@ -1470,10 +1516,16 @@ static int generate_turn(uint32_t at, uint32_t *turn_len, uint32_t max_tokens)
             final_err = AI_E_IO;
             break;
         }
+        print("[ai-svc] logits_ms=");
+        print_i64((int64_t)(sys_uptime_ms() - logits_start));
+        print(" generated_token_index=");
+        print_i64((int64_t)emitted);
+        print("\n");
         uint32_t cand = lc.seen < 256u ? lc.seen : 256u;
         uint32_t sel = 0u;
         rc = qwen_runtime_sample_logits(lc.candidate_logits, cand,
-            cand < 32u ? cand : 32u, 65536, &sample_state, &sel);
+            cand < GEN_TOP_K ? cand : GEN_TOP_K, GEN_TEMP_Q16,
+            &sample_state, &sel);
         if (rc != QWEN_STREAM_OK) {
             print("[ai-svc] text inference sampler failed rc=");
             print_i64(rc);
@@ -1523,6 +1575,7 @@ static int generate_turn(uint32_t at, uint32_t *turn_len, uint32_t max_tokens)
             break;
         }
         token_count++;
+        uint64_t decode_start = sys_uptime_ms();
         rc = native_decode_layers(
             &g_native_hidden[(token_count - 1u) *
                              QWEN_RUNTIME_HIDDEN_ELEMENTS * 2u],
@@ -1538,7 +1591,17 @@ static int generate_turn(uint32_t at, uint32_t *turn_len, uint32_t max_tokens)
             final_err = AI_E_IO;
             break;
         }
+        print("[ai-svc] decode_ms=");
+        print_i64((int64_t)(sys_uptime_ms() - decode_start));
+        print(" generated_token_index=");
+        print_i64((int64_t)emitted);
+        print("\n");
     }
+    print("[ai-svc] text inference generated_tokens=");
+    print_i64((int64_t)emitted);
+    print(" elapsed_ms=");
+    print_i64((int64_t)(sys_uptime_ms() - start));
+    print("\n");
     /* No frame is sent here: the caller (run_agentic) inspects g_turn for a tool
      * directive and decides whether to dispatch a tool or stream this as the
      * final answer. err reflects whether generation completed cleanly. */
@@ -1560,6 +1623,9 @@ static int generate_turn(uint32_t at, uint32_t *turn_len, uint32_t max_tokens)
     "tool or give your final answer. Never invent a tool result. If no tool is\n" \
     "needed, answer directly. Available tools:\n"
 #define SYS_PREAMBLE_TAIL "<|im_end|>\n"
+#define CHAT_ONLY_PREAMBLE \
+    "<|im_start|>system\n" \
+    "Answer accurately and briefly. No OS tools are available.\n"
 
 static char g_tool_obs[AI_STR_MAX + 1];    /* observation fed back to the model */
 static char g_status_line[AI_STR_MAX + 1]; /* honest progress line shown to user */
@@ -1569,6 +1635,50 @@ static void sb_add(char *dst, uint32_t cap, uint32_t *at, const char *s)
 {
     while (*s && *at + 1u < cap) dst[(*at)++] = *s++;
     dst[*at] = 0;
+}
+
+static int prompt_word_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static int prompt_has_word(const char *prompt, const char *word)
+{
+    uint32_t word_len = str_len(word);
+    for (uint32_t i = 0u; prompt[i]; i++) {
+        if (i != 0u && prompt_word_char(prompt[i - 1u])) continue;
+        uint32_t j = 0u;
+        while (j < word_len && prompt[i + j]) {
+            char a = prompt[i + j];
+            char b = word[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            j++;
+        }
+        if (j == word_len && !prompt_word_char(prompt[i + j])) return 1;
+    }
+    return 0;
+}
+
+static int prompt_requests_tools(const char *prompt)
+{
+    static const char *const tool_intent_words[] = {
+        "file", "files", "folder", "folders", "directory", "directories",
+        "workspace", "terminal", "command", "run", "execute", "open", "read",
+        "edit", "patch", "delete", "remove", "rename", "list", "grep", "find",
+        "inspect", "observe", "screen", "process", "build", "compile", "project",
+        "git", "repo", "repository", "web", "internet", "network", "package",
+        "install", "system", "os", "error", "log", "test", "format", "debug",
+        "diagnostic", "dependency", "dependencies", "implement", "modify",
+        "update", "change", "create", "tool", "tools"
+    };
+    for (uint32_t i = 0u; i < sizeof(tool_intent_words) /
+                                  sizeof(tool_intent_words[0]); i++) {
+        if (prompt_has_word(prompt, tool_intent_words[i])) return 1;
+    }
+    return 0;
 }
 
 static void sb_u64(char *dst, uint32_t cap, uint32_t *at, uint64_t value)
@@ -1709,19 +1819,43 @@ static int dispatch_tool_call(const char *content, uint32_t clen,
 static int run_agentic(const char *prompt, uint32_t seq, uint16_t opcode)
 {
     uint32_t at = 0u;
-    if (!chat_append(&at, SYS_PREAMBLE_HEAD)) return AI_E_INVAL;
-    uint32_t nt = 0u; const ai_tool_t *tools = ai_tools(&nt);
-    char spec[AI_ARGSPEC_MAX];
-    for (uint32_t i = 0u; i < nt; i++) {
-        if (!tools[i].implemented) continue;   /* don't advertise what cannot run */
-        ai_argspec(&tools[i], spec, sizeof spec);
-        chat_append(&at, "- "); chat_append(&at, tools[i].name);
-        chat_append(&at, "("); chat_append(&at, spec); chat_append(&at, ") ");
-        if (tools[i].summary) chat_append(&at, tools[i].summary);
-        /* mutating tools MAY be PROPOSED; they run only after operator approval */
-        if (!tool_auto_runnable(&tools[i])) chat_append(&at, " (needs approval)");
-        chat_append(&at, "\n");
+    int tools_enabled = prompt_requests_tools(prompt);
+    if (!chat_append(&at, tools_enabled ? SYS_PREAMBLE_HEAD :
+                                           CHAT_ONLY_PREAMBLE)) {
+        return AI_E_INVAL;
     }
+    if (tools_enabled) {
+        uint32_t nt = 0u; const ai_tool_t *tools = ai_tools(&nt);
+        char spec[AI_ARGSPEC_MAX];
+        for (uint32_t i = 0u; i < nt; i++) {
+            if (!tools[i].implemented) continue;   /* don't advertise what cannot run */
+            ai_argspec(&tools[i], spec, sizeof spec);
+            if (!chat_append(&at, "- ") ||
+                !chat_append(&at, tools[i].name) ||
+                !chat_append(&at, "(") ||
+                !chat_append(&at, spec) ||
+                !chat_append(&at, ") ") ||
+                !chat_append_tool_summary(&at, tools[i].summary)) {
+                (void)emit_reply_chunk(seq, opcode, AI_E_INVAL, 0,
+                                       "tool prompt exceeds context buffer");
+                return AI_E_INVAL;
+            }
+            /* mutating tools MAY be PROPOSED; they run only after operator approval */
+            if (!tool_auto_runnable(&tools[i]) &&
+                !chat_append(&at, " (needs approval)")) {
+                (void)emit_reply_chunk(seq, opcode, AI_E_INVAL, 0,
+                                       "tool prompt exceeds context buffer");
+                return AI_E_INVAL;
+            }
+            if (!chat_append(&at, "\n")) {
+                (void)emit_reply_chunk(seq, opcode, AI_E_INVAL, 0,
+                                       "tool prompt exceeds context buffer");
+                return AI_E_INVAL;
+            }
+        }
+    }
+    print("[ai-svc] text inference context=");
+    print(tools_enabled ? "tool-enabled\n" : "chat-only\n");
     if (!chat_append(&at, SYS_PREAMBLE_TAIL) ||
         !chat_append(&at, "<|im_start|>user\n") ||
         !chat_append_n(&at, prompt, str_len(prompt)) ||
@@ -1737,7 +1871,8 @@ static int run_agentic(const char *prompt, uint32_t seq, uint16_t opcode)
             return AI_E_INVAL;
         }
         uint32_t tlen = 0u;
-        int gerr = generate_turn(at, &tlen, GEN_MAX_TOKENS);
+        int gerr = generate_turn(at, &tlen,
+                                 tools_enabled ? GEN_MAX_TOKENS : CHAT_MAX_TOKENS);
         if (gerr != AI_E_OK) {
             print("[ai-svc] text inference failed: ");
             print(ai_err_name(gerr));
@@ -1757,6 +1892,11 @@ static int run_agentic(const char *prompt, uint32_t seq, uint16_t opcode)
             }
             (void)emit_reply_chunk(seq, opcode, AI_E_OK, 0, "");
             return AI_E_OK;
+        }
+        if (!tools_enabled) {
+            (void)emit_reply_chunk(seq, opcode, AI_E_DENIED, 0,
+                "OS tools were not enabled for this message; restate the request as an OS action");
+            return AI_E_DENIED;
         }
         /* record the assistant turn faithfully (through the close tag), with the
          * same <think></think> prefix the turn was primed with (line 1395) so

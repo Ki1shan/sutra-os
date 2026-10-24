@@ -926,6 +926,8 @@ static void terminal_draw(window_t *win, uint32_t *buf, int pitch) {
     draw_string(win->x + 26, y + 5, win->text_buf, 0xFFFFFF);
     if (win->is_focused) draw_rect(win->x + 26 + win->text_len * 8, y + 5, 8, 16, 0x00FF00);
 }
+static void ai_wait_begin(void);
+
 static void terminal_kbd(window_t *win, char c) {
     if (c == 8 && win->text_len > 0) { win->text_len--; win->text_buf[win->text_len] = 0; mark_window_dirty(win); }
     else if (c >= 32 && c <= 126 && win->text_len < 79) { win->text_buf[win->text_len++] = c; win->text_buf[win->text_len] = 0; mark_window_dirty(win); }
@@ -1009,6 +1011,7 @@ static void terminal_kbd(window_t *win, char c) {
                      * no model is provisioned the service replies MODEL_UNAVAILABLE. */
                     term_ai_pending = 1;
                     term_ai_seq = ai_req_seq;   /* ai_send_prompt pre-incremented it */
+                    ai_wait_begin();
                     term_print("   -> asking SUTRA AI...");
                 } else {
                     term_print("   binary not found (AI service unreachable)");
@@ -1661,6 +1664,7 @@ static void codestudio_click(window_t *win, int mx, int my) {
         if (ai_send_prompt(win->text_buf)) {
             cs_ast_pending = 1;
             cs_ast_seq = ai_req_seq;   /* ai_send_prompt pre-incremented it */
+            ai_wait_begin();
             cs_set_result("verifying...");
         } else {
             cs_ast_pending = 0;
@@ -2053,14 +2057,17 @@ static int ai_send_prompt(const char *prompt) {
     return ai_ipc_send_frame(CH_AI_REQ, ai_req_tx, len);
 }
 
-/* Idle rounds to wait for a reply before declaring the service silent. The kernel
- * channel buffers a short frame even with no receiver, so a send always "succeeds"
- * — only the missing reply reveals a service that never started (e.g. unprovisioned
- * boot). This bound turns that into an honest "no response" instead of a permanent
- * "...". ponytail: iteration count, not a wall clock (no timer syscall in this loop);
- * generous so a slow reply is never cut off. */
-#define AI_REPLY_WAIT_ROUNDS 2000000u
-static uint32_t ai_wait_rounds = 0u;
+/* Native model inference can take minutes on a CPU-only VM. Keep the request
+ * pending and report slow inference instead of presenting it as a dead service. */
+#define AI_SLOW_REPLY_NOTICE_MS 120000u
+static uint64_t ai_wait_started_ms;
+static int ai_slow_reply_notice_sent;
+
+static void ai_wait_begin(void)
+{
+    ai_wait_started_ms = sys_uptime_ms();
+    ai_slow_reply_notice_sent = 0;
+}
 
 /* Non-blocking: drain any completed reply frame from the service and print it.
  * Called from the event loop's idle branch so the panel stays responsive. Decodes
@@ -2069,20 +2076,19 @@ static uint32_t ai_wait_rounds = 0u;
 static void ai_drain_replies(void) {
     int32_t rc = ai_ipc_poll_frame(CH_AI_RES, &ai_res_reasm);
     if (rc <= 0) {
-        /* No reply yet. If we are waiting on one, count down and report an honest
-         * timeout rather than hanging on "..." forever. */
-        if ((ai_waiting || cs_ast_pending || term_ai_pending) && ++ai_wait_rounds >= AI_REPLY_WAIT_ROUNDS) {
-            if (ai_waiting) ai_print("SUTRA AI: no response (service not running?)");
-            if (cs_ast_pending) cs_set_result("no response");
-            if (term_ai_pending) term_print("   SUTRA AI: no response");
-            ai_waiting = 0;
-            cs_ast_pending = 0;
-            term_ai_pending = 0;
-            mark_all_dirty();
+        if ((ai_waiting || cs_ast_pending || term_ai_pending) &&
+            !ai_slow_reply_notice_sent &&
+            sys_uptime_ms() - ai_wait_started_ms >= AI_SLOW_REPLY_NOTICE_MS) {
+            if (ai_waiting)
+                ai_print("SUTRA AI: still working; inference is taking longer than expected.");
+            if (cs_ast_pending) cs_set_result("inference still running");
+            if (term_ai_pending)
+                term_print("   SUTRA AI: still working; inference is slow");
+            ai_slow_reply_notice_sent = 1;
         }
         return;
     }
-    ai_wait_rounds = 0;   /* a frame arrived: restart the idle countdown (streaming) */
+    ai_wait_begin();      /* a frame arrived: restart the slow-reply timer */
     int rej = ai_decode(ai_res_reasm.buf, (uint32_t)rc, &ai_res_ast);
     ai_ipc_reasm_init(&ai_res_reasm);
     if (rej != AI_REJ_OK) {
@@ -2155,6 +2161,12 @@ static void ai_drain_replies(void) {
             line[m] = 0;
             ai_print(line);
             chatlog_append(line);   /* persist the real reply to /CHAT.LOG */
+        } else if (ai_res_ast.n_args >= 2u &&
+                   ai_res_ast.args[0].type == AI_T_U64 &&
+                   ai_res_ast.args[1].type == AI_T_U64 &&
+                   ai_res_ast.args[0].u == 0u &&
+                   ai_res_ast.args[1].u == 0u) {
+            /* Successful final marker for a streamed reply; no text to render. */
         } else if (ai_res_ast.n_args >= 1u && ai_res_ast.args[0].type == AI_T_U64) {
             ai_print(ai_res_ast.args[0].u == 0u
                      ? "SUTRA AI: ok" : "SUTRA AI: (no output; non-zero result)");
@@ -2219,7 +2231,7 @@ static void mem_continue_session(int start, const char *req) {
     if (k < 251) { p[k++] = ' '; p[k++] = ':'; p[k++] = ':'; p[k++] = ' '; }
     for (const char *c = req; *c && k < 255; c++) p[k++] = *c;
     p[k] = 0;
-    if (ai_send_prompt(p)) { ai_waiting = 1; ai_wait_rounds = 0u; ai_print("SUTRA AI: ..."); }
+    if (ai_send_prompt(p)) { ai_waiting = 1; ai_wait_begin(); ai_print("SUTRA AI: ..."); }
     else ai_print("SUTRA AI: [could not reach AI service]");
 }
 
@@ -2348,7 +2360,7 @@ static void ai_click(window_t *win, int mx, int my) {
             chatlog_begin_session();
             chatlog_append(p);   /* persist the user's line to /CHAT.LOG */
             if (ai_send_prompt(ai_chips[i])) {
-                ai_waiting = 1; ai_wait_rounds = 0u;
+                ai_waiting = 1; ai_wait_begin();
                 ai_print("SUTRA AI: ...");
             } else {
                 ai_print("SUTRA AI: [could not reach AI service]");
@@ -2410,7 +2422,7 @@ static void ai_kbd(window_t *win, char c) {
                 chatlog_append(p);   /* persist the user's line to /CHAT.LOG */
                 if (ai_send_prompt(input)) {
                     ai_waiting = 1;
-                    ai_wait_rounds = 0u;
+                    ai_wait_begin();
                     ai_print("SUTRA AI: ...");   /* awaiting service reply over IPC */
                 } else {
                     ai_print("SUTRA AI: [could not reach AI service]");

@@ -248,6 +248,17 @@ int main(void)
               "round trip: bool true");
     }
     {
+        ai_arg_t marker[2] = {0};
+        marker[0].type = AI_T_U64; marker[0].len = 8u;
+        marker[1].type = AI_T_U64; marker[1].len = 8u;
+        uint32_t n = ai_encode(AI_KIND_RESULT, 2u, 0u, marker, 2u,
+                               fr, sizeof(fr));
+        ai_ast_t a;
+        CHECK(n > 0u && ai_decode(fr, n, &a) == AI_REJ_OK &&
+              a.n_args == 2u && a.args[0].u == 0u && a.args[1].u == 0u,
+              "stream terminator: empty final RESULT uses status and more fields only");
+    }
+    {
         uint32_t n = ai_encode(AI_KIND_CANCEL, 9u, 0u, 0, 0, fr, sizeof(fr));
         ai_ast_t a;
         CHECK(n == AI_HDR_SIZE + 4u, "encode: zero-arg frame is header + 4-byte body");

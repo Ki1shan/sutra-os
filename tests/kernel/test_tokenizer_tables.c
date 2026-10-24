@@ -118,6 +118,40 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Exact chat-template token IDs from Hugging Face tokenizers 0.22.2.
+     * Special chat markers must be recognized before the text pre-tokenizer
+     * splits punctuation and words inside their spelling. */
+    {
+        static const char prompt[] =
+            "<|im_start|>system\n"
+            "Answer accurately and briefly. No OS tools are available.\n"
+            "<|im_end|>\n"
+            "<|im_start|>user\n"
+            "What is two plus two? Answer with the word four."
+            "<|im_end|>\n"
+            "<|im_start|>assistant\n"
+            "<think>\n\n</think>\n\n";
+        const uint32_t want[] = {
+            151644, 8948, 198, 16141, 29257, 323, 26753, 13, 2308, 10085,
+            7375, 525, 2500, 624, 151645, 198, 151644, 872, 198, 3838,
+            374, 1378, 5519, 1378, 30, 21806, 448, 279, 3409, 3040, 13,
+            151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271
+        };
+        uint32_t ids[64];
+        uint32_t n = 0u;
+        int rc = qwen_runtime_encode_text((const uint8_t *)prompt,
+            (uint32_t)sizeof(prompt) - 1u, &tok, ids, 64u, &n);
+        int ok = rc == QWEN_STREAM_OK && n == sizeof(want) / sizeof(want[0]);
+        for (uint32_t i = 0u; ok && i < n; i++) ok = ids[i] == want[i];
+        if (!ok) {
+            printf("  FAIL chat-template encode rc=%d count=%u want=%u\n",
+                   rc, n, (uint32_t)(sizeof(want) / sizeof(want[0])));
+            failures++;
+        } else {
+            printf("  ok   chat-template encode -> exact HF ids (%u tokens)\n", n);
+        }
+    }
+
     /* ---- code round-trips losslessly (encode then decode == input) ---- */
     {
         const char *code = "int main(void) { return x + 3; }";

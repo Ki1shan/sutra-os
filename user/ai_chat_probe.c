@@ -1,13 +1,13 @@
 /*
- * user/ai_chat_probe.c  ->  INIT.ELF for the model-PRESENT chat stress test.
+ * user/ai_chat_probe.c  ->  INIT.ELF for production-model IPC acceptance.
  *
  * Unlike ai_ipc_init.c (model-absent, asserts MODEL_UNAVAILABLE), this driver is
  * booted against a disk that carries the real SUTRA model + tokenizer. It spawns
  * /AI_SVC.ELF, sends real free-text prompts over CH_AI_REQ, and reassembles the
  * STREAMED reply: the service answers as a sequence of RESULT frames, each with
  *   args[0]=err  args[1]=1(more)/0(final)  args[2]=text chunk.
- * The driver appends args[2] until args[1]==0, then prints the whole answer to
- * serial so we can read exactly what the model said. This is the real "does it
+ * The driver appends any args[2] text until args[1]==0, then prints the whole
+ * answer to serial so we can read exactly what the model said. This is the real "does it
  * talk in the OS" test — every prompt goes through the AST REQUEST path, the
  * on-guest tokenizer, the 28-layer transformer, and back through detokenize.
  *
@@ -54,8 +54,31 @@ static char           g_reply[8192];
 
 /* Send one prompt, reassemble the streamed reply, print it. Returns 1 on a clean
  * final frame, 0 on timeout/decode error. */
-static int ask(const char *prompt, uint32_t seq) {
-    print("\n[chat] >>> ");
+static uint64_t sys_uptime_ms(void) {
+    uint64_t ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(23) : "memory");
+    return ret;
+}
+
+static int contains_ascii_case_insensitive(const char *text, const char *needle) {
+    for (uint32_t i = 0u; text[i]; i++) {
+        uint32_t j = 0u;
+        while (needle[j] && text[i + j]) {
+            char a = text[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            j++;
+        }
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
+
+static int ask(const char *channel, const char *prompt,
+               const char *expected, uint32_t seq) {
+    print("\n[chat] "); print(channel); print(" >>> ");
     print(prompt);
     print("\n");
 
@@ -70,6 +93,7 @@ static int ask(const char *prompt, uint32_t seq) {
     uint32_t rlen = 0u;
     int done = 0;
     int last_err = -1;
+    uint64_t start = sys_uptime_ms();
     /* Generous bound: full inference is many per-token vocabulary scans. The VM
      * is powered off externally if a reply never completes. */
     for (unsigned long round = 0; round < 4000000000UL && !done; round++) {
@@ -79,6 +103,13 @@ static int ask(const char *prompt, uint32_t seq) {
         int dr = ai_decode(g_res_reasm.buf, (uint32_t)rc, &reply);
         ai_ipc_reasm_init(&g_res_reasm);
         if (dr != AI_REJ_OK) { print("[chat] reply decode failed\n"); return 0; }
+        if (reply.seq == 0u) continue;
+        if (reply.seq != seq ||
+            (reply.kind != AI_KIND_RESULT && reply.kind != AI_KIND_ERROR) ||
+            reply.n_args < 2u) {
+            print("[chat] unexpected reply frame\n");
+            return 0;
+        }
         last_err = (reply.n_args > 0u) ? (int)reply.args[0].u : -1;
         int more = (reply.n_args > 1u) ? (int)reply.args[1].u : 0;
         if (reply.n_args > 2u && reply.args[2].type == AI_T_STR) {
@@ -94,7 +125,18 @@ static int ask(const char *prompt, uint32_t seq) {
     print(g_reply);
     print("\n[chat] reply_bytes="); print_num((int64_t)rlen);
     print(" err="); print_num((int64_t)last_err); print("\n");
-    return done;
+    uint64_t elapsed = sys_uptime_ms() - start;
+    if (!done || last_err != 0 || rlen == 0u ||
+        !contains_ascii_case_insensitive(g_reply, expected)) {
+        print("[chat] "); print(channel); print("_PROMPT_FAIL seq=");
+        print_num(seq); print(" elapsed_ms="); print_num((int64_t)elapsed);
+        print("\n");
+        return 0;
+    }
+    print("[chat] "); print(channel); print("_PROMPT_PASS seq=");
+    print_num(seq); print(" elapsed_ms="); print_num((int64_t)elapsed);
+    print("\n");
+    return 1;
 }
 
 void _start(void) {
@@ -107,12 +149,21 @@ void _start(void) {
     /* Let the service reach its resident loop (probe model, load tokenizer). */
     for (volatile unsigned long i = 0; i < 200000000UL; i++) { }
 
-    ask("Who are you?", 201u);
-    ask("What is 2+2?", 202u);
-    ask("What operating system are you running on?", 203u);
-    ask("Write a C function that adds two integers.", 204u);
+    int chat_ok = ask("CHAT", "What is two plus two? Answer with the word four.",
+                      "four", 201u);
+    if (!chat_ok) {
+        print("\n[chat] CHAT-AND-TERMINAL-IPC-FAIL\n");
+        sys_exit(1);
+        for (;;) { }
+    }
+    int terminal_ok = ask("TERMINAL", "Say the word four. Reply with one word.",
+                          "four", 202u);
 
-    print("\n[chat] CHAT-STRESS-DONE\n");
-    sys_exit(0);
+    if (chat_ok && terminal_ok) {
+        print("\n[chat] CHAT-AND-TERMINAL-IPC-PASS\n");
+        sys_exit(0);
+    }
+    print("\n[chat] CHAT-AND-TERMINAL-IPC-FAIL\n");
+    sys_exit(1);
     for (;;) { }
 }

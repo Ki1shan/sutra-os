@@ -427,11 +427,11 @@ uint64_t vmm_translate(uint64_t *pml4_virt, uint64_t virt)
 static uint64_t leaf_entry(uint64_t *pml4_virt, uint64_t va)
 {
     uint64_t *pdpt = next_table(pml4_virt, vmm_pml4_index(va), 0, 0);
-    if (pdpt == NULL) { extern void serial_write(const char*); serial_write("PDPT NULL\n"); return 0; }
+    if (pdpt == NULL) return 0;
     uint64_t *pd = next_table(pdpt, vmm_pdpt_index(va), 0, 0);
-    if (pd == NULL) { extern void serial_write(const char*); serial_write("PD NULL\n"); return 0; }
+    if (pd == NULL) return 0;
     uint64_t *pt = next_table(pd, vmm_pd_index(va), 0, 0);
-    if (pt == NULL) { extern void serial_write(const char*); serial_write("PT NULL\n"); return 0; }
+    if (pt == NULL) return 0;
     return pt[vmm_pt_index(va)];
 }
 

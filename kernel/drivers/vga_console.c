@@ -370,17 +370,38 @@ static void boot_blit_logo(void) {
 /* One 8x16 shared-font glyph at integer scale (color = 0x00RRGGBB). */
 static void boot_glyph(int dx, int dy, char c, uint32_t color, int scale) {
     if (c < 0) return;
-    const uint8_t *g = font_bitmap[(int)(unsigned char)c];
+    const unsigned char (*glyph)[8] = font_bitmap[(int)(unsigned char)c];
     uint32_t *px = (uint32_t *)fb->address;
-    for (int gy = 0; gy < 16; gy++)
-        for (int gx = 0; gx < 8; gx++)
-            if (g[gy] & (1 << (7 - gx)))
-                for (int sy = 0; sy < scale; sy++)
-                    for (int sx = 0; sx < scale; sx++) {
-                        int rx = dx + gx*scale + sx, ry = dy + gy*scale + sy;
-                        if (rx >= 0 && rx < (int)fb->width && ry >= 0 && ry < (int)fb->height)
-                            px[ry * fb_pixel_stride + rx] = color;
+    uint32_t cr = (color >> 16) & 0xFFu;
+    uint32_t cg = (color >> 8) & 0xFFu;
+    uint32_t cb = color & 0xFFu;
+    for (int gy = 0; gy < 16; gy++) {
+        for (int gx = 0; gx < 8; gx++) {
+            uint32_t alpha = glyph[gy][gx];
+            if (alpha == 0u) continue;
+            for (int sy = 0; sy < scale; sy++) {
+                for (int sx = 0; sx < scale; sx++) {
+                    int rx = dx + gx * scale + sx;
+                    int ry = dy + gy * scale + sy;
+                    if (rx >= 0 && rx < (int)fb->width &&
+                        ry >= 0 && ry < (int)fb->height) {
+                        uint32_t *dst = &px[ry * fb_pixel_stride + rx];
+                        if (alpha == 255u) {
+                            *dst = color;
+                        } else {
+                            uint32_t bg = *dst;
+                            uint32_t br = (bg >> 16) & 0xFFu;
+                            uint32_t bgc = (bg >> 8) & 0xFFu;
+                            uint32_t bb = bg & 0xFFu;
+                            *dst = (((cr * alpha + br * (255u - alpha)) / 255u) << 16) |
+                                   (((cg * alpha + bgc * (255u - alpha)) / 255u) << 8) |
+                                    ((cb * alpha + bb * (255u - alpha)) / 255u);
+                        }
                     }
+                }
+            }
+        }
+    }
 }
 
 static int g_boot_painted = 0;

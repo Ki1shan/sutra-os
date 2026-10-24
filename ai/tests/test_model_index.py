@@ -69,15 +69,14 @@ def test_guest_phase3_streaming_contract():
         r"#define\s+QWEN_RUNTIME_MAX_ELEMENTS\s+QWEN_RUNTIME_HIDDEN_ELEMENTS",
         header,
     )
-    assert re.search(r"#define\s+QWEN_RUNTIME_STREAM_CHUNK_ELEMENTS\s+64u", header)
+    assert re.search(r"#define\s+QWEN_RUNTIME_STREAM_CHUNK_ELEMENTS\s+1024u", header)
     assert re.search(r"g_stream_chunk\[QWEN_RUNTIME_STREAM_CHUNK_BYTES\]", guest)
     assert "g_rms_values[QWEN_RUNTIME_MAX_ELEMENTS]" in guest
     assert "g_real_weight[QWEN_RUNTIME_MAX_ELEMENTS * 2u]" in guest
     assert "add_sat_i64" in guest
     assert "qwen_runtime_stream_bf16" in guest
     assert "qwen_runtime_stream_projection_dot" in guest
-    # A projection row is read in 128-byte windows; the API rejects larger
-    # requests instead of silently allocating a full tensor.
+    # Stream callbacks stay bounded to 2 KiB while avoiding tiny per-row copies.
     assert "elements > QWEN_RUNTIME_HIDDEN_ELEMENTS" in guest
     assert "columns > QWEN_RUNTIME_HIDDEN_ELEMENTS" in guest
 
@@ -189,7 +188,7 @@ def test_guest_full_stack_traverses_every_layer_with_streamed_names():
 def test_guest_limits_are_static_and_generation_is_multi_token():
     header = (ROOT / "user" / "qwen_runtime.h").read_text(encoding="utf-8")
     guest = (ROOT / "user" / "qwen_runtime.c").read_text(encoding="utf-8")
-    assert re.search(r"#define\s+QWEN_RUNTIME_STREAM_CHUNK_ELEMENTS\s+64u", header)
+    assert re.search(r"#define\s+QWEN_RUNTIME_STREAM_CHUNK_ELEMENTS\s+1024u", header)
     assert re.search(r"#define\s+QWEN_RUNTIME_MAX_CONTEXT_TOKENS\s+32768u", header)
     assert re.search(r"#define\s+QWEN_RUNTIME_MAX_GENERATED_TOKENS\s+32768u", header)
     assert "for (uint32_t i = 0; i < token_count; i++)" in guest
@@ -204,3 +203,55 @@ def test_chat_prompt_and_generation_budget_fit_kv_cache_before_prefill():
     assert re.search(r"#define\s+QWEN_RUNTIME_KV_CACHE_TOKENS\s+2048u", header)
     assert "n_prompt > QWEN_RUNTIME_KV_CACHE_TOKENS" in service
     assert "max_tokens > QWEN_RUNTIME_KV_CACHE_TOKENS - n_prompt" in service
+
+
+def test_repeated_tensor_rows_use_cached_model_index_metadata():
+    guest = (ROOT / "user" / "qwen_runtime.c").read_text(encoding="utf-8")
+    assert "g_index_cached_name[96]" in guest
+    assert "g_index_cache_valid" in guest
+    assert "g_index_cached_offset" in guest
+    assert "g_index_cached_size" in guest
+    assert "g_index_cached_name_length = wanted_len;" in guest
+    assert "g_index_cache_valid = 0;" in guest
+    assert "g_index_cached_offset = 0u;" in guest
+
+
+def test_transformer_progress_logging_is_limited_to_prefill_positions():
+    guest = (ROOT / "user" / "qwen_runtime.c").read_text(encoding="utf-8")
+    process_position = guest.split("static int process_position(", 1)[1]
+    process_position = process_position.split(
+        "\nint qwen_runtime_stream_all_layers_controlled(", 1)[0]
+    assert process_position.count("position == 0u") == 3
+    assert 'print("[qwen] q projection complete\\n");' in process_position
+    assert 'print("[qwen] qkv projections complete\\n");' in process_position
+    assert 'print("[qwen] attention output row start=");' in process_position
+
+
+def test_slow_inference_does_not_report_service_as_stopped():
+    desktop = (ROOT / "user" / "init.c").read_text(encoding="utf-8")
+    assert "AI_SLOW_REPLY_NOTICE_MS 120000u" in desktop
+    assert "still working; inference is taking longer than expected." in desktop
+    assert "no response (service not running?)" not in desktop
+    assert "ai_wait_rounds" not in desktop
+
+
+def test_agent_prompt_keeps_tool_contract_but_uses_compact_descriptions():
+    service = (ROOT / "user" / "ai_service.c").read_text(encoding="utf-8")
+    assert "static int chat_append_tool_summary" in service
+    assert "summary[i + 1u] == ' '" in service
+    assert "ai_argspec(&tools[i], spec, sizeof spec);" in service
+    assert "!tool_auto_runnable(&tools[i])" in service
+
+
+def test_agent_prompt_uses_compact_chat_context_and_blocks_unenabled_tools():
+    service = (ROOT / "user" / "ai_service.c").read_text(encoding="utf-8")
+    assert "static int prompt_requests_tools(const char *prompt)" in service
+    assert 'int tools_enabled = prompt_requests_tools(prompt);' in service
+    assert "tools_enabled ? GEN_MAX_TOKENS : CHAT_MAX_TOKENS" in service
+    assert re.search(r"#define\s+CHAT_MAX_TOKENS\s+64u", service)
+    assert "[ai-svc] prefill_ms=" in service
+    assert "[ai-svc] logits_ms=" in service
+    assert "[ai-svc] decode_ms=" in service
+    assert "CHAT_ONLY_PREAMBLE" in service
+    assert "if (!tools_enabled)" in service
+    assert "OS tools were not enabled for this message" in service

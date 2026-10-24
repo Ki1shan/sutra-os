@@ -33,6 +33,11 @@ static uint8_t g_io[512];
 static uint8_t g_index[INDEX_MAX];
 static uint32_t g_index_length;
 static int g_index_state;
+static char g_index_cached_name[96];
+static uint32_t g_index_cached_name_length;
+static uint64_t g_index_cached_offset;
+static uint64_t g_index_cached_size;
+static int g_index_cache_valid;
 /* Token-0's bounded real embedding row; never used as an inference claim. */
 static uint8_t g_projection_hidden[QWEN_RUNTIME_HIDDEN_ELEMENTS * 2u];
 /* Static storage keeps the production arithmetic path off the guest stack. */
@@ -275,12 +280,20 @@ static uint32_t read_index(void)
 
 static int index_find(const char *wanted, uint64_t *offset, uint64_t *size)
 {
-    uint32_t n = read_index();
+    uint32_t n;
     uint32_t wanted_len = 0;
     if (!wanted || !offset || !size) { return -1; }
     while (wanted[wanted_len]) { wanted_len++; }
+    n = read_index();
     if (n < 16u || !bytes_equal(g_index, INDEX_MAGIC, INDEX_MAGIC_LEN) ||
         le32(g_index + 8u) != 1u) { return -1; }
+    if (g_index_cache_valid &&
+        wanted_len == g_index_cached_name_length &&
+        bytes_equal((const uint8_t *)g_index_cached_name, wanted, wanted_len)) {
+        *offset = g_index_cached_offset;
+        *size = g_index_cached_size;
+        return 1;
+    }
     uint32_t count = le32(g_index + 12u);
     uint32_t at = 16u;
     for (uint32_t record = 0; record < count; record++) {
@@ -300,6 +313,15 @@ static int index_find(const char *wanted, uint64_t *offset, uint64_t *size)
             bytes_equal(g_index + at, wanted, name_len)) {
             *offset = data_offset;
             *size = data_size;
+            if (wanted_len < sizeof(g_index_cached_name)) {
+                for (uint32_t i = 0u; i < wanted_len; i++)
+                    g_index_cached_name[i] = wanted[i];
+                g_index_cached_name[wanted_len] = '\0';
+                g_index_cached_name_length = wanted_len;
+                g_index_cached_offset = data_offset;
+                g_index_cached_size = data_size;
+                g_index_cache_valid = 1;
+            }
             return 1;
         }
         at += name_len;
@@ -1914,6 +1936,37 @@ int qwen_runtime_load_tokenizer(const uint8_t *blob, uint32_t len,
     return QWEN_STREAM_OK;
 }
 
+static uint32_t qwen_added_token_at(
+    const uint8_t *utf8, uint32_t bytes, uint32_t offset,
+    const struct qwen_runtime_tokenizer *tokenizer, uint32_t *match_length)
+{
+    uint32_t selected = UINT32_MAX;
+    uint32_t selected_length = 0u;
+    if (!utf8 || !tokenizer || !match_length || offset >= bytes)
+        return UINT32_MAX;
+    for (uint32_t a = 0u; a < tokenizer->added_count; a++) {
+        const struct qwen_runtime_token_entry *entry =
+            &tokenizer->added_tokens[a];
+        if (!entry->symbols || entry->length == 0u ||
+            entry->length <= selected_length ||
+            entry->length > bytes - offset)
+            continue;
+        uint32_t match = 1u;
+        for (uint32_t j = 0u; j < entry->length; j++) {
+            if (qwen_byte_symbol(utf8[offset + j]) != entry->symbols[j]) {
+                match = 0u;
+                break;
+            }
+        }
+        if (match) {
+            selected = a;
+            selected_length = entry->length;
+        }
+    }
+    *match_length = selected_length;
+    return selected;
+}
+
 int qwen_runtime_tokenize_utf8(const uint8_t *utf8, uint32_t bytes,
                                const struct qwen_runtime_tokenizer *tokenizer,
                                uint32_t *token_ids, uint32_t capacity,
@@ -1936,25 +1989,9 @@ int qwen_runtime_tokenize_utf8(const uint8_t *utf8, uint32_t bytes,
         return QWEN_STREAM_LIMIT;
     pieces = 0u;
     for (uint32_t i = 0u; i < bytes;) {
-        uint32_t selected = UINT32_MAX;
         uint32_t selected_length = 0u;
-        for (uint32_t a = 0u; a < tokenizer->added_count; a++) {
-            const struct qwen_runtime_token_entry *entry =
-                &tokenizer->added_tokens[a];
-            if (!entry->symbols || entry->length == 0u ||
-                entry->length <= selected_length || i + entry->length > bytes)
-                continue;
-            uint32_t match = 1u;
-            for (uint32_t j = 0u; j < entry->length; j++)
-                if (qwen_byte_symbol(utf8[i + j]) != entry->symbols[j]) {
-                    match = 0u;
-                    break;
-                }
-            if (match) {
-                selected = a;
-                selected_length = entry->length;
-            }
-        }
+        uint32_t selected = qwen_added_token_at(
+            utf8, bytes, i, tokenizer, &selected_length);
         if (selected != UINT32_MAX) {
             g_bpe_symbols[pieces] = 0x8000u;
             g_bpe_added[pieces] = (uint16_t)selected;
@@ -2139,7 +2176,25 @@ int qwen_runtime_encode_text(const uint8_t *utf8, uint32_t bytes,
      * runtime's other large buffers). */
     static uint32_t pids[QWEN_RUNTIME_MAX_BPE_SYMBOLS];
     while (i < bytes) {
-        uint32_t plen = qai_pretoken_step(utf8, bytes, i);
+        uint32_t special_length = 0u;
+        uint32_t special = qwen_added_token_at(
+            utf8, bytes, i, tokenizer, &special_length);
+        if (special != UINT32_MAX) {
+            if (total >= capacity) return QWEN_STREAM_LIMIT;
+            token_ids[total++] = tokenizer->added_tokens[special].token_id;
+            i += special_length;
+            continue;
+        }
+        uint32_t segment_end = bytes;
+        for (uint32_t scan = i + 1u; scan < bytes; scan++) {
+            uint32_t ignored_length = 0u;
+            if (qwen_added_token_at(utf8, bytes, scan, tokenizer,
+                                    &ignored_length) != UINT32_MAX) {
+                segment_end = scan;
+                break;
+            }
+        }
+        uint32_t plen = qai_pretoken_step(utf8, segment_end, i);
         if (plen == 0u) return QWEN_STREAM_UNSUPPORTED;   /* non-ASCII byte */
         uint32_t pn = 0u;
         int rc = qwen_runtime_tokenize_utf8(utf8 + i, plen, tokenizer,
@@ -2204,9 +2259,8 @@ int qwen_runtime_sample_logits(const int32_t *logits, uint32_t vocab_rows,
                                uint32_t top_k, int32_t temperature_q16,
                                uint32_t *state, uint32_t *token_id)
 {
-    /* A bounded integer top-k sampler.  No exp table or floating point is
-     * used: weights are a monotonic reciprocal approximation, then one
-     * weighted draw is made. */
+    /* A bounded integer top-k sampler. The fixed-point exp(-x) approximation
+     * avoids floating point; one weighted draw selects among the candidates. */
     static uint32_t candidates[256];
     static uint32_t weights[256];
     uint32_t n = 0u, total = 0u, random_value;
@@ -2230,7 +2284,16 @@ int qwen_runtime_sample_logits(const int32_t *logits, uint32_t vocab_rows,
     for (uint32_t i = 0; i < n; i++) {
         int64_t delta = (int64_t)best - logits[candidates[i]];
         uint64_t scaled = ((uint64_t)delta << 16) / (uint32_t)temperature_q16;
-        uint32_t weight = scaled >= 65535u ? 1u : 65536u - (uint32_t)scaled;
+        uint32_t weight = 1u;
+        if (scaled < 16u * 65536u) {
+            uint64_t denominator = 65536u + scaled / 32u;
+            uint32_t factor_q16 = (uint32_t)((1ull << 32) / denominator);
+            uint32_t exp_q16 = 65536u;
+            for (uint32_t step = 0u; step < 32u; step++)
+                exp_q16 = (uint32_t)(((uint64_t)exp_q16 * factor_q16 +
+                                      32768u) >> 16);
+            if (exp_q16 != 0u) weight = exp_q16;
+        }
         weights[i] = weight;
         if (UINT32_MAX - total < weight) total = UINT32_MAX;
         else total += weight;
@@ -2311,6 +2374,11 @@ void qwen_runtime_restart(void)
     g_model_cursor_valid = 0;
     g_index_length = 0u;
     g_index_state = 0;
+    g_index_cached_name[0] = '\0';
+    g_index_cached_name_length = 0u;
+    g_index_cached_offset = 0u;
+    g_index_cached_size = 0u;
+    g_index_cache_valid = 0;
     g_resident_tensor_count = 0u;
     g_resident_chunk_length = 0u;
     g_resident_chunk_offset = 0u;
@@ -2409,7 +2477,7 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             return result;
         }
     }
-    print("[qwen] q projection complete\n");
+    if (position == 0u) print("[qwen] q projection complete\n");
     layer_name(name, layer, ".self_attn.k_proj.weight");
     for (uint32_t r = 0u; r < QWEN_RUNTIME_KV_ELEMENTS; r++) {
         if ((r & 31u) == 0u) {
@@ -2438,7 +2506,7 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             return result;
         }
     }
-    print("[qwen] qkv projections complete\n");
+    if (position == 0u) print("[qwen] qkv projections complete\n");
     layer_name(name, layer, ".self_attn.q_norm.weight");
     if (!stream_q16_vector(name, QWEN_RUNTIME_HEAD_DIM, g_q_norm_weight))
         return QWEN_STREAM_NOT_FOUND;
@@ -2469,7 +2537,7 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             if (checkpoint_result != QWEN_STREAM_OK)
                 return checkpoint_result;
         }
-        if ((r & 127u) == 0u) {
+        if (position == 0u && (r & 127u) == 0u) {
             print("[qwen] attention output row start=");
             print_u64(r);
             print("\n");

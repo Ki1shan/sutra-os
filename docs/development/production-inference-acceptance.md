@@ -129,3 +129,96 @@ one-token native pass is only compute/transport evidence; it does not prove
 useful text generation, full-context prefill performance, or UI rendering.
 Repeat the desktop acceptance on a VM host with hardware acceleration, or
 optimize prefill before treating the user-facing inference path as accepted.
+
+## VirtualBox acceptance (2026-10-23)
+
+The BF16 model package passed manifest/hash validation. Fresh 4 GiB resident
+profiles passed the native production inference gate in both VirtualBox BIOS
+and UEFI on an Intel i5-11260H host with hardware virtualization enabled. Each
+run completed all 28 layers, processed all 151,936 vocabulary rows, and
+delivered one model-generated token through COM2 with a matching DONE response.
+
+These are native inference/firmware/model-disk checks, not desktop-chat proof.
+Neither Chat nor the standard terminal has yet been accepted with a
+user-visible production-model reply. The build used the repository's host-GCC
+fallback, not the x86_64 cross-compiler.
+
+Explicit OS/project-action prompts retain every implemented tool name,
+argument schema, and approval marker while including only the first complete
+sentence of each tool description. Ordinary chat prompts instead use a compact
+tool-free system context; any attempted tool directive in that mode is refused.
+This keeps the action registry out of routine conversational prefill without
+allowing unenabled actions. `production_chat_ipc_acceptance_test.py` boots the
+production service with the real-model IPC probe and requires non-empty,
+model-generated answers to two arithmetic prompts through the same request and
+response IPC path used by both desktop Chat and the standard terminal:
+
+```sh
+export SUTRA_APPROVAL_KEY_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export SUTRA_MODEL_RAM_MB=4096
+export SUTRA_MODEL_INIT_ELF=user/ai_chat_probe.elf
+scripts/run_model.sh vbox-bios --prepare-only
+python3 tests/integration/production_chat_ipc_acceptance_test.py --timeout 1200
+```
+
+An earlier attempt did not pass: the first arithmetic prompt tokenized to 86
+tokens in chat-only mode (previously 1,089 with the tool registry), but the
+20-minute run completed transformer layer 0 and entered layer 1 without
+delivering either reply. The test VM was powered off and the production
+`INIT.ELF` was restored to the model disk. The inference path is therefore
+still too slow for an accepted user-facing reply on this host. A passing IPC
+probe would validate the shared service path, but not visual desktop-widget
+rendering, which remains a separate acceptance check.
+
+### Mouse-tested VirtualBox BIOS probe (2026-10-23)
+
+The `sutra_mouse_test` VM was kept at 4096 MiB, one CPU, USB tablet, and xHCI.
+The first updated boot exposed a performance problem in demand paging:
+`leaf_entry()` printed `PT NULL` for expected unmapped BSS pages while the
+1.19 GB resident model was being loaded. Those lookups now return quietly;
+allocation failures still fail the user-range check. Per-token projection and
+attention-row progress messages were also limited to the first prefill
+position, while layer progress and error diagnostics remain.
+
+On the next boot, the serial log contained no `PT NULL` storm, confirmed the
+full 1,192,135,096-byte model resident in RAM, and completed all 28 layers of
+the 64-token chat prompt prefill. At approximately 43 minutes from VM start,
+the model was still decoding and no answer or `CHAT_PROMPT_PASS` marker had
+been captured. The probe was stopped for further changes. This is evidence
+that the full-model path runs, not evidence of an accepted useful reply; local
+VirtualBox Chat/terminal inference remains too slow for release.
+
+Ordinary chat and terminal turns now have a 64-token generation ceiling to
+bound replies when the model does not emit EOS. Tool-enabled turns retain the
+256-token budget so structured tool directives are not prematurely clipped.
+The cap is covered by the focused source-contract test, but has not yet passed
+the real-model IPC acceptance probe. Native production inference and visual
+Chat rendering are still separate acceptance gates.
+
+The final production disk was then booted in the visible `sutra_mouse_test`
+VM with the bounded chat service. Serial confirmed `INIT DONE`, the complete
+model resident in RAM, and tokenizer tables loaded. This verifies service
+startup and model availability only; a useful Chat/terminal answer has not
+been captured, so the user-facing inference release gate remains open.
+
+### Sampler and guest IPC follow-up (2026-10-24)
+
+The bounded fixed-point `exp(-x)` sampler regression, full `make test` suite,
+and focused Python tests passed. A fresh isolated model disk was then booted
+on the preserved `sutra_mouse_test` BIOS/USB-tablet profile. The 40-token Chat
+prompt completed prefill in 96,240 ms; the full text-inference pass, including
+eight generated tokens, took 118,100 ms according to the service. The real
+Chat IPC response was non-empty but not meaningful (escaped Cyrillic bytes and
+punctuation); the probe reported `CHAT_PROMPT_FAIL` after 176,900 ms. It
+stopped before submitting the terminal prompt, so terminal inference was not
+tested in this run. See
+`../../build/sutra_mouse_test-chat-exp.serial.log`.
+
+A separate top-k=1 diagnostic was attempted on another isolated disk, but
+timed out at 20 minutes before completing prefill (the last recorded progress
+was transformer layer 12). This does not distinguish sampler behavior from
+guest logits/model arithmetic. See
+`../../build/sutra_mouse_test-chat-greedy.serial.log`. The diagnostic-only
+top-k override was reverted; the production sampler remains top-k 20. Useful
+user-facing model inference and acceptable response latency remain unverified,
+so the release gate is still open.
