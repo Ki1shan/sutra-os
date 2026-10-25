@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
@@ -10,11 +11,19 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VM_NAME = "sutra-os-model-bios"
-DISK = ROOT / "build" / "model-disk.img"
-VDI = ROOT / "build" / "sutra-os-model-bios.vdi"
-DISK_STAMP = ROOT / "build" / "sutra-os-model-bios.vdi.sha256"
-SERIAL_LOG = ROOT / "build" / "sutra-os-model-bios-serial.log"
+VM_NAME = os.environ.get("SUTRA_MODEL_VM", "sutra-os-model-bios")
+
+
+def configured_path(name, default):
+    path = Path(os.environ.get(name, default))
+    return path if path.is_absolute() else ROOT / path
+
+
+DISK = configured_path("SUTRA_MODEL_DISK", "build/model-disk.img")
+VDI = ROOT / "build" / (VM_NAME + ".vdi")
+DISK_STAMP = VDI.with_suffix(VDI.suffix + ".sha256")
+SERIAL_LOG = configured_path(
+    "SUTRA_MODEL_SERIAL", "build/" + VM_NAME + "-serial.log")
 PASS_MARKERS = (
     "[qwen] model FULLY RESIDENT in RAM:",
     "[ai-svc] model package present",
@@ -36,6 +45,15 @@ def vbox_manage():
     configured = shutil.which("VBoxManage") or shutil.which("VBoxManage.exe")
     if configured:
         return configured
+    if os.name == "nt":
+        install_path = os.environ.get("VBOX_MSI_INSTALL_PATH")
+        candidates = [Path(r"C:\Program Files\Oracle\VirtualBox")]
+        if install_path:
+            candidates.insert(0, Path(install_path))
+        for directory in candidates:
+            executable = directory / "VBoxManage.exe"
+            if executable.is_file():
+                return str(executable)
     for path in (
         Path("/mnt/c/Program Files/Oracle/VirtualBox/VBoxManage.exe"),
         Path("/mnt/c/Program Files/VirtualBox/VBoxManage.exe"),
@@ -81,6 +99,29 @@ def fail(message):
     if tail:
         print("Guest serial diagnostics:\n" + tail)
     return 1
+
+
+def windows_to_wsl_path(path):
+    drive, tail = os.path.splitdrive(str(Path(path).resolve()))
+    if not drive:
+        raise ValueError("expected a Windows drive path for WSL mcopy")
+    return "/mnt/%s/%s" % (drive[0].lower(), tail.lstrip("\\/").replace("\\", "/"))
+
+
+def copy_probe_init(probe_copy):
+    mcopy = shutil.which("mcopy")
+    if mcopy:
+        command = [mcopy, "-o", "-i", str(DISK), "::/INIT.ELF", str(probe_copy)]
+    elif os.name == "nt" and shutil.which("wsl.exe"):
+        command = [
+            "wsl.exe", "-d", os.environ.get("SUTRA_WSL_DISTRO", "Ubuntu"),
+            "--", "mcopy", "-o", "-i", windows_to_wsl_path(DISK),
+            "::/INIT.ELF", windows_to_wsl_path(probe_copy),
+        ]
+    else:
+        return None
+    return subprocess.run(
+        command, cwd=ROOT, capture_output=True, text=True, check=False)
 
 
 def main():
@@ -130,17 +171,13 @@ def main():
               info.get("VMState", "unknown"), file=sys.stderr)
         return 2
 
-    mcopy = shutil.which("mcopy")
-    if not mcopy:
-        print("UNAVAILABLE: mcopy is required to verify the probe INIT.ELF",
-              file=sys.stderr)
-        return 2
     probe_copy = ROOT / "build" / "production-chat-probe-init.elf"
     try:
-        copied = subprocess.run(
-            [mcopy, "-o", "-i", str(DISK), "::/INIT.ELF", str(probe_copy)],
-            cwd=ROOT, capture_output=True, text=True, check=False,
-        )
+        copied = copy_probe_init(probe_copy)
+        if copied is None:
+            print("UNAVAILABLE: mcopy or Windows WSL is required to verify the probe INIT.ELF",
+                  file=sys.stderr)
+            return 2
         if copied.returncode or not probe_copy.is_file():
             print("UNAVAILABLE: model disk does not contain the IPC acceptance INIT.ELF",
                   file=sys.stderr)

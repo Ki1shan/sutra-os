@@ -370,7 +370,8 @@ def qwen3_host_generate(
         rope_theta: float = 1_000_000.0, epsilon: float = 1e-6,
         should_stop: Optional[Callable[[], None]] = None,
         return_full_logits: bool = False,
-        return_hidden: bool = False) -> dict:
+        return_hidden: bool = False,
+        return_layer_hidden: bool = False) -> dict:
     """Run all 28 Qwen3 layers and greedily generate bounded host tokens.
 
     Every projection and tied-lm-head read is streamed from the safetensors
@@ -414,6 +415,7 @@ def qwen3_host_generate(
     logit_checksums, argmax_logits = [], []
     full_logits = []
     final_hidden = []
+    layer_hidden = []
     for _ in range(max_new_tokens):
         if should_stop is not None:
             should_stop()
@@ -485,6 +487,8 @@ def qwen3_host_generate(
                 reader, f"{prefix}.mlp.down_proj.weight", mixed,
                 hidden_size, chunk_rows, should_stop)
             hidden = hidden + down
+            if return_layer_hidden:
+                layer_hidden.append(hidden[-1].astype(np.float32).tolist())
         final_norm = _numpy_bf16(reader.read_tensor_bytes("model.norm.weight"))
         hidden = _numpy_rms_norm(hidden, final_norm, epsilon)
         if return_full_logits:
@@ -520,6 +524,8 @@ def qwen3_host_generate(
         result["full_logits"] = full_logits
     if return_hidden:
         result["final_hidden"] = final_hidden
+    if return_layer_hidden:
+        result["layer_hidden"] = layer_hidden
     return result
 
 

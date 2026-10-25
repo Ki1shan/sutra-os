@@ -81,10 +81,10 @@ enum qwen_runtime_resident_state {
      QWEN_RUNTIME_TOKENIZER_INPUT_NFC | \
      QWEN_RUNTIME_TOKENIZER_INPUT_PRETOKENIZED)
 
-/* The fixed-point attention implementation clamps exp(-x) to x <= 8 and
- * bounds the polynomial approximation error to 1/128 in probability units.
- * This is an engineering bound, not a claim of bit-identical BF16 output. */
-#define QWEN_RUNTIME_SOFTMAX_CLAMP_Q16 (8 * 65536)
+/* Fixed-point exp(-x) is clamped at 12, where the omitted probability is
+ * below 0.000007; the polynomial is an engineering approximation, not a
+ * claim of bit-identical BF16 output. */
+#define QWEN_RUNTIME_SOFTMAX_CLAMP_Q16 (12 * 65536)
 #define QWEN_RUNTIME_SOFTMAX_MAX_ERROR_Q16 512u
 
 enum qwen_runtime_stream_result {
@@ -153,8 +153,10 @@ struct qwen_runtime_tokenizer {
 /*
  * Read BF16 elements from MODEL.BF1 in bounded windows. `element_offset` and
  * `elements` are tensor-relative; the callback offset is relative to this
- * request, sees at most 64 elements, and must not retain the window. A
- * request is bounded to one 1024-element hidden vector.
+ * request, sees at most 1024 elements, and must not retain the window. In
+ * full-resident mode the callback reads directly from the model buffer;
+ * otherwise it reads from the shared resident window. A request is bounded
+ * to one 1024-element hidden vector.
  */
 int qwen_runtime_stream_bf16(const char *name, uint64_t element_offset,
                              uint32_t elements, qwen_runtime_bf16_chunk_fn fn,
@@ -266,6 +268,11 @@ int qwen_runtime_decode_tokens(const struct qwen_runtime_tokenizer *tokenizer,
 int qwen_runtime_sample_logits(const int32_t *logits, uint32_t vocab_rows,
                                uint32_t top_k, int32_t temperature_q16,
                                uint32_t *state, uint32_t *token_id);
+
+/* SiLU activation for signed Q16.16 inputs. */
+int32_t qwen_runtime_silu_q16(int32_t value);
+/* Compute sine and cosine for a Q16.16 radian angle with range reduction. */
+int qwen_runtime_sincos_q16(int32_t angle, int32_t *sine, int32_t *cosine);
 
 /* Execute all 28 decoder layers with streamed per-layer names and causal
  * bounded softmax. `out` receives token_count * HIDDEN_ELEMENTS Q16 values. */

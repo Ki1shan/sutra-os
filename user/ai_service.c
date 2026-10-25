@@ -580,6 +580,18 @@ static int native_hidden_chunk(uint32_t offset, const uint8_t *bytes,
     return 1;
 }
 
+#if defined(QWEN_GUEST_HIDDEN_DUMP)
+static void dump_guest_hidden_q16(const int32_t *hidden)
+{
+    print("[diagnostic] hidden_q16=");
+    for (uint32_t i = 0u; i < QWEN_RUNTIME_HIDDEN_ELEMENTS; i++) {
+        if (i != 0u) print(",");
+        print_i64((int64_t)hidden[i]);
+    }
+    print("\n[diagnostic] hidden_q16_end\n");
+}
+#endif
+
 static uint32_t native_le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -1051,6 +1063,10 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
         g_native_active_request = 0u;
         return g_native_transport_failed ? 0 : 1;
     }
+#if defined(QWEN_GUEST_HIDDEN_DUMP)
+    if (request.token_count == 1u && request.token_ids[0] == 151644u)
+        dump_guest_hidden_q16(g_native_full_hidden);
+#endif
     ai_native_response_t stage;
     stage.request_id = request.request_id;
     stage.kind = AI_NATIVE_DONE;

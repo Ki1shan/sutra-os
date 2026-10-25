@@ -94,9 +94,10 @@ static int ask(const char *channel, const char *prompt,
     int done = 0;
     int last_err = -1;
     uint64_t start = sys_uptime_ms();
-    /* Generous bound: full inference is many per-token vocabulary scans. The VM
-     * is powered off externally if a reply never completes. */
-    for (unsigned long round = 0; round < 4000000000UL && !done; round++) {
+    /* Bound the wait by guest time, not a CPU-speed-dependent poll count. */
+    for (uint64_t round = 0u; !done; round++) {
+        if ((round & 1023u) == 0u &&
+            sys_uptime_ms() - start >= 2700000u) break;
         int32_t rc = ai_ipc_poll_frame(CH_AI_RES, &g_res_reasm);
         if (rc <= 0) { sys_yield(); continue; }
         ai_ast_t reply;

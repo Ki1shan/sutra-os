@@ -82,18 +82,25 @@ static int32_t g_sequence_hidden[QWEN_RUNTIME_MAX_CONTEXT_TOKENS]
                               [QWEN_RUNTIME_HIDDEN_ELEMENTS];
 static int32_t g_sequence_norm[QWEN_RUNTIME_HIDDEN_ELEMENTS];
 
-/* Q16.16 frequencies for theta=1,000,000 and a 128-wide RoPE head.  The
- * table is deliberately static: generating it with libm would reintroduce an
- * FPU dependency into the freestanding guest. */
-static const uint32_t g_rope_frequency_q16[QWEN_RUNTIME_HEAD_DIM / 2u] = {
-    65536u, 62171u, 58978u, 55948u, 53073u, 50346u, 47759u, 45305u,
-    42977u, 40769u, 38674u, 36687u, 34802u, 33014u, 31318u, 29709u,
-    28182u, 26734u, 25361u, 24057u, 22820u, 21646u, 20532u, 19475u,
-    18473u, 17522u, 16620u, 15764u, 14957u, 14188u, 13459u, 12766u,
-    12109u, 11486u, 10895u, 10334u, 9798u, 9290u, 8807u, 8348u,
-    7917u, 7507u, 7118u, 6750u, 6399u, 6068u, 5754u, 5458u,
-    5176u, 4910u, 4659u, 4420u, 4196u, 3985u, 3786u, 3598u,
-    3413u, 3238u, 3072u, 2914u, 2763u, 2620u, 2484u, 2354u
+/* Q32.32 inverse frequencies: theta^(-2*i/128), as in Qwen3's RoPE.
+ * Keeping the table in Q32 preserves low frequencies at long positions. */
+static const uint64_t g_rope_frequency_q32[QWEN_RUNTIME_HEAD_DIM / 2u] = {
+    4294967296ull, 3461065842ull, 2789072870ull, 2247552584ull,
+    1811172691ull, 1459519364ull, 1176142277ull, 947785066ull,
+    763765191ull, 615474212ull, 495975086ull, 399677648ull,
+    322077110ull, 259543323ull, 209150959ull, 168542667ull,
+    135818791ull, 109448512ull, 88198228ull, 71073853ull,
+    57274309ull, 46154055ull, 37192884ull, 29971595ull,
+    24152376ull, 19463004ull, 15684109ull, 12638917ull,
+    10184973ull, 8207481ull, 6613934ull, 5329787ull,
+    4294967ull, 3461066ull, 2789073ull, 2247553ull,
+    1811173ull, 1459519ull, 1176142ull, 947785ull,
+    763765ull, 615474ull, 495975ull, 399678ull,
+    322077ull, 259543ull, 209151ull, 168543ull,
+    135819ull, 109449ull, 88198ull, 71074ull,
+    57274ull, 46154ull, 37193ull, 29972ull,
+    24152ull, 19463ull, 15684ull, 12639ull,
+    10185ull, 8207ull, 6614ull, 5330ull
 };
 
 static int projection_hidden_chunk(uint32_t element_offset, const uint8_t *bytes,
@@ -744,8 +751,6 @@ static int32_t q16_mul(int32_t a, int32_t b)
 
 static uint16_t fixture_le16(const uint8_t *p);
 
-/* One shared window is sufficient for all streaming users. */
-static uint8_t g_stream_chunk[QWEN_RUNTIME_STREAM_CHUNK_BYTES];
 static int g_model_fd = -1;
 static uint64_t g_model_payload_start;
 static uint64_t g_model_cursor;
@@ -754,6 +759,7 @@ static int g_model_cursor_valid;
  * This is the resident layer-loading window. It is deliberately shared by
  * all tensor consumers so a sequential matrix pass reads each window once. */
 static uint8_t g_resident_chunk[QWEN_RUNTIME_RESIDENT_CHUNK_BYTES];
+static const uint8_t *g_resident_chunk_data;
 static char g_resident_name[96];
 static uint64_t g_resident_tensor_offset;
 static uint64_t g_resident_tensor_size;
@@ -1033,12 +1039,10 @@ static int resident_read_window(const char *name, uint64_t tensor_offset,
     if (absolute > UINT32_MAX || (uint64_t)length > UINT32_MAX - absolute)
         return QWEN_STREAM_OFFSET;
     if (g_model_fully_resident) {
-        /* Serve from the resident RAM image — no disk touch. absolute is a
-         * file-absolute offset and g_model_ram holds the file from offset 0. */
+        /* Serve directly from the resident RAM image — no disk touch or copy. */
         if ((uint64_t)absolute + length > g_model_ram_len)
             return QWEN_STREAM_IO;
-        for (uint32_t i = 0u; i < length; i++)
-            g_resident_chunk[i] = g_model_ram[absolute + i];
+        g_resident_chunk_data = g_model_ram + absolute;
     } else {
         if (!g_model_cursor_valid || g_model_cursor != absolute) {
             if (!seek_fd(g_model_fd, absolute)) {
@@ -1050,6 +1054,7 @@ static int resident_read_window(const char *name, uint64_t tensor_offset,
             g_model_cursor_valid = 0;
             return QWEN_STREAM_IO;
         }
+        g_resident_chunk_data = g_resident_chunk;
         g_model_cursor = absolute + length;
         g_model_cursor_valid = 1;
     }
@@ -1109,18 +1114,17 @@ static int stream_bf16_limited(const char *name, uint64_t element_offset,
         window = (uint32_t)(cached_end - byte_offset);
         if ((uint64_t)window > byte_count) window = (uint32_t)byte_count;
         if ((window & 1u) != 0u) window--;
-        if (window == 0u) return QWEN_STREAM_LIMIT;
+        if (window == 0u || !g_resident_chunk_data)
+            return QWEN_STREAM_LIMIT;
         for (uint32_t delivered = 0u; delivered < window;
              delivered += QWEN_RUNTIME_STREAM_CHUNK_BYTES) {
             uint32_t chunk = window - delivered;
             if (chunk > QWEN_RUNTIME_STREAM_CHUNK_BYTES)
                 chunk = QWEN_RUNTIME_STREAM_CHUNK_BYTES;
-            for (uint32_t i = 0u; i < chunk; i++)
-                g_stream_chunk[i] = g_resident_chunk[
-                    (uint32_t)(byte_offset - g_resident_chunk_offset) +
-                    delivered + i];
+            const uint8_t *data = g_resident_chunk_data +
+                (uint32_t)(byte_offset - g_resident_chunk_offset) + delivered;
             if (!fn((request_bytes + delivered) / 2u,
-                    g_stream_chunk, chunk / 2u, context)) {
+                    data, chunk / 2u, context)) {
                 runtime_stage("model callback failed", QWEN_STREAM_IO);
                 return QWEN_STREAM_IO;
             }
@@ -1211,19 +1215,29 @@ static int ffn_dot_chunk(uint32_t element_offset, const uint8_t *bytes,
     return 1;
 }
 
-static int32_t q16_silu(int32_t value)
+static int32_t q16_exp_neg(int32_t value);
+
+static int32_t q16_reciprocal_unit(int32_t value)
 {
-    /*
-     * A bounded integer SiLU approximation. The linear sigmoid segment is
-     * sufficient for this gate and avoids a floating-point or large lookup
-     * table in the freestanding guest.
-     */
-    int64_t sigmoid;
-    if (value <= -8 * 65536) return 0;
-    if (value >= 8 * 65536) return value;
-    sigmoid = 32768 + ((int64_t)value >> 3);
-    if (sigmoid < 0) sigmoid = 0;
-    if (sigmoid > 65536) sigmoid = 65536;
+    int32_t reciprocal = 98304 - (value >> 1);
+    for (uint32_t i = 0u; i < 3u; i++) {
+        int32_t correction = 131072 - q16_mul(value, reciprocal);
+        reciprocal = q16_mul(reciprocal, correction);
+    }
+    return reciprocal;
+}
+
+int32_t qwen_runtime_silu_q16(int32_t value)
+{
+    uint32_t magnitude;
+    int32_t exp_negative, reciprocal, sigmoid;
+    if (value <= -QWEN_RUNTIME_SOFTMAX_CLAMP_Q16) return 0;
+    if (value >= QWEN_RUNTIME_SOFTMAX_CLAMP_Q16) return value;
+    magnitude = value < 0 ? (uint32_t)(-(int64_t)value) : (uint32_t)value;
+    exp_negative = q16_exp_neg((int32_t)magnitude);
+    reciprocal = q16_reciprocal_unit(65536 + exp_negative);
+    sigmoid = value >= 0 ? reciprocal :
+                           q16_mul(exp_negative, reciprocal);
     return q16_mul(value, sat_i32(sigmoid));
 }
 
@@ -1267,7 +1281,7 @@ int qwen_runtime_stream_ffn_swiglu(const uint8_t *hidden_bf16,
                              row, QWEN_RUNTIME_HIDDEN_ELEMENTS,
                              g_ffn_hidden, &g_ffn_up[row]);
         if (result != QWEN_STREAM_OK) return result;
-        g_ffn_activation[row] = q16_mul(q16_silu(g_ffn_gate[row]),
+        g_ffn_activation[row] = q16_mul(qwen_runtime_silu_q16(g_ffn_gate[row]),
                                          g_ffn_up[row]);
     }
     return ffn_row_dot("model.layers.0.mlp.down_proj.weight", 0u,
@@ -1491,7 +1505,8 @@ static int32_t q16_sin_small(int32_t angle)
     int64_t x3 = (x2 * x) >> 16;
     int64_t x5 = (x3 * x2) >> 16;
     int64_t x7 = (x5 * x2) >> 16;
-    return sat_i32(x - x3 / 6 + x5 / 120 - x7 / 5040);
+    int64_t x9 = (x7 * x2) >> 16;
+    return sat_i32(x - x3 / 6 + x5 / 120 - x7 / 5040 + x9 / 362880);
 }
 
 static int32_t q16_cos_small(int32_t angle)
@@ -1500,23 +1515,46 @@ static int32_t q16_cos_small(int32_t angle)
     int64_t x2 = (x * x) >> 16;
     int64_t x4 = (x2 * x2) >> 16;
     int64_t x6 = (x4 * x2) >> 16;
-    return sat_i32(65536 - x2 / 2 + x4 / 24 - x6 / 720);
+    int64_t x8 = (x6 * x2) >> 16;
+    return sat_i32(65536 - x2 / 2 + x4 / 24 - x6 / 720 + x8 / 40320);
+}
+
+int qwen_runtime_sincos_q16(int32_t angle, int32_t *sine, int32_t *cosine)
+{
+    const int64_t pi = 205887;
+    const int64_t half_pi = 102944;
+    const int64_t two_pi = 411775;
+    if (!sine || !cosine) return QWEN_STREAM_BAD_ARGUMENT;
+
+    int64_t reduced = angle;
+    while (reduced > pi) reduced -= two_pi;
+    while (reduced < -pi) reduced += two_pi;
+
+    int32_t cosine_sign = 1;
+    if (reduced > half_pi) {
+        reduced = pi - reduced;
+        cosine_sign = -1;
+    } else if (reduced < -half_pi) {
+        reduced = -pi - reduced;
+        cosine_sign = -1;
+    }
+
+    *sine = q16_sin_small((int32_t)reduced);
+    *cosine = cosine_sign * q16_cos_small((int32_t)reduced);
+    return QWEN_STREAM_OK;
 }
 
 static void qwen_rope(int32_t *values, uint32_t heads, uint32_t position)
 {
-    const int32_t pi = 205887;
-    const int32_t two_pi = 411775;
     const uint32_t half = QWEN_RUNTIME_HEAD_DIM / 2u;
     for (uint32_t head = 0u; head < heads; head++) {
         uint32_t base = head * QWEN_RUNTIME_HEAD_DIM;
         for (uint32_t i = 0u; i < half; i++) {
-            int32_t angle = (int32_t)((uint64_t)position *
-                                      g_rope_frequency_q16[i]);
-            while (angle > pi) angle -= two_pi;
-            while (angle < -pi) angle += two_pi;
-            int32_t sine = q16_sin_small(angle);
-            int32_t cosine = q16_cos_small(angle);
+            int32_t angle = (int32_t)(
+                ((uint64_t)position * g_rope_frequency_q32[i] + 32768ull) >>
+                16);
+            int32_t sine, cosine;
+            (void)qwen_runtime_sincos_q16(angle, &sine, &cosine);
             int32_t left = values[base + i];
             int32_t right = values[base + half + i];
             values[base + i] = sat_i32((int64_t)q16_mul(left, cosine) -
@@ -2372,6 +2410,7 @@ void qwen_runtime_restart(void)
     g_model_payload_start = 0u;
     g_model_cursor = 0u;
     g_model_cursor_valid = 0;
+    g_resident_chunk_data = 0;
     g_index_length = 0u;
     g_index_state = 0;
     g_index_cached_name[0] = '\0';
@@ -2448,6 +2487,21 @@ static int runtime_checkpoint(qwen_runtime_checkpoint_fn checkpoint,
 {
     return checkpoint ? checkpoint(context) : QWEN_STREAM_OK;
 }
+
+#if defined(QWEN_GUEST_HIDDEN_DUMP)
+static void dump_q16_vector(const char *name, const int32_t *values,
+                            uint32_t count)
+{
+    print("[diagnostic] ");
+    print(name);
+    print("=");
+    for (uint32_t i = 0u; i < count; i++) {
+        if (i != 0u) print(",");
+        print_i64((int64_t)values[i]);
+    }
+    print("\n");
+}
+#endif
 
 /* One token through one decoder layer, operating on the HIDDEN-wide Q16
  * residual `hidden` (in/out). Writes this position's K/V into the persistent
@@ -2552,10 +2606,24 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             return result;
         }
         hidden[r] = sat_i32((int64_t)hidden[r] + value);
+        g_ffn_gate[r] = value;
     }
+#if defined(QWEN_GUEST_HIDDEN_DUMP)
+    if (layer == 11u && position == 39u) {
+        dump_q16_vector("layer11.attention", g_ffn_gate,
+                        QWEN_RUNTIME_HIDDEN_ELEMENTS);
+        dump_q16_vector("layer11.attention_residual", hidden,
+                        QWEN_RUNTIME_HIDDEN_ELEMENTS);
+    }
+#endif
     layer_name(name, layer, ".post_attention_layernorm.weight");
     if (!stream_q16_norm_named(name, hidden, g_sequence_norm))
         return QWEN_STREAM_NOT_FOUND;
+#if defined(QWEN_GUEST_HIDDEN_DUMP)
+    if (layer == 11u && position == 39u)
+        dump_q16_vector("layer11.post_attention_norm", g_sequence_norm,
+                        QWEN_RUNTIME_HIDDEN_ELEMENTS);
+#endif
     layer_name(name, layer, ".mlp.gate_proj.weight");
     for (uint32_t r = 0u; r < QWEN_RUNTIME_FFN_ELEMENTS; r++) {
         if ((r & 31u) == 0u) {
@@ -2583,8 +2651,19 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             runtime_stage("ffn up projection failed", result);
             return result;
         }
-        g_ffn_activation[r] = q16_mul(q16_silu(g_ffn_gate[r]), g_ffn_up[r]);
+        g_ffn_activation[r] = q16_mul(
+            qwen_runtime_silu_q16(g_ffn_gate[r]), g_ffn_up[r]);
     }
+#if defined(QWEN_GUEST_HIDDEN_DUMP)
+    if (layer == 11u && position == 39u) {
+        dump_q16_vector("layer11.mlp_gate", g_ffn_gate,
+                        QWEN_RUNTIME_FFN_ELEMENTS);
+        dump_q16_vector("layer11.mlp_up", g_ffn_up,
+                        QWEN_RUNTIME_FFN_ELEMENTS);
+        dump_q16_vector("layer11.mlp_activation", g_ffn_activation,
+                        QWEN_RUNTIME_FFN_ELEMENTS);
+    }
+#endif
     layer_name(name, layer, ".mlp.down_proj.weight");
     for (uint32_t r = 0u; r < QWEN_RUNTIME_HIDDEN_ELEMENTS; r++) {
         int32_t value;
@@ -2599,8 +2678,16 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             runtime_stage("ffn down projection failed", result);
             return result;
         }
+#if defined(QWEN_GUEST_HIDDEN_DUMP)
+        if (layer == 11u && position == 39u) g_sequence_norm[r] = value;
+#endif
         hidden[r] = sat_i32((int64_t)hidden[r] + value);
     }
+#if defined(QWEN_GUEST_HIDDEN_DUMP)
+    if (layer == 11u && position == 39u)
+        dump_q16_vector("layer11.mlp_down", g_sequence_norm,
+                        QWEN_RUNTIME_HIDDEN_ELEMENTS);
+#endif
     return QWEN_STREAM_OK;
 }
 
@@ -2634,6 +2721,19 @@ int qwen_runtime_stream_all_layers_controlled(
                 g_sequence_hidden[token], checkpoint, context);
             if (result != QWEN_STREAM_OK) return result;
         }
+#if defined(QWEN_GUEST_HIDDEN_DUMP)
+        {
+            const int32_t *hidden = g_sequence_hidden[token_count - 1u];
+            print("[diagnostic] layer_q16_");
+            print_u64(layer);
+            print("=");
+            for (uint32_t i = 0u; i < QWEN_RUNTIME_HIDDEN_ELEMENTS; i++) {
+                if (i != 0u) print(",");
+                print_i64((int64_t)hidden[i]);
+            }
+            print("\n");
+        }
+#endif
         print("[qwen] full layer complete=");
         print_u64(layer);
         print("\n");

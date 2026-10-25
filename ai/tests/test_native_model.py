@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 import struct
 try:
     import pytest  # real pytest for the full-gate run (python -m pytest ...)
@@ -40,6 +41,24 @@ from ai.native.reference import (bf16_matmul, bf16_to_float, float_to_bf16,
                                  tokenizer_special_tokens)
 
 ROOT = Path(__file__).parents[2]
+
+
+def test_guest_rope_frequency_table_matches_model_config():
+    config = json.loads((ROOT / "ai/model/config.json").read_text(
+        encoding="utf-8"))
+    runtime = (ROOT / "user/qwen_runtime.c").read_text(encoding="utf-8")
+    table = re.search(
+        r"g_rope_frequency_q32\[[^]]+\]\s*=\s*\{([^}]+)\}", runtime, re.S)
+    assert table is not None
+
+    actual = [int(value) for value in re.findall(r"(\d+)ull", table.group(1))]
+    head_dim = config["head_dim"]
+    theta = config["rope_parameters"]["rope_theta"]
+    expected = [
+        round((1 << 32) * theta ** (-2 * index / head_dim))
+        for index in range(head_dim // 2)
+    ]
+    assert actual == expected
 
 
 def test_safetensors_manifest_and_bf16_slice():

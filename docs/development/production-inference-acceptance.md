@@ -112,6 +112,23 @@ The resident profile avoids repeatedly streaming model weights from the model
 disk during transformer execution. The Chat harness defaults to a 4 GiB guest;
 use `--ram-mb 2048` only with a matching chunked-profile build.
 
+To preserve the default model disk and VM, use isolated artifact names for a
+real Chat-and-terminal IPC probe:
+
+```sh
+export SUTRA_APPROVAL_KEY_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export SUTRA_MODEL_RAM_MB=4096
+export SUTRA_MODEL_DISK=build/model-disk-rope-test.img
+export SUTRA_MODEL_VM=sutra-os-model-bios-rope-test
+export SUTRA_MODEL_INIT_ELF=user/ai_chat_probe.elf
+scripts/run_model.sh vbox-bios --prepare-only
+python3 tests/integration/production_chat_ipc_acceptance_test.py --timeout 5400
+```
+
+The build helper and IPC harness use the same disk, VM, and serial-log
+overrides, leaving the default `model-disk.img` and `sutra-os-model-bios`
+configuration untouched.
+
 ## QEMU acceptance observations
 
 The earlier native run logged a generated token but the host did not receive
@@ -222,3 +239,170 @@ guest logits/model arithmetic. See
 top-k override was reverted; the production sampler remains top-k 20. Useful
 user-facing model inference and acceptable response latency remain unverified,
 so the release gate is still open.
+
+### Fixed-point activation and optimized Chat IPC follow-up (2026-10-25)
+
+Layer-by-layer comparison against the local Transformers BF16 reference showed
+that the former linear guest SiLU approximation was inaccurate. Replacing it
+with a Q16 exponential sigmoid reduced one-token final-hidden mean absolute
+error from 0.7535 to 0.0830 (Q16 values converted to real units); 837 of 1,024
+elements were within 0.125. The guest hidden vector and host reference selected
+the same greedy next token, `126591`. The numerical trace used an isolated
+diagnostic disk and the preserved 4096 MiB BIOS/VBoxVGA/USB-tablet VM profile.
+It does not establish full-context correctness.
+
+To avoid a general-purpose division in the activation hot path, the final
+runtime uses three fixed-point reciprocal-refinement steps. The
+sanitizer-backed Qwen regression checks nine activation values within 16 Q16
+units. The optimized service and Chat IPC probe compiled with the repository's
+host-GCC fallback; focused Python native-protocol/reference tests reported
+12 passed and 2 skipped.
+
+The optimized service was then run from a cloned diagnostic disk through the
+real Chat IPC request path. It loaded the model fully resident and tokenized
+the arithmetic prompt to 40 tokens. The guest reported a 671,400 ms prefill
+and roughly 10-15 seconds for each decode step. The Chat probe reached eight
+generated tokens, then its fixed polling-loop limit expired before a final
+reply arrived (`reply_bytes=0`, `CHAT_PROMPT_FAIL`, elapsed guest time
+937,740 ms). The test VM was powered off; the terminal prompt was not sent.
+This is a failed/incomplete user-facing acceptance run, not evidence of a
+meaningful answer. See
+`../../build/sutra_mouse_test-chat-fast-retest.serial.log` and the one-token
+trace `../../build/sutra_mouse_test-silu.serial.log`.
+
+The SiLU correction materially improves the one-token host/guest comparison,
+but multi-token answer quality and interactive latency remain open. The
+production disk was not changed; all new VirtualBox runs used isolated disk
+clones.
+
+### Direct-buffer resident streaming and native completion (2026-10-25)
+
+In full-resident mode, the weight-stream callback now reads directly from the
+resident model buffer instead of copying the requested values through
+intermediate buffers. Chunked mode continues to read from its resident window.
+The callback remains synchronous and does not retain the supplied pointer.
+
+On the isolated `sutra_mouse_test-zerocopy.vdi` disk, a fresh one-token native
+request completed all transformer layers, emitted model token `64604`, and
+returned a final DONE with status `ok` and one emitted token. The end-to-end
+request took 85.91 seconds with the VM already running. This confirms the
+native compute and response-completion path after the buffer change; it does
+not establish full-context numerical correctness, useful Chat text, or
+interactive latency. The earlier 40-token Chat measurement was taken before
+this change, so there is no controlled before/after performance comparison.
+See `../../build/sutra_mouse_test-zerocopy.serial.log`.
+
+After the run, the diagnostic VM was powered off and restored to its prior
+`chat-samplerfix.vdi` attachment, COM1 log, and disconnected COM2 setting. Its
+4096 MiB BIOS/VBoxVGA/USB-tablet/xHCI profile was preserved.
+
+### Full-context zero-copy Chat IPC follow-up (2026-10-25)
+
+The model-image builder now honors `SUTRA_MODEL_INIT_ELF` for `--model` disks
+and rejects a configured path that does not exist. This allows the documented
+Chat probe to replace `/INIT.ELF`; the acceptance script verifies that the
+disk copy matches `user/ai_chat_probe.elf` before launching the VM. The Chat
+probe's wait is now based on a 45-minute guest-time deadline rather than a
+fixed number of polling iterations.
+
+The zero-copy build completed the real 40-token Chat prefill
+(`prefill_ms=410320`) and generated the configured 64 tokens. The service
+reported `elapsed_ms=1251660`; decode steps took 7,480-12,120 guest ms and
+logit selection took 1,920-4,320 guest ms per token. The response contained
+230 bytes and `err=0`, but was garbled (including repeated asterisks and
+unrelated text) and did not contain the expected answer `four`. The probe
+reported `CHAT_PROMPT_FAIL`; the terminal prompt was not submitted. The
+host-side one-hour supervisor was stopped while the guest was still running
+so it would not power off the VM before the actual response was available;
+the serial log then captured the completed request and its failure.
+
+The measured 40-token prefill is about 39% lower than the earlier
+671,400 ms prefill, but this was not a controlled A/B run because it used a
+separate VirtualBox VM. The complete Chat request took about 88 minutes
+wall-clock from prompt submission to reply. The improvement does not make
+inference interactive, and full-context numerical correctness and answer
+quality remain unresolved. See
+`../../build/sutra-os-model-bios-serial.log`.
+
+After the probe failed, a separate 127-token text-inference request appeared
+without a corresponding Chat-probe terminal prompt marker. It was not counted
+as terminal acceptance and was stopped after layer 1. The test VM was powered
+off, and the dedicated BIOS model disk was restored to the normal
+`user/init.elf` entry point and verified by SHA-256. The mouse-tested VM
+remains powered off with its prior disk and serial configuration restored.
+
+### Full-context RoPE correction (2026-10-26)
+
+The full-context review found a concrete issue in the guest's fixed-point RoPE
+trigonometry: its sine and cosine Taylor polynomials were evaluated directly
+over angles in `[-pi, pi]`, where the low-order approximation has large error.
+The runtime now range-reduces into `[-pi/2, pi/2]` before evaluating extended
+polynomials. A sanitizer-backed C regression covers positive and negative
+angles across quadrants, including `pi/2` and `pi`, and passed all 6 checks.
+The focused Python model/protocol tests also passed (12 passed, 2 skipped).
+The exact prompt also produces the coherent greedy Hugging Face reference
+reply `Two plus two is four.` The diagnostic-only
+`QWEN_GUEST_HIDDEN_DUMP` instrumentation emits the last prefilled token's Q16
+hidden vector after every layer; it was used for the pre-fix trace and is not
+included in the normal production build. A post-fix numerical comparison
+remains a separate verification item.
+
+The 40-token guest Chat probe was rerun after the trigonometric correction.
+It completed 64 decode steps but returned gibberish (`reply_bytes=202`) and
+failed the expected-answer check; the service reported 143,300 ms and the
+probe 224,000 ms. Thus the polynomial correction alone did not fix full-context
+inference, and no terminal prompt was accepted.
+
+The subsequent diagnostic capture compared the last prompt token after every
+guest transformer layer with the local Transformers BF16 reference. Error
+grew through the network: layer 10 had MAE about 0.633 and cosine similarity
+about 0.691; layer 11 had MAE about 2.037 and cosine about 0.333. At layer 11,
+the guest/reference attention-output vectors had MAE about 0.510 and cosine
+about 0.054, before the MLP. The MLP activation also diverged substantially
+(MAE about 0.300, cosine about -0.006; guest peak about 89.7 versus host about
+3.43). These BF16-versus-Q16 observations identify disagreement, not by
+themselves its cause.
+
+The trace prompted a direct check of the guest's hardcoded inverse-frequency
+table against `ai/model/config.json` and the host reference formula
+`theta^(-2*i/head_dim)`. The old table did not match: for example, its Q16
+entry 1 was 62,171 while the configured Qwen3 formula gives 52,812; entry 2
+was 58,978 instead of 42,558. A first corrected Q16 table was then stopped
+before acceptance when a precision check showed that its smallest
+frequencies round to zero, causing up to about 0.25 radians of phase error
+near the guest's maximum position.
+
+The runtime now stores all 64 inverse frequencies in Q32.32 and converts
+position-frequency products to Q16 angles with 64-bit arithmetic. This
+preserves the low frequencies while retaining the existing fixed-point
+trigonometric path. A host regression derives and checks the entire table
+against the model config and passes. The first corrected Q16 test VM was
+powered off without acceptance after its remaining long-position precision
+limit was found.
+
+### Q32 RoPE guest acceptance (2026-10-26)
+
+The normal full-resident service and isolated 4096 MiB VirtualBox BIOS image
+were rebuilt with the Q32.32 table. The real-model Chat-and-terminal IPC gate
+passed both prompts through the production service:
+
+| Surface | Prompt tokens | Prefill | Generated tokens | Inference time | Reply |
+|---|---:|---:|---:|---:|---|
+| Chat | 40 | 374,040 ms | 9 | 494,900 ms | “The correct answer to your question is four.” |
+| Terminal | 38 | 349,380 ms | 2 | 380,740 ms | “Four.” |
+
+The harness recorded `CHAT_PROMPT_PASS`, `TERMINAL_PROMPT_PASS`, and
+`CHAT-AND-TERMINAL-IPC-PASS`; total host wall-clock was 3,797.9 seconds.
+Decode steps took about 7,940-11,200 ms each, not including logits selection.
+The VM was powered off after the gate passed; the original model disk and VM
+were not modified. The serial evidence is
+`../../build/sutra-os-model-bios-rope-frequency-serial.log`.
+
+This is a meaningful milestone for two short arithmetic prompts, not general
+Chat/code-quality acceptance. Latency remains unacceptable for interactive
+use, visual desktop rendering was not tested, and a post-fix guest-versus-host
+activation/logit comparison is still required before claiming numerical
+agreement. The final host validation also passed: `make test` exited 0, the
+Qwen sampler/runtime regression reported 6 checks with no failures, and
+`python -m pytest ai/tests/test_native_model.py -q` reported 11 passed and
+2 skipped.

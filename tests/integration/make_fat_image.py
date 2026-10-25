@@ -447,6 +447,10 @@ def main(argv):
         files["AI_KEY.BIN"] = key
 
     init_source = None if qwen else "user/init.elf"
+    if model and os.environ.get("SUTRA_MODEL_INIT_ELF"):
+        init_source = os.environ["SUTRA_MODEL_INIT_ELF"]
+        if not os.path.isfile(init_source):
+            raise SystemExit("SUTRA_MODEL_INIT_ELF does not exist: %s" % init_source)
     if init_source and os.path.exists(init_source):
         subprocess.run(["mcopy", "-i", mimg(out), init_source, "::/INIT.ELF"], check=True)
         files["INIT.ELF"] = open(init_source, "rb").read()

@@ -47,6 +47,59 @@ int main(void)
     check(rc == QWEN_STREAM_BAD_ARGUMENT,
           "zero temperature is rejected");
 
+    const struct {
+        int32_t input;
+        int32_t expected;
+    } silu_cases[] = {
+        {-8 * 65536, -176},
+        {-4 * 65536, -4715},
+        {-2 * 65536, -15624},
+        {-1 * 65536, -17625},
+        {0, 0},
+        {1 * 65536, 47911},
+        {2 * 65536, 115448},
+        {4 * 65536, 257429},
+        {8 * 65536, 524112},
+    };
+    valid = 1;
+    for (uint32_t i = 0u; i < sizeof(silu_cases) / sizeof(silu_cases[0]); i++) {
+        int32_t actual = qwen_runtime_silu_q16(silu_cases[i].input);
+        int64_t error = (int64_t)actual - silu_cases[i].expected;
+        if (error < -16 || error > 16) valid = 0;
+    }
+    check(valid, "Q16 SiLU matches the exponential activation within 16 units");
+
+    const struct {
+        int32_t angle;
+        int32_t sine;
+        int32_t cosine;
+    } rope_cases[] = {
+        {0, 0, 65536},
+        {65536, 55147, 35409},
+        {131072, 59592, -27273},
+        {163840, 39221, -52504},
+        {102944, 65536, 0},
+        {205887, 0, -65536},
+        {-131072, -59592, -27273},
+        {542847, 59592, -27273},
+        {-542847, -59592, -27273},
+    };
+    valid = 1;
+    for (uint32_t i = 0u; i < sizeof(rope_cases) / sizeof(rope_cases[0]); i++) {
+        int32_t sine = 0;
+        int32_t cosine = 0;
+        rc = qwen_runtime_sincos_q16(rope_cases[i].angle, &sine, &cosine);
+        int64_t sine_error = (int64_t)sine - rope_cases[i].sine;
+        int64_t cosine_error = (int64_t)cosine - rope_cases[i].cosine;
+        if (rc != QWEN_STREAM_OK || sine_error < -2 || sine_error > 2 ||
+            cosine_error < -2 || cosine_error > 2) {
+            valid = 0;
+        }
+    }
+    check(valid, "Q16 RoPE sine/cosine stay accurate across quadrants");
+    check(qwen_runtime_sincos_q16(0, 0, 0) == QWEN_STREAM_BAD_ARGUMENT,
+          "Q16 RoPE rejects missing output buffers");
+
     printf("%u checks, %u failed\n", checks, failures);
     return failures == 0u ? 0 : 1;
 }

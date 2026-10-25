@@ -6,6 +6,8 @@
 #   scripts/run_model.sh vbox-bios
 #   scripts/run_model.sh vbox-uefi
 #
+# Set SUTRA_MODEL_INIT_ELF to override the model disk's INIT.ELF with a test
+# driver, e.g. user/ai_chat_probe.elf.
 # The model image is deliberately separate from the 16 MiB regression disk.
 # It is a 1536 MiB FAT16 volume, uses the real package under ai/model/, and
 # boots with enough guest RAM for the native userspace runtime.
@@ -24,11 +26,20 @@ if [[ "${2:-}" == "--prepare-only" ]]; then
 elif [[ "${2:-}" == "--check" ]]; then
     MODE="check"
 fi
-DISK="build/model-disk.img"
+DISK="${SUTRA_MODEL_DISK:-build/model-disk.img}"
 RAM_MB="${SUTRA_MODEL_RAM_MB:-2048}"
 DISK_MB="${SUTRA_MODEL_DISK_MB:-1536}"
-SERIAL="build/sutra-os-model-${TARGET#vbox-}-serial.log"
+VM_NAME="${SUTRA_MODEL_VM:-sutra-os-model-${TARGET#vbox-}}"
+SERIAL="${SUTRA_MODEL_SERIAL:-build/${VM_NAME}-serial.log}"
 NATIVE_PORT="${SUTRA_NATIVE_PORT:-45573}"
+case "$DISK" in
+    /*) ;;
+    *) DISK="$PWD/$DISK" ;;
+esac
+case "$SERIAL" in
+    /*) ;;
+    *) SERIAL="$PWD/$SERIAL" ;;
+esac
 
 die() { echo "UNAVAILABLE: $*" >&2; exit 2; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required but is not installed or not on PATH"; }
@@ -137,16 +148,15 @@ case "$TARGET" in
             -m "${RAM_MB}M"
         ;;
     vbox-bios|vbox-uefi)
-        VM_NAME="sutra-os-model-${TARGET#vbox-}"
         VDI="build/${VM_NAME}.vdi"
         FIRMWARE="bios"
         if [[ "$TARGET" == "vbox-uefi" ]]; then
             FIRMWARE="efi"
         fi
-        DISK_PATH="$(vbox_path "$PWD/$DISK")"
+        DISK_PATH="$(vbox_path "$DISK")"
         VDI_PATH="$(vbox_path "$PWD/$VDI")"
         ISO_PATH="$(vbox_path "$PWD/build/buddy-os.iso")"
-        SERIAL_PATH="$(vbox_path "$PWD/$SERIAL")"
+        SERIAL_PATH="$(vbox_path "$SERIAL")"
         if ! "$VBOXMANAGE" showvminfo "$VM_NAME" >/dev/null 2>&1; then
             "$VBOXMANAGE" createvm --name "$VM_NAME" --ostype "Other_64" --register
         else

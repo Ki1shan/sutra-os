@@ -12,6 +12,7 @@ from production_inference_acceptance_test import (  # noqa: E402
     AIF_MAGIC,
     NativeSocket,
     SUTN_MAGIC,
+    native_packet,
     transport_frame,
 )
 
@@ -39,6 +40,11 @@ class FragmentSocket:
 
 
 class NativeStreamParserTest(unittest.TestCase):
+    def test_native_packet_encodes_requested_input_token(self):
+        packet = native_packet(7, token_id=151644)
+        self.assertEqual(packet[:4], SUTN_MAGIC)
+        self.assertEqual(int.from_bytes(packet[-4:], "little"), 151644)
+
     def test_preserves_fragmented_magic_and_reads_token_before_done(self):
         startup = transport_frame(b"startup")
         token = native_response(AI_NATIVE_TOKEN, 26921, 1, "generated token")
