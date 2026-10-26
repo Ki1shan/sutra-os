@@ -700,13 +700,6 @@ static int32_t sat_i32(int64_t v)
     return (int32_t)v;
 }
 
-static int64_t add_sat_i64(int64_t left, int64_t right)
-{
-    if (right > 0 && left > INT64_MAX - right) return INT64_MAX;
-    if (right < 0 && left < INT64_MIN - right) return INT64_MIN;
-    return left + right;
-}
-
 int32_t qwen_runtime_bf16_to_q16(uint16_t bits)
 {
     uint32_t exponent = (bits >> 7) & 0xffu;
@@ -1150,6 +1143,8 @@ struct projection_dot_context {
     int64_t sum;
 };
 
+/* Each dot term is a saturated int32 and at most 32768 terms are accumulated,
+ * so int64 cannot overflow; avoid a saturating branch for every MAC. */
 static int projection_dot_chunk(uint32_t element_offset, const uint8_t *bytes,
                                 uint32_t elements, void *opaque)
 {
@@ -1158,10 +1153,10 @@ static int projection_dot_chunk(uint32_t element_offset, const uint8_t *bytes,
         elements > ctx->capacity - element_offset)
         return 0;
     for (uint32_t i = 0; i < elements; i++) {
-        ctx->sum = add_sat_i64(ctx->sum, (int64_t)q16_mul(
+        ctx->sum += (int64_t)q16_mul(
             qwen_runtime_bf16_to_q16(fixture_le16(bytes + i * 2u)),
             qwen_runtime_bf16_to_q16(
-                fixture_le16(ctx->hidden + (element_offset + i) * 2u))));
+                fixture_le16(ctx->hidden + (element_offset + i) * 2u)));
     }
     return 1;
 }
@@ -1208,9 +1203,8 @@ static int ffn_dot_chunk(uint32_t element_offset, const uint8_t *bytes,
     for (uint32_t i = 0; i < elements; i++) {
         int32_t weight = qwen_runtime_bf16_to_q16(
             fixture_le16(bytes + i * 2u));
-        ctx->sum = add_sat_i64(ctx->sum,
-                               (int64_t)q16_mul(weight,
-                                   ctx->vector[element_offset + i]));
+        ctx->sum += (int64_t)q16_mul(
+            weight, ctx->vector[element_offset + i]);
     }
     return 1;
 }
@@ -1295,9 +1289,9 @@ int qwen_runtime_bf16_vector_dot(const uint8_t *a, const uint8_t *b,
     if (!a || !b || !out || elements == 0u || elements > QWEN_RUNTIME_MAX_ELEMENTS)
         return 0;
     for (uint32_t i = 0; i < elements; i++)
-        sum = add_sat_i64(sum, (int64_t)q16_mul(
+        sum += (int64_t)q16_mul(
             qwen_runtime_bf16_to_q16(fixture_le16(a + i * 2u)),
-            qwen_runtime_bf16_to_q16(fixture_le16(b + i * 2u))));
+            qwen_runtime_bf16_to_q16(fixture_le16(b + i * 2u)));
     *out = sat_i32(sum);
     return 1;
 }
@@ -1472,8 +1466,8 @@ static int q16_attention_softmax(uint32_t layer, const int32_t *query,
         int64_t dot = 0;
         uint32_t kbase = kv_head * QWEN_RUNTIME_HEAD_DIM;
         for (uint32_t i = 0u; i < QWEN_RUNTIME_HEAD_DIM; i++)
-            dot = add_sat_i64(dot, q16_mul(query[qbase + i],
-                                           g_k_cache[layer][token][kbase + i]));
+            dot += q16_mul(query[qbase + i],
+                           g_k_cache[layer][token][kbase + i]);
         scores[token] = ((dot * 5793) >> 16);
         if (scores[token] > peak) peak = scores[token];
     }
@@ -1489,9 +1483,9 @@ static int q16_attention_softmax(uint32_t layer, const int32_t *query,
         int64_t weighted = 0;
         uint32_t base = kv_head * QWEN_RUNTIME_HEAD_DIM + i;
         for (uint32_t token = 0u; token < token_count; token++)
-            weighted = add_sat_i64(weighted,
-                (int64_t)q16_mul((int32_t)weights[token],
-                                 g_kv_cache[layer][token][base]));
+            weighted += (int64_t)q16_mul(
+                (int32_t)weights[token],
+                g_kv_cache[layer][token][base]);
         output[qbase + i] = sat_i32((weighted << 16) / (int64_t)total);
     }
     return 1;
@@ -1653,9 +1647,9 @@ static int q16_dot_chunk(uint32_t element_offset, const uint8_t *bytes,
         return 0;
     }
     for (uint32_t i = 0; i < elements; i++)
-        ctx->sum = add_sat_i64(ctx->sum, q16_mul(
+        ctx->sum += q16_mul(
             qwen_runtime_bf16_to_q16(fixture_le16(bytes + i * 2u)),
-            ctx->vector[element_offset + i]));
+            ctx->vector[element_offset + i]);
     return 1;
 }
 

@@ -406,3 +406,36 @@ agreement. The final host validation also passed: `make test` exited 0, the
 Qwen sampler/runtime regression reported 6 checks with no failures, and
 `python -m pytest ai/tests/test_native_model.py -q` reported 11 passed and
 2 skipped.
+
+### Scalar dot-accumulator speed experiment (2026-10-26)
+
+The projection, FFN, output-logit, and causal-attention inner loops accumulated
+already-saturated `int32` terms through a general `int64` saturating-add helper
+on every multiply-accumulate. Since every dot is bounded to at most 32,768
+terms, the sum cannot overflow `int64`; the runtime now uses ordinary `int64`
+addition in those loops. This preserves each term's Q16 rounding and final
+`int32` saturation while removing the redundant overflow branches.
+
+The normal full-resident guest image rebuilt successfully, and host tests
+passed (`make test`; native-model/protocol Python tests: 13 passed, 2 skipped).
+The isolated real-model Chat-and-terminal acceptance run passed both prompts.
+Its measurements versus the earlier Q32.32 run were:
+
+| Surface | Prompt tokens | Q32.32 prefill / inference | Accumulator-change prefill / inference | Generated tokens | Reply |
+|---|---:|---:|---:|---:|---|
+| Chat | 40 | 374,040 / 494,900 ms | 344,740 / 410,860 ms | 9 | “The correct answer to your question is four.” |
+| Terminal | 38 | 349,380 / 380,740 ms | 200,500 / 214,640 ms | 2 | “Four.” |
+
+The updated run recorded `CHAT_PROMPT_PASS`, `TERMINAL_PROMPT_PASS`, and
+`CHAT-AND-TERMINAL-IPC-PASS`; total harness wall-clock was 3,045.5 seconds.
+Measured decode steps were about 4,660-7,080 ms, before logits selection.
+These are encouraging single-run improvements, not a controlled, repeated
+benchmark and not evidence of interactive latency. The isolated VM was powered
+off after the run; the original VM and model disk were not modified. Serial
+evidence is `../../build/sutra-os-model-bios-dotopt-test-serial.log`.
+
+The build intentionally disables SSE/MMX/x87 code generation, and the current
+thread context contains no FPU/SSE state. The next potentially large speedup
+from SIMD therefore requires explicit CPU-state initialization and
+per-thread FPU/SSE state preservation across scheduler switches; simply
+removing the compiler flags would risk corrupting state or faulting.

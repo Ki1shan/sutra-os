@@ -15,6 +15,14 @@ the detailed test evidence in the linked acceptance documents and logs.
   101 checks with 0 failures, and the Qwen sampler/runtime C regression passed
   all 6 checks. The full native-model Python test file reported 11 passed and
   2 skipped, including the regression for every Q32.32 RoPE frequency.
+- Completed the first measured speed iteration: removed per-element saturating
+  int64 checks from bounded Q16 dot-product and attention accumulators. Each
+  term is already int32-saturated, and no affected accumulation exceeds 32,768
+  terms, so the int64 sums remain in range. The isolated real-model Chat and
+  terminal IPC acceptance run passed on a dedicated VM and model disk. Chat
+  returned the accepted arithmetic answer in 410,860 ms service inference
+  time; terminal returned “Four.” in 214,640 ms. These single-run timings are
+  faster than the prior Q32.32 run, but do not establish a stable speedup.
 - The updated fixed-point sampler/activation regression passed 4 checks with
   sanitizers enabled. Focused native-protocol and host-reference tests passed
   12 checks with 2 skips.
@@ -75,10 +83,16 @@ the detailed test evidence in the linked acceptance documents and logs.
 - **Inference latency: unacceptable for interactive use.** In the passing
   Q32.32 run, the 40-token Chat prompt took 374,040 ms to prefill and produced
   9 tokens in 494,900 ms total; the 38-token terminal prompt took 349,380 ms
-  to prefill and produced 2 tokens in 380,740 ms. The complete two-prompt
-  acceptance run took 3,797.9 seconds wall-clock. Decode steps were about
-  7,940-11,200 ms each, before logits selection. The path now returns useful
-  text for these checks, but remains far too slow for interactive use.
+  to prefill and produced 2 tokens in 380,740 ms. After the scalar
+  dot-accumulator change, a single isolated run measured 344,740 ms / 410,860
+  ms for Chat prefill / inference and 200,500 ms / 214,640 ms for terminal.
+  Both answers still passed. The run's lower timings are encouraging but not
+  yet a controlled, repeated benchmark; all remain far too slow for interactive
+  use.
+- **Dot-accumulator optimization: initial acceptance passed.** The real-model
+  Chat-and-terminal IPC gate passed on a dedicated VM and disk, and that VM
+  was powered off afterward. The original VM and model disk were untouched.
+  Repeatable performance and broader answer-quality acceptance remain open.
 - **Full-context numerical agreement: not yet accepted.** The Q32.32 guest
   now passes both user-facing arithmetic prompts, but no post-fix
   layer-by-layer guest/BF16-reference comparison has been captured. The
@@ -98,11 +112,16 @@ the detailed test evidence in the linked acceptance documents and logs.
 
 1. Capture and compare post-fix guest activations/logits with the host
    reference; the current IPC pass verifies only two bounded prompts.
-2. Profile and optimize prefill, decode, and logits selection; the measured
-   guest and wall-clock latency remains far too slow for interactive use.
-3. Exercise broader Chat and coding prompts, tool paths, and visible desktop
+2. Repeat and control the accumulator benchmark, then profile and optimize
+   prefill, decode, and logits selection; the measured latency remains far too
+   slow for interactive use.
+3. Evaluate a larger acceleration path after profiling: SIMD is currently
+   disabled by the freestanding user build, and thread contexts do not save
+   FPU/SSE state. Enabling vector code therefore requires correct CPU setup
+   and per-thread state preservation, not just changing a compiler flag.
+4. Exercise broader Chat and coding prompts, tool paths, and visible desktop
    UI rendering.
-4. Complete the remaining display checks and release checklist against the
+5. Complete the remaining display checks and release checklist against the
    final build.
 
 ## Evidence
@@ -123,6 +142,8 @@ the detailed test evidence in the linked acceptance documents and logs.
   `../../build/sutra-os-model-bios-serial.log`
 - Q32.32 RoPE Chat-and-terminal IPC acceptance pass:
   `../../build/sutra-os-model-bios-rope-frequency-serial.log`
+- Scalar dot-accumulator A/B acceptance pass:
+  `../../build/sutra-os-model-bios-dotopt-test-serial.log`
 - Corrected-polynomial guest Chat failure:
   `../../build/sutra-os-model-bios-rope-test-serial.log`
 - Full-context layer and stage captures:
