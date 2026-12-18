@@ -52,8 +52,7 @@ struct cpu_local {
      * thread's kernel stack. See sched_post_switch(). */
     struct thread *prev;
 
-    /* 0x50 / 0x54: 1 on the boot CPU only (the monotonic timer tick is
-     * advanced by exactly one CPU), and this CPU's dense 0..n-1 index. */
+    /* 0x50 / 0x54: 1 on the boot CPU only, and this CPU's dense 0..n-1 index. */
     uint32_t is_bsp;
     uint32_t cpu_index;
 } __attribute__((packed));

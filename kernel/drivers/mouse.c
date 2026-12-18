@@ -3,6 +3,7 @@
 #include "../arch/x86_64/cpu/idt.h"
 #include "../arch/x86_64/cpu/ioapic.h"
 #include "../arch/x86_64/cpu/lapic.h"
+#include "../core/spinlock.h"
 #include "../ipc/channel.h"
 #include <stdint.h>
 
@@ -150,24 +151,78 @@ struct gui_event {
     uint32_t data3;
 };
 struct gui_event event_ring[EVENT_RING_SIZE];
-volatile int event_head = 0;
-volatile int event_tail = 0;
+static int event_head = 0;
+static int event_tail = 0;
+static spinlock_t event_ring_lock = SPINLOCK_INIT;
+static uint32_t g_input_trace_buttons;
+static uint32_t g_input_trace_count;
+
+static int push_gui_event_locked(uint32_t type, uint32_t d1, uint32_t d2,
+                                 uint32_t d3) {
+    if (type == 3 && (d3 >> 16) == 0 && event_head != event_tail) {
+        int last = (event_head + EVENT_RING_SIZE - 1) % EVENT_RING_SIZE;
+        if (event_ring[last].type == type &&
+            event_ring[last].data1 == d1 &&
+            (event_ring[last].data3 >> 16) == 0) {
+            event_ring[last].data2 = d2;
+            event_ring[last].data3 = d3;
+            return 1;
+        }
+    }
+
+    int next = (event_head + 1) % EVENT_RING_SIZE;
+    if (next == event_tail) return 0;
+
+    event_ring[event_head].type = type;
+    event_ring[event_head].data1 = d1;
+    event_ring[event_head].data2 = d2;
+    event_ring[event_head].data3 = d3;
+    event_head = next;
+    return 1;
+}
+
+static int queue_gui_event(uint32_t type, uint32_t d1, uint32_t d2, uint32_t d3) {
+    uint64_t flags = spin_lock_irqsave(&event_ring_lock);
+    int pushed = push_gui_event_locked(type, d1, d2, d3);
+    spin_unlock_irqrestore(&event_ring_lock, flags);
+    return pushed;
+}
 
 void push_gui_event(uint32_t type, uint32_t d1, uint32_t d2, uint32_t d3) {
-    int next = (event_head + 1) % EVENT_RING_SIZE;
-    if (next != event_tail) {
-        event_ring[event_head].type = type;
-        event_ring[event_head].data1 = d1;
-        event_ring[event_head].data2 = d2;
-        event_ring[event_head].data3 = d3;
-        event_head = next;
-    }
+    (void)queue_gui_event(type, d1, d2, d3);
 }
 
 int sys_read_event(struct gui_event *ev) {
-    if (event_head == event_tail) return 0; // Empty
-    *ev = event_ring[event_tail];
+    uint64_t flags = spin_lock_irqsave(&event_ring_lock);
+    if (event_head == event_tail) {
+        spin_unlock_irqrestore(&event_ring_lock, flags);
+        return 0;
+    }
+    struct gui_event delivered = event_ring[event_tail];
+    *ev = delivered;
     event_tail = (event_tail + 1) % EVENT_RING_SIZE;
+    int trace_buttons = 0;
+    if ((delivered.type == 1 || delivered.type == 3) &&
+        (delivered.data1 & 3u) != g_input_trace_buttons) {
+        g_input_trace_buttons = delivered.data1 & 3u;
+        if (g_input_trace_count < 16u) {
+            g_input_trace_count++;
+            trace_buttons = 1;
+        }
+    }
+    spin_unlock_irqrestore(&event_ring_lock, flags);
+
+    if (trace_buttons) {
+        serial_write("[input] dequeued type=");
+        serial_write_dec64(delivered.type);
+        serial_write(" buttons=");
+        serial_write_dec64(delivered.data1 & 3u);
+        serial_write(" x/dx=");
+        serial_write_dec64(delivered.data2);
+        serial_write(" y/dy=");
+        serial_write_dec64(delivered.data3 & 0xFFFFu);
+        serial_write("\n");
+    }
     return 1;
 }
 
@@ -176,19 +231,28 @@ static void emit_vbox_absolute(uint32_t buttons, uint32_t x, uint32_t y,
 {
     x &= 0xFFFFu;
     y &= 0xFFFFu;
+    uint64_t flags = spin_lock_irqsave(&event_ring_lock);
     if (g_vbox_last_valid && x == g_vbox_last_x && y == g_vbox_last_y &&
-        buttons == g_vbox_last_buttons && scroll_z == 0)
+        buttons == g_vbox_last_buttons && scroll_z == 0) {
+        spin_unlock_irqrestore(&event_ring_lock, flags);
         return;
+    }
 
-    g_vbox_last_x = x;
-    g_vbox_last_y = y;
-    g_vbox_last_buttons = buttons;
-    g_vbox_last_valid = 1;
-    push_gui_event(3, buttons, x,
-                   y | ((uint32_t)(uint16_t)(int16_t)scroll_z << 16));
+    int pushed = push_gui_event_locked(
+        3, buttons, x,
+        y | ((uint32_t)(uint16_t)(int16_t)scroll_z << 16));
+    if (pushed) {
+        g_vbox_last_x = x;
+        g_vbox_last_y = y;
+        g_vbox_last_buttons = buttons;
+        g_vbox_last_valid = 1;
+    }
 
-    if (g_vm_pkt_logged < 3u) {
-        g_vm_pkt_logged++;
+    int log_packet = pushed && g_vm_pkt_logged < 3u;
+    if (log_packet) g_vm_pkt_logged++;
+    spin_unlock_irqrestore(&event_ring_lock, flags);
+
+    if (log_packet) {
         serial_write("[vmmdev] abs packet x=");
         serial_write_dec64(x);
         serial_write(" y=");
@@ -205,8 +269,11 @@ void mouse_poll_absolute(void)
 {
     int32_t x, y;
     if (!vbox_vmmdev_read_abs(&x, &y)) {
-        if (!vbox_vmmdev_host_cursor_active())
+        if (!vbox_vmmdev_host_cursor_active()) {
+            uint64_t flags = spin_lock_irqsave(&event_ring_lock);
             g_vbox_last_valid = 0;
+            spin_unlock_irqrestore(&event_ring_lock, flags);
+        }
         return;
     }
     emit_vbox_absolute(g_mouse_buttons, (uint32_t)x, (uint32_t)y, 0);

@@ -5,7 +5,10 @@ allowed to *request*. Each tool is a typed, documented, audited capability
 (e.g. `create_folder`, `run_tests`, `search_files`) with declared inputs,
 declared side effects, and a required permission.
 
-**Status: reserved, empty. Implemented at v0.8–v0.9.**
+**Status:** this directory documents the design boundary. The authoritative
+developer-preview registry is the freestanding guest implementation in
+`user/ai_tools.c` and `user/ai_tools.h`, with host contract coverage in
+`tests/kernel/test_ai_tools.c` and `ai/tests/test_bridge.py`.
 
 Design rules (enforced when built):
 - The AI can only ever invoke tools in this registry — never arbitrary

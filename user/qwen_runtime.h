@@ -306,6 +306,10 @@ int qwen_runtime_check_limits(uint32_t context_tokens,
                               uint32_t generated_tokens,
                               uint32_t workspace_bytes,
                               uint32_t timeout_ms);
+/* Clear per-request KV/token state while retaining a validated resident model.
+ * Chat and Terminal call this between turns; it must not reread MODEL.BF1. */
+void qwen_runtime_session_reset(void);
+/* Full recovery reset: clear session state and discard the model/index handles. */
 void qwen_runtime_restart(void);
 
 /*

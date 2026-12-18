@@ -695,7 +695,7 @@ static uint8_t native_status_for_result(int result)
 
 static void native_runtime_reset(void)
 {
-    qwen_runtime_restart();
+    qwen_runtime_session_reset();
     qwen_runtime_stream_reset();
 }
 
@@ -1003,6 +1003,7 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
     }
 
     uint64_t start = sys_uptime_ms();
+    uint64_t prefill_start = start;
     native_runtime_reset();
     g_native_hidden_offset = 0u;
     uint64_t offset = (uint64_t)request.token_ids[0] *
@@ -1063,6 +1064,9 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
         g_native_active_request = 0u;
         return g_native_transport_failed ? 0 : 1;
     }
+    print("[ai-svc] native_prefill_ms=");
+    print_i64((int64_t)(sys_uptime_ms() - prefill_start));
+    print("\n");
 #if defined(QWEN_GUEST_HIDDEN_DUMP)
     if (request.token_count == 1u && request.token_ids[0] == 151644u)
         dump_guest_hidden_q16(g_native_full_hidden);
@@ -1088,6 +1092,7 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
     uint32_t sample_state = request.request_id ^ 0x5355544eu;
     int generated = QWEN_STREAM_OK;
     while (generation.emitted < request.max_new_tokens) {
+        uint64_t logits_start = sys_uptime_ms();
         struct native_full_logit_context logits = {
             request.request_id, 0u, {0}, {0}, start, request.timeout_ms,
             sample_state, 0, 0, 0
@@ -1120,6 +1125,9 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
         print("[ai-svc] NATIVE FULL LOGITS rows=");
         print_i64((int64_t)logits.seen);
         print("\n");
+        print("[ai-svc] native_logits_ms=");
+        print_i64((int64_t)(sys_uptime_ms() - logits_start));
+        print("\n");
         uint32_t selected = 0u;
         uint32_t candidate_count = logits.seen < 256u ? logits.seen : 256u;
         generated = qwen_runtime_sample_logits(
@@ -1145,6 +1153,7 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
             break;
         }
         token_count++;
+        uint64_t decode_start = sys_uptime_ms();
         generated = native_decode_layers(
             &g_native_hidden[(token_count - 1u) *
                              QWEN_RUNTIME_HIDDEN_ELEMENTS * 2u],
@@ -1152,6 +1161,9 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
                                   QWEN_RUNTIME_HIDDEN_ELEMENTS],
             start, request.timeout_ms);
         if (generated != QWEN_STREAM_OK) { break; }
+        print("[ai-svc] native_decode_ms=");
+        print_i64((int64_t)(sys_uptime_ms() - decode_start));
+        print("\n");
     }
     if (generation.cancelled || g_native_cancelled) {
         native_runtime_reset();
@@ -1220,14 +1232,14 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
 #define TOK_BLOB_MAX     (8u * 1024u * 1024u)   /* SUTOK1 table (~5.9MB)      */
 #define CHAT_MAX         8192u   /* holds the whole growing agentic transcript */
 #define PROMPT_IDS_MAX   4096u   /* transcript re-tokenized in full each step  */
-#define GEN_MAX_TOKENS   256u    /* per turn (a tool call or one answer chunk) */
+#define GEN_MAX_TOKENS   384u    /* room for a bounded source-file tool call */
 #ifndef CHAT_MAX_TOKENS
 #define CHAT_MAX_TOKENS   64u    /* bound ordinary chat/terminal response latency */
 #endif
 #define MONITOR_MAX_TOKENS 48u   /* concise proactive notices, bounded separately */
 #define REPLY_TEXT_MAX   (AI_STR_MAX + 1u)
 #define TURN_MAX         2048u   /* one assistant turn's decoded bytes         */
-#define AGENT_MAX_STEPS  4u      /* bounded tool-call iterations, then answer   */
+#define AGENT_MAX_STEPS  8u      /* folder + several files, then a final answer */
 static struct qwen_runtime_tokenizer g_tokenizer;
 static int g_tokenizer_ready;
 static uint8_t g_tok_blob[TOK_BLOB_MAX];
@@ -1627,17 +1639,25 @@ static int generate_turn(uint32_t at, uint32_t *turn_len, uint32_t max_tokens)
 /* __AGENTIC_LOOP_BELOW__ */
 
 /* The system preamble that teaches the model the ONE way to reach a real tool.
- * Only real, auto-runnable (read-only, no-approval) tools are listed, straight
- * from the live registry — the model is never told about an ability this build
- * lacks or a mutation it cannot autonomously perform. */
+ * The live registry supplies the list — the model is never told about an ability
+ * this build lacks, while mutating entries are explicitly marked for approval. */
 #define SYS_PREAMBLE_HEAD \
     "<|im_start|>system\n" \
-    "You run inside SUTRA OS and can call real tools to inspect this machine.\n" \
+    "You are the SUTRA OS coding agent. You can call real typed tools to inspect\n" \
+    "and modify the workspace. Work step by step until the requested task is\n" \
+    "actually complete; do not claim an action happened until its tool result\n" \
+    "says it succeeded and was verified.\n" \
     "To use a tool, output exactly: <tool>NAME|ARG1|ARG2</tool> and nothing else.\n" \
-    "Separate arguments with '|'. Paths are FAT16 8.3 UPPERCASE, e.g. /HELLO.TXT.\n" \
+    "Use one tool directive per assistant turn. Separate arguments with '|'.\n" \
+    "Literal '|' in text is written as \\| and literal backslash as \\\\.\n" \
+    "Paths are absolute SUTRA paths such as /PROJECT/HELLO.PY; names may be\n" \
+    "mixed case and long, but no spaces, wildcards, traversal, or trailing '/'.\n" \
+    "Create a directory before files inside it. fs.write creates a new file and\n" \
+    "verifies it; use fs.append for additional chunks when text exceeds 255\n" \
+    "bytes. Never use or invent a shell command, tool result, or file listing.\n" \
     "After a tool runs you receive <tool_result>...</tool_result>; then call another\n" \
-    "tool or give your final answer. Never invent a tool result. If no tool is\n" \
-    "needed, answer directly. Available tools:\n"
+    "tool or give your final answer. If no tool is needed, answer directly.\n" \
+    "Available tools:\n"
 #define SYS_PREAMBLE_TAIL "<|im_end|>\n"
 #define CHAT_ONLY_PREAMBLE \
     "<|im_start|>system\n" \
@@ -1695,6 +1715,98 @@ static int prompt_requests_tools(const char *prompt)
         if (prompt_has_word(prompt, tool_intent_words[i])) return 1;
     }
     return 0;
+}
+
+static int tool_name_prefix(const char *name, const char *prefix)
+{
+    uint32_t i = 0u;
+    if (!name || !prefix) return 0;
+    while (prefix[i]) {
+        if (name[i] != prefix[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+
+/* Keep the published context small for focused Terminal work.  The registry
+ * remains the authority; this only selects the subset relevant to the current
+ * request, so the model is never told about a capability that does not exist. */
+static int tool_relevant_to_prompt(const ai_tool_t *tool, const char *prompt)
+{
+    int file_work = 0;
+    int build_work = 0;
+    int process_work = 0;
+    int system_work = 0;
+    int vcs_work = 0;
+    static const char *const file_words[] = {
+        "file", "files", "folder", "folders", "directory", "directories",
+        "workspace", "create", "write", "edit", "patch", "mkdir", "append",
+        "rename", "delete", "remove", "open", "read", "list", "grep", "find"
+    };
+    static const char *const build_words[] = {
+        "build", "compile", "test", "format", "debug", "project",
+        "diagnostic", "error", "dependency", "dependencies"
+    };
+    static const char *const process_words[] = {
+        "process", "terminal", "run", "execute", "command", "launch", "start", "stop"
+    };
+    static const char *const system_words[] = {
+        "inspect", "observe", "screen", "context", "system", "os", "diagnostic"
+    };
+    static const char *const vcs_words[] = {
+        "git", "vcs", "repo", "repository", "change", "changes", "diff"
+    };
+    if (!tool || !prompt) return 1;
+    for (uint32_t i = 0u; i < sizeof(file_words) / sizeof(file_words[0]); i++)
+        if (prompt_has_word(prompt, file_words[i])) file_work = 1;
+    for (uint32_t i = 0u; i < sizeof(build_words) / sizeof(build_words[0]); i++)
+        if (prompt_has_word(prompt, build_words[i])) build_work = 1;
+    for (uint32_t i = 0u; i < sizeof(process_words) / sizeof(process_words[0]); i++)
+        if (prompt_has_word(prompt, process_words[i])) process_work = 1;
+    for (uint32_t i = 0u; i < sizeof(system_words) / sizeof(system_words[0]); i++)
+        if (prompt_has_word(prompt, system_words[i])) system_work = 1;
+    for (uint32_t i = 0u; i < sizeof(vcs_words) / sizeof(vcs_words[0]); i++)
+        if (prompt_has_word(prompt, vcs_words[i])) vcs_work = 1;
+
+    /* An unclassified natural-language request keeps the complete implemented
+     * registry. Once intent is known, take the UNION of matching groups so a
+     * request such as "create a file and build it" retains both halves. */
+    if (!file_work && !build_work && !process_work && !system_work && !vcs_work)
+        return 1;
+    if (file_work && (tool_name_prefix(tool->name, "fs.") ||
+                      tool_name_prefix(tool->name, "bin.") ||
+                      tool_name_prefix(tool->name, "workspace."))) return 1;
+    if (build_work && (tool_name_prefix(tool->name, "build.") ||
+                       tool_name_prefix(tool->name, "test.") ||
+                       tool_name_prefix(tool->name, "diagnostics.") ||
+                       tool_name_prefix(tool->name, "project.") ||
+                       tool_name_prefix(tool->name, "static.") ||
+                       tool_name_prefix(tool->name, "format.") ||
+                       tool_name_prefix(tool->name, "debug.") ||
+                       tool_name_prefix(tool->name, "workspace."))) return 1;
+    if (process_work && tool_name_prefix(tool->name, "process.")) return 1;
+    if (system_work && tool_name_prefix(tool->name, "system.")) return 1;
+    if (vcs_work && (tool_name_prefix(tool->name, "vcs.") ||
+                     tool_name_prefix(tool->name, "diff."))) return 1;
+    return 0;
+}
+
+static int verified_mutation_tool(uint16_t opcode)
+{
+    switch (opcode) {
+    case AI_OP_FS_WRITE:
+    case AI_OP_FS_APPEND:
+    case AI_OP_FS_EDIT:
+    case AI_OP_FS_PATCH:
+    case AI_OP_FS_MKDIR:
+    case AI_OP_FS_RENAME:
+    case AI_OP_FS_DELETE:
+    case AI_OP_BIN_RESTORE:
+    case AI_OP_BIN_EMPTY:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static void sb_u64(char *dst, uint32_t cap, uint32_t *at, uint64_t value)
@@ -1762,9 +1874,15 @@ static int dispatch_tool_call(const char *content, uint32_t clen,
         const char *f = fp[k + 1u]; uint32_t L = fl[k + 1u];
         switch (t->arg_types[k]) {
         case AI_T_PATH:
-            field_cstr(f, L, argbuf); ai_arg_set_str(&args[k], AI_T_PATH, argbuf); break;
+            if (!ai_directive_field_copy(f, L, argbuf, sizeof argbuf)) {
+                sb_add(obs, obs_cap, &oa, "path argument is too long"); return 0;
+            }
+            ai_arg_set_str(&args[k], AI_T_PATH, argbuf); break;
         case AI_T_STR:
-            field_cstr(f, L, argbuf); ai_arg_set_str(&args[k], AI_T_STR, argbuf); break;
+            if (!ai_directive_field_copy(f, L, argbuf, sizeof argbuf)) {
+                sb_add(obs, obs_cap, &oa, "text argument is too long"); return 0;
+            }
+            ai_arg_set_str(&args[k], AI_T_STR, argbuf); break;
         case AI_T_U64: case AI_T_BOOL: {
             uint64_t v = 0u;
             if (!parse_u64_field(f, L, &v)) {
@@ -1836,6 +1954,8 @@ static int run_agentic(const char *prompt, uint32_t seq, uint16_t opcode)
 {
     uint32_t at = 0u;
     int tools_enabled = prompt_requests_tools(prompt);
+    (void)emit_reply_chunk(seq, opcode, AI_E_OK, 1,
+                           "[working] analyzing request");
     if (!chat_append(&at, tools_enabled ? SYS_PREAMBLE_HEAD :
                                            CHAT_ONLY_PREAMBLE)) {
         return AI_E_INVAL;
@@ -1845,6 +1965,7 @@ static int run_agentic(const char *prompt, uint32_t seq, uint16_t opcode)
         char spec[AI_ARGSPEC_MAX];
         for (uint32_t i = 0u; i < nt; i++) {
             if (!tools[i].implemented) continue;   /* don't advertise what cannot run */
+            if (!tool_relevant_to_prompt(&tools[i], prompt)) continue;
             ai_argspec(&tools[i], spec, sizeof spec);
             if (!chat_append(&at, "- ") ||
                 !chat_append(&at, tools[i].name) ||
@@ -1882,6 +2003,8 @@ static int run_agentic(const char *prompt, uint32_t seq, uint16_t opcode)
 
     for (uint32_t step = 0u; step < AGENT_MAX_STEPS; step++) {
         uint32_t save = at;
+        (void)emit_reply_chunk(seq, opcode, AI_E_OK, 1,
+                               "[working] generating response");
         if (!chat_append(&at, "<|im_start|>assistant\n<think>\n\n</think>\n\n")) {
             (void)emit_reply_chunk(seq, opcode, AI_E_INVAL, 0, "conversation too long");
             return AI_E_INVAL;
@@ -1925,7 +2048,14 @@ static int run_agentic(const char *prompt, uint32_t seq, uint16_t opcode)
         int ran = dispatch_tool_call(cnt, cnl, g_tool_obs, sizeof g_tool_obs);
 
         uint32_t la = 0u;                            /* honest, visible progress */
-        sb_add(g_status_line, sizeof g_status_line, &la, ran ? "[tool ran] " : "[tool refused] ");
+        sb_add(g_status_line, sizeof g_status_line, &la, "[step ");
+        sb_u64(g_status_line, sizeof g_status_line, &la, (uint64_t)step + 1u);
+        sb_add(g_status_line, sizeof g_status_line, &la, "/");
+        sb_u64(g_status_line, sizeof g_status_line, &la, AGENT_MAX_STEPS);
+        sb_add(g_status_line, sizeof g_status_line, &la, "] ");
+        sb_add(g_status_line, sizeof g_status_line, &la,
+               ran && verified_mutation_tool(g_tool_ast.opcode)
+                   ? "[verified] " : (ran ? "[tool ran] " : "[tool refused] "));
         sb_add(g_status_line, sizeof g_status_line, &la, g_tool_obs);
         sb_add(g_status_line, sizeof g_status_line, &la, "\n");
         (void)emit_reply_chunk(seq, opcode, AI_E_OK, 1, g_status_line);
@@ -1939,6 +2069,8 @@ static int run_agentic(const char *prompt, uint32_t seq, uint16_t opcode)
     }
 
     /* Step budget spent: take one final turn to answer from the real observations. */
+    (void)emit_reply_chunk(seq, opcode, AI_E_OK, 1,
+                           "[working] finalizing from verified observations");
     if (!chat_append(&at, "<|im_start|>assistant\n<think>\n\n</think>\n\n")) {
         (void)emit_reply_chunk(seq, opcode, AI_E_OK, 0, "");
         return AI_E_OK;
@@ -1953,6 +2085,17 @@ static int run_agentic(const char *prompt, uint32_t seq, uint16_t opcode)
             gerr == AI_E_INVAL ? "prompt exceeds model context window" :
             "model inference failed; see service diagnostics");
         return gerr;
+    }
+    /* A tool directive after the budget is not an answer and must never be
+     * displayed as if it ran. Report the bounded refusal honestly so a caller
+     * can continue with a fresh request instead of believing the task finished. */
+    const char *remaining; uint32_t remaining_len, remaining_keep;
+    if (ai_directive_span(g_turn, tlen, &remaining, &remaining_len,
+                          &remaining_keep)) {
+        (void)remaining; (void)remaining_len; (void)remaining_keep;
+        (void)emit_reply_chunk(seq, opcode, AI_E_BUSY, 0,
+                               "agent action budget exhausted; remaining tool was not run");
+        return AI_E_BUSY;
     }
     if (!emit_text_chunked(seq, opcode, g_turn, tlen)) {
         (void)emit_reply_chunk(seq, opcode, AI_E_IO, 0,

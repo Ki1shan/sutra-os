@@ -63,6 +63,14 @@ static void test_parser(void)
     const char *one = "sys.observe";                  /* zero-arg tool: single field */
     ai_directive_split(one, (uint32_t)strlen(one), fp, fl, &nf);
     CHECK(nf == 1 && fl[0] == 11, "split: single field, no pipe");
+
+    const char *escaped = "fs.write|/A.TXT|a\\|b\\\\c";
+    char decoded[32];
+    ai_directive_split(escaped, (uint32_t)strlen(escaped), fp, fl, &nf);
+    CHECK(nf == 3, "split: escaped pipe stays inside the text field");
+    CHECK(ai_directive_field_copy(fp[2], fl[2], decoded, sizeof decoded) &&
+          strcmp(decoded, "a|b\\c") == 0,
+          "field copy: escaped pipe and backslash round-trip");
 }
 
 static void test_gate(void)

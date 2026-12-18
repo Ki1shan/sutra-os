@@ -27,12 +27,17 @@ python3 scripts/validate_model_package.py
 ```
 
 The package is a Qwen3 BF16 model with 596,049,920 parameters and
-approximately 1.20 GB of files. It is not copied into the current 16 MiB
-FAT16 runtime disk or ISO by the Phase 1 build. Full in-OS inference requires a
-larger runtime storage layout, substantially more memory than the current
-256 MiB test profile, and a userspace Qwen3/BF16 execution engine. Until those
-components are implemented and tested, the bridge must continue to report an
-honest unavailable runtime rather than claiming that this package is executable.
+approximately 1.20 GB of files. It is not copied into the normal ISO or the
+small regression disk. `scripts/run_model.sh vbox-bios` provisions a separate
+1536 MiB model disk; the 4096 MiB and 6144 MiB VirtualBox profiles load the
+weights fully resident in guest RAM.
+
+The freestanding userspace service now executes the bounded production path:
+guest tokenizer tables, 28-layer BF16 inference, streamed Chat/Terminal text,
+and the shared capability-gated AI service. The real-model acceptance gate
+requires the resident marker, non-empty generated answers, and the
+`CHAT-AND-TERMINAL-IPC-PASS` marker. This proves the developer-preview path;
+it does not claim broad answer quality or interactive latency.
 
 ## Phase 3 executable increment
 

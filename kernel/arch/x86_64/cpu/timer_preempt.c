@@ -48,15 +48,15 @@ static void report_scheduling_live(struct cpu_local *cpu)
     serial_line_end(f);
 }
 
-/* CPU utilisation meter. Every preempt tick is attributed to the thread that was
- * running when it fired (cpu->current): a tick on the per-CPU idle thread is idle,
- * anything else is busy. Exposed read-only via syscall 47 (see syscall.c) so the
- * desktop telemetry graph shows a REAL load %, not a fabricated one. SMP is
- * disabled (single CPU), so one global pair is exact.
- * ponytail: single global meter; per-CPU array if SMP is ever re-enabled. */
-static volatile uint64_t g_busy_ticks = 0;
-static volatile uint64_t g_total_ticks = 0;
-void cpu_util_read(uint64_t *busy, uint64_t *total) { *busy = g_busy_ticks; *total = g_total_ticks; }
+/* Each timer event is attributed to the thread running on that CPU. The
+ * aggregate counters make the reported busy ratio reflect all online CPUs. */
+static uint64_t g_busy_ticks;
+static uint64_t g_total_ticks;
+void cpu_util_read(uint64_t *busy, uint64_t *total)
+{
+    *busy = __atomic_load_n(&g_busy_ticks, __ATOMIC_RELAXED);
+    *total = __atomic_load_n(&g_total_ticks, __ATOMIC_RELAXED);
+}
 
 uint64_t timer_preempt_decide_core(struct scheduler *s, uint64_t current_rsp)
 {
@@ -67,8 +67,9 @@ uint64_t timer_preempt_decide_core(struct scheduler *s, uint64_t current_rsp)
     if (me != NULL) {
         me->preempt_rsp = current_rsp;
         me->ticks++;
-        g_total_ticks++;
-        if (me != cpu->idle) g_busy_ticks++;
+        __atomic_add_fetch(&g_total_ticks, 1u, __ATOMIC_RELAXED);
+        if (me != cpu->idle)
+            __atomic_add_fetch(&g_busy_ticks, 1u, __ATOMIC_RELAXED);
         if (!cancelled && me->state == THREAD_RUNNING) {
             me->state = THREAD_READY;
         }
@@ -98,8 +99,8 @@ void sched_post_switch(void)
 
 uint64_t timer_preempt_decide(uint64_t current_rsp)
 {
+    timer_tick();
     if (get_cpu_local()->is_bsp) {
-        timer_tick();
         xhci_poll();   /* drain USB HID reports at tick rate (no xHCI IRQ) */
         mouse_poll_absolute();
     }

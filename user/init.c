@@ -10,6 +10,7 @@
 #include "assets.h"
 #include "statusglyphs.h"
 #include "ai_ast.h"     /* real AST encode/decode — same code the service uses */
+#include "ai_tools.h"   /* stable opcode names for approval descriptions       */
 #include "ai_ipc.h"     /* chunked desktop<->service IPC transport             */
 #include "sutra.c"
 
@@ -731,18 +732,42 @@ static int      ai_send_prompt(const char *prompt);  /* defined with the AI pane
 static uint32_t ai_req_seq;                           /* request seq (defined below)     */
 static int      term_ai_pending = 0;
 static uint32_t term_ai_seq = 0;
+/* Set only after INIT successfully spawns the real guest AI service.  This is
+ * a process-start signal, not a claim that a production model is loaded; the
+ * first request still reports the service's honest model/error result. */
+static int      ai_service_started = 0;
 
-static void term_print(const char *msg) {
-    if (term_num_lines < 24) {
-        int i = 0;
-        while (msg[i] && i < 79) { term_lines[term_num_lines][i] = msg[i]; i++; }
-        term_lines[term_num_lines][i] = 0; term_num_lines++;
-    } else {
+static void term_push_line(const char *msg, int len) {
+    if (len < 0) len = 0;
+    if (len > 79) len = 79;
+    if (term_num_lines >= 24) {
         for (int j = 1; j < 24; j++)
             for (int i = 0; i < 80; i++) term_lines[j-1][i] = term_lines[j][i];
-        int i = 0;
-        while (msg[i] && i < 79) { term_lines[23][i] = msg[i]; i++; }
-        term_lines[23][i] = 0;
+        term_num_lines = 23;
+    }
+    for (int i = 0; i < len; i++) term_lines[term_num_lines][i] = msg[i];
+    term_lines[term_num_lines][len] = 0;
+    term_num_lines++;
+}
+
+/* AI result chunks may contain real source newlines. Keep those visible and
+ * wrap long status/code lines instead of drawing a newline byte as an invisible
+ * glyph or silently losing everything after column 79. */
+static void term_print(const char *msg) {
+    int off = 0;
+    if (!msg || !msg[0]) { term_push_line("", 0); return; }
+    for (;;) {
+        char line[80];
+        int n = 0;
+        while (msg[off] && msg[off] != '\n' && n < 79) line[n++] = msg[off++];
+        term_push_line(line, n);
+        if (msg[off] == '\n') {
+            off++;
+            if (!msg[off]) break;
+            continue;
+        }
+        if (!msg[off]) break;
+        /* The current physical line filled; continue with the remaining text. */
     }
 }
 /* ================================================================
@@ -761,6 +786,7 @@ static void term_print(const char *msg) {
  * service tool the MODEL emits; this URL trigger is the surface-first stand-in.
  */
 static void ai_print(const char *msg);   /* defined with the AI terminal below */
+static void draw_ai_link_badge(int x, int y, int working);
 
 #define FETCH_SPIN 2000000
 #define FETCH_DRAIN_SPIN 5000
@@ -904,22 +930,47 @@ static int fetch_handle(const char *input, void (*sink)(const char *)) {
 static void terminal_draw(window_t *win, uint32_t *buf, int pitch) {
     (void)buf; (void)pitch;
     draw_window_frame(win);
+    draw_ai_link_badge(win->x + 176, win->y + 7, term_ai_pending);
     /* Terminal prompt header */
     draw_string(win->x + 10, win->y + 32, "$", 0x00FF88);
     int y = win->y + 35;
+    int maxchars = (win->w - 20) / 8;
+    if (maxchars < 8) maxchars = 8;
+    if (maxchars > 79) maxchars = 79;
     int max_visible = (win->h - 75) / 15;
-    int start = term_num_lines > max_visible ? term_num_lines - max_visible : 0;
-    for (int i = start; i < term_num_lines; i++) {
+    if (max_visible < 1) max_visible = 1;
+    int total_rows = 0;
+    for (int i = 0; i < term_num_lines; i++) {
+        int len = 0;
+        while (term_lines[i][len]) len++;
+        total_rows += len > 0 ? (len + maxchars - 1) / maxchars : 1;
+    }
+    int skip_rows = total_rows > max_visible ? total_rows - max_visible : 0;
+    int drawn_rows = 0;
+    for (int i = 0; i < term_num_lines && drawn_rows < max_visible; i++) {
         /* Color-code by line content */
         uint32_t color = 0xDDDDDD;
         if (term_lines[i][0] == '-' && term_lines[i][1] == '>') color = 0x00DDFF; /* AST translation = cyan */
         else if (term_lines[i][0] == ' ' && term_lines[i][3] == '-' && term_lines[i][4] == '>') color = 0x88BBDD; /* sub-arrow = light blue */
+        else if (str_contains(term_lines[i], "[working]")) color = 0xFFCC44;
+        else if (str_contains(term_lines[i], "[verified]")) color = 0x00FF88;
+        else if (str_contains(term_lines[i], "[tool refused]")) color = 0xFFAA55;
         else if (term_lines[i][0] == '[' && str_contains(term_lines[i], "Validated")) color = 0x00FF88; /* validated = green */
         else if (str_contains(term_lines[i], "DETECTED")) color = 0xFFAA33; /* detection = orange */
         else if (str_contains(term_lines[i], "not found") || str_contains(term_lines[i], "failed")) color = 0xFF5555; /* error = red */
         else if (term_lines[i][0] == '>') color = 0xBBBBBB; /* user input echo = gray */
-        draw_string(win->x + 10, y, term_lines[i], color);
-        y += 15;
+        int len = 0; while (term_lines[i][len]) len++;
+        for (int off = 0; off == 0 || off < len; off += maxchars) {
+            if (drawn_rows++ < skip_rows) continue;
+            if (y + 15 > win->y + win->h - 40) break;
+            char segment[80]; int n = 0;
+            for (int j = off; j < len && n < maxchars && n < 79; j++)
+                segment[n++] = term_lines[i][j];
+            segment[n] = 0;
+            draw_string(win->x + 10, y, segment, color);
+            y += 15;
+            if (drawn_rows - skip_rows >= max_visible) break;
+        }
     }
     /* Input line */
     draw_string(win->x + 10, y + 5, "$ ", 0x00FFFF);
@@ -1004,6 +1055,8 @@ static void terminal_kbd(window_t *win, char c) {
                     char pstr[16]; u_itoa(pid, pstr);
                     int m = 24, pi = 0; while (pstr[pi]) msg[m++] = pstr[pi++]; msg[m] = 0;
                     term_print(msg);
+                } else if (term_ai_pending) {
+                    term_print("   SUTRA AI: still working; wait for current reply");
                 } else if (ai_send_prompt(win->text_buf)) {
                     /* Not a builtin, not a binary -> real free text. Send it to the
                      * AI service over the real pipe; ai_drain_replies() streams the
@@ -1905,7 +1958,11 @@ static void settings_click(window_t *win, int mx, int my) {
  * ================================================================ */
 static char ai_lines[20][80];
 static int ai_num_lines = 0;
+static int ai_scroll_max_offset(window_t *win);
+
 static void ai_print(const char *msg) {
+    int was_following_latest = !w_ai || w_ai->scroll_offset == 0;
+    int old_max_offset = w_ai ? ai_scroll_max_offset(w_ai) : 0;
     if (ai_num_lines < 20) {
         int i = 0; while (msg[i] && i < 79) { ai_lines[ai_num_lines][i] = msg[i]; i++; }
         ai_lines[ai_num_lines][i] = 0; ai_num_lines++;
@@ -1913,6 +1970,17 @@ static void ai_print(const char *msg) {
         for (int j = 1; j < 20; j++) for (int i = 0; i < 80; i++) ai_lines[j-1][i] = ai_lines[j][i];
         int i = 0; while (msg[i] && i < 79) { ai_lines[19][i] = msg[i]; i++; }
         ai_lines[19][i] = 0;
+    }
+    if (w_ai) {
+        int new_max_offset = ai_scroll_max_offset(w_ai);
+        if (was_following_latest) {
+            w_ai->scroll_offset = 0;
+        } else {
+            w_ai->scroll_offset += old_max_offset - new_max_offset;
+            if (w_ai->scroll_offset < -new_max_offset)
+                w_ai->scroll_offset = -new_max_offset;
+            if (w_ai->scroll_offset > 0) w_ai->scroll_offset = 0;
+        }
     }
 }
 
@@ -1994,6 +2062,7 @@ static ai_ipc_reasm_t ai_res_reasm;
 static ai_ast_t   ai_res_ast;
 static uint32_t   ai_req_seq = 100u;   /* desktop request sequence, distinct base */
 static int        ai_waiting = 0;      /* a request is outstanding                */
+static uint32_t   ai_wait_seq = 0u;    /* sequence currently shown in Chat        */
 
 /* ---- OS change #1 Phase 1b: interactive approval of a model-PROPOSED mutation.
  * The AI service may propose a mutating action; it sends the EXACT ACTION frame
@@ -2007,23 +2076,51 @@ static int        ai_waiting = 0;      /* a request is outstanding              
 static int      ai_approve_pending = 0;     /* 1 = approval modal is up        */
 static uint32_t ai_approve_seq = 0u;        /* pending proposal's frame seq    */
 static uint16_t ai_approve_opcode = 0u;     /* pending proposal's opcode       */
-static char     ai_approve_desc[72];        /* human-readable "action #N PATH" */
+static char     ai_approve_desc[72];        /* human-readable "tool PATH" */
 static ai_arg_t ai_apv_args[2];
 static uint8_t  ai_apv_tx[128];
 
+static const char *ai_action_name(uint16_t opcode)
+{
+    switch (opcode) {
+    case AI_OP_FS_READ: return "fs.read";
+    case AI_OP_FS_WRITE: return "fs.write";
+    case AI_OP_FS_APPEND: return "fs.append";
+    case AI_OP_FS_EXISTS: return "fs.exists";
+    case AI_OP_FS_GLOB: return "fs.glob";
+    case AI_OP_FS_GREP: return "fs.grep";
+    case AI_OP_FS_EDIT: return "fs.edit";
+    case AI_OP_FS_PATCH: return "fs.patch";
+    case AI_OP_FS_ROLLBACK: return "fs.rollback";
+    case AI_OP_FS_MKDIR: return "fs.mkdir";
+    case AI_OP_FS_DELETE: return "fs.delete";
+    case AI_OP_FS_RENAME: return "fs.rename";
+    case AI_OP_BIN_RESTORE: return "bin.restore";
+    case AI_OP_BIN_EMPTY: return "bin.empty";
+    case AI_OP_WS_LIST: return "workspace.list";
+    case AI_OP_PROC_SPAWN: return "process.spawn";
+    case AI_OP_PROC_WAIT: return "process.wait";
+    case AI_OP_BUILD_INVOKE: return "build.invoke";
+    case AI_OP_TEST_RUN: return "test.run";
+    default: return 0;
+    }
+}
+
 /* Build an honest one-line description of the proposed action for the modal.
- * ponytail: shows the opcode NUMBER (this desktop has no tool-name registry; the
- * service owns names) plus the first string/path argument, which is the thing a
- * human actually recognises (the file being written, the process being spawned). */
+ * The stable registry name plus the first path/string argument gives the human
+ * the actual operation and target, rather than an opaque numeric opcode. */
 static void ai_describe_proposal(const ai_ast_t *a, char *out, int cap)
 {
     int m = 0;
-    const char *p = "action #";
+    const char *name = ai_action_name(a->opcode);
+    const char *p = name ? name : "action #";
     while (*p && m < cap - 1) { out[m++] = *p++; }
-    char d[8]; int dn = 0; uint32_t v = a->opcode;
-    if (v == 0u) { d[dn++] = '0'; }
-    while (v && dn < 8) { d[dn++] = (char)('0' + (v % 10u)); v /= 10u; }
-    while (dn > 0 && m < cap - 1) { out[m++] = d[--dn]; }
+    if (!name) {
+        char d[8]; int dn = 0; uint32_t v = a->opcode;
+        if (v == 0u) { d[dn++] = '0'; }
+        while (v && dn < 8) { d[dn++] = (char)('0' + (v % 10u)); v /= 10u; }
+        while (dn > 0 && m < cap - 1) out[m++] = d[--dn];
+    }
     for (uint16_t i = 0; i < a->n_args; i++) {
         if (a->args[i].type == AI_T_STR || a->args[i].type == AI_T_PATH) {
             if (m < cap - 2) { out[m++] = ' '; }
@@ -2061,12 +2158,54 @@ static int ai_send_prompt(const char *prompt) {
  * pending and report slow inference instead of presenting it as a dead service. */
 #define AI_SLOW_REPLY_NOTICE_MS 120000u
 static uint64_t ai_wait_started_ms;
+static uint64_t ai_wait_last_frame_ms;
 static int ai_slow_reply_notice_sent;
 
 static void ai_wait_begin(void)
 {
-    ai_wait_started_ms = sys_uptime_ms();
+    uint64_t now = sys_uptime_ms();
+    ai_wait_started_ms = now;
+    ai_wait_last_frame_ms = now;
     ai_slow_reply_notice_sent = 0;
+}
+
+static void ai_chat_wait_begin(void)
+{
+    ai_waiting = 1;
+    ai_wait_seq = ai_req_seq;
+    ai_wait_begin();
+}
+
+/* Small, honest status indicator shared by the Chat and Terminal title bars.
+ * "IPC online" means the service process was spawned; it deliberately does not
+ * imply that the model package is present or that a request has completed. */
+static void draw_ai_link_badge(int x, int y, int working)
+{
+    const char *label;
+    char elapsed[16];
+    char working_label[32];
+    uint32_t color;
+    if (working) {
+        int n = 0;
+        u_itoa((sys_uptime_ms() - ai_wait_started_ms) / 1000u, elapsed);
+        working_label[n++] = 'w'; working_label[n++] = 'o';
+        working_label[n++] = 'r'; working_label[n++] = 'k';
+        working_label[n++] = 'i'; working_label[n++] = 'n';
+        working_label[n++] = 'g'; working_label[n++] = ' ';
+        for (int i = 0; elapsed[i] && n < (int)sizeof(working_label) - 2; i++)
+            working_label[n++] = elapsed[i];
+        working_label[n++] = 's'; working_label[n] = 0;
+        label = working_label;
+        color = 0xFFCC44;
+    } else if (ai_service_started) {
+        label = "IPC online";
+        color = 0x00E5A0;
+    } else {
+        label = "offline";
+        color = 0xFF6677;
+    }
+    draw_circle(x + 4, y + 9, 3, color);
+    draw_string(x + 12, y, label, color);
 }
 
 /* Non-blocking: drain any completed reply frame from the service and print it.
@@ -2078,17 +2217,18 @@ static void ai_drain_replies(void) {
     if (rc <= 0) {
         if ((ai_waiting || cs_ast_pending || term_ai_pending) &&
             !ai_slow_reply_notice_sent &&
-            sys_uptime_ms() - ai_wait_started_ms >= AI_SLOW_REPLY_NOTICE_MS) {
+            sys_uptime_ms() - ai_wait_last_frame_ms >= AI_SLOW_REPLY_NOTICE_MS) {
             if (ai_waiting)
                 ai_print("SUTRA AI: still working; inference is taking longer than expected.");
             if (cs_ast_pending) cs_set_result("inference still running");
             if (term_ai_pending)
                 term_print("   SUTRA AI: still working; inference is slow");
             ai_slow_reply_notice_sent = 1;
+            mark_all_dirty();
         }
         return;
     }
-    ai_wait_begin();      /* a frame arrived: restart the slow-reply timer */
+    ai_wait_last_frame_ms = sys_uptime_ms();
     int rej = ai_decode(ai_res_reasm.buf, (uint32_t)rc, &ai_res_ast);
     ai_ipc_reasm_init(&ai_res_reasm);
     if (rej != AI_REJ_OK) {
@@ -2111,16 +2251,20 @@ static void ai_drain_replies(void) {
     /* Route a Verify AST reply (matched by request seq) to Code Studio's panel
      * instead of the AI chat log — the actual decoded RESULT/ERROR verdict. */
     if (cs_ast_pending && ai_res_ast.seq == cs_ast_seq) {
-        cs_ast_pending = 0;
         if (ai_res_ast.kind == AI_KIND_RESULT) {
             if (ai_res_ast.n_args >= 3u && ai_res_ast.args[2].type == AI_T_STR)
                 cs_set_result(ai_res_ast.args[2].s);
             else if (ai_res_ast.n_args >= 1u && ai_res_ast.args[0].type == AI_T_U64)
                 cs_set_result(ai_res_ast.args[0].u == 0u ? "AST OK" : "AST non-zero");
             else cs_set_result("AST OK");
+            if (!(ai_res_ast.n_args >= 2u && ai_res_ast.args[1].type == AI_T_U64 &&
+                  ai_res_ast.args[1].u == 1u))
+                cs_ast_pending = 0;
         } else if (ai_res_ast.kind == AI_KIND_ERROR) {
+            cs_ast_pending = 0;
             cs_set_result("rejected by svc");
         } else {
+            cs_ast_pending = 0;
             cs_set_result("unexpected reply");
         }
         mark_all_dirty();
@@ -2150,17 +2294,22 @@ static void ai_drain_replies(void) {
         mark_all_dirty();
         return;
     }
-    ai_waiting = 0;
     /* RESULT: args = err(u64), obs_delta(u64), [text(str)]. Print the text if any,
      * else name the error code so an empty honest failure is still legible. */
     if (ai_res_ast.kind == AI_KIND_RESULT) {
+        int chat_reply = ai_waiting && ai_res_ast.seq == ai_wait_seq;
+        int final = !(ai_res_ast.n_args >= 2u && ai_res_ast.args[1].type == AI_T_U64
+                      && ai_res_ast.args[1].u == 1u);
         if (ai_res_ast.n_args >= 3u && ai_res_ast.args[2].type == AI_T_STR) {
             char line[80] = "SUTRA AI: "; int m = 10;
             const char *s = ai_res_ast.args[2].s;
+            const char *log_text = s;
             while (*s && m < 79) line[m++] = *s++;
             line[m] = 0;
             ai_print(line);
-            chatlog_append(line);   /* persist the real reply to /CHAT.LOG */
+            if (!chat_reply || log_text[0] != '[' ||
+                (log_text[1] != 'w' && log_text[1] != 't'))
+                chatlog_append(line);   /* persist the real reply to /CHAT.LOG */
         } else if (ai_res_ast.n_args >= 2u &&
                    ai_res_ast.args[0].type == AI_T_U64 &&
                    ai_res_ast.args[1].type == AI_T_U64 &&
@@ -2171,7 +2320,16 @@ static void ai_drain_replies(void) {
             ai_print(ai_res_ast.args[0].u == 0u
                      ? "SUTRA AI: ok" : "SUTRA AI: (no output; non-zero result)");
         }
+        if (chat_reply && final) ai_waiting = 0;
+        mark_all_dirty();
+        return;
     } else if (ai_res_ast.kind == AI_KIND_ERROR) {
+        if (ai_waiting && ai_res_ast.seq == ai_wait_seq) {
+            ai_waiting = 0;
+            ai_print("SUTRA AI: request rejected by service");
+            mark_all_dirty();
+            return;
+        }
         ai_print("SUTRA AI: request rejected by service");
     }
     mark_all_dirty();
@@ -2231,7 +2389,7 @@ static void mem_continue_session(int start, const char *req) {
     if (k < 251) { p[k++] = ' '; p[k++] = ':'; p[k++] = ':'; p[k++] = ' '; }
     for (const char *c = req; *c && k < 255; c++) p[k++] = *c;
     p[k] = 0;
-    if (ai_send_prompt(p)) { ai_waiting = 1; ai_wait_begin(); ai_print("SUTRA AI: ..."); }
+    if (ai_send_prompt(p)) { ai_chat_wait_begin(); ai_print("SUTRA AI: ..."); }
     else ai_print("SUTRA AI: [could not reach AI service]");
 }
 
@@ -2263,9 +2421,9 @@ static int mem_handle_continue(const char *req) {
  *
  * Honest scope: each chip SENDS its label as a real natural-language prompt over
  * the existing AST/IPC pipe (ai_send_prompt → /AI_SVC.ELF → real model). They are
- * conversation shortcuts, not fake action buttons — the model answers in NL and,
- * until Stage 2's agentic tool-loop lands, cannot itself run the action (some, like
- * git, map to honestly NOT_IMPLEMENTED caps). No fabricated results anywhere. */
+ * conversation shortcuts, not fake action buttons — the agentic loop may select a
+ * registered tool, with capability checks and approval where required. Some actions,
+ * like Git inspection, still report their real implementation status. */
 static const char *ai_chips[] = {
     "Create a Python project",
     "Run a terminal command",
@@ -2280,11 +2438,27 @@ static const char *ai_chips[] = {
 #define AI_CHIP_GAP 7
 #define AI_CHIPS_TOP 116 /* y of first chip, window-relative                 */
 
+static int ai_scroll_max_offset(window_t *win) {
+    int maxchars = (win->w - 24) / 8;
+    if (maxchars < 8) maxchars = 8;
+    if (maxchars > 120) maxchars = 120;
+    int maxrows = (win->h - 76) / 15;
+    if (maxrows < 1) maxrows = 1;
+    int total = 0;
+    for (int i = 0; i < ai_num_lines; i++) {
+        int len = 0; while (ai_lines[i][len]) len++;
+        int rows = (len + maxchars - 1) / maxchars;
+        total += rows > 0 ? rows : 1;
+    }
+    return total > maxrows ? total - maxrows : 0;
+}
+
 static void ai_draw(window_t *win, uint32_t *buf, int pitch) {
     (void)buf; (void)pitch;
     draw_window_frame(win);
     int cx = win->x, cy = win->y;
     int input_y = cy + win->h - 40;
+    draw_ai_link_badge(cx + 88, cy + 7, ai_waiting);
 
     if (ai_num_lines == 0) {
         /* Greeting card (font has no emoji; the mockup's 👋 is dropped honestly). */
@@ -2298,6 +2472,14 @@ static void ai_draw(window_t *win, uint32_t *buf, int pitch) {
                                     AI_CHIP_H, 8, 0x1B2A3A, 255);
             draw_string(cx + AI_CHIP_X + 12, chy + 6, ai_chips[i], 0x00C8E6);
         }
+        /* Recording-friendly explanation of the two surfaces: this is a real
+         * shared-service label, not a decorative claim about model readiness. */
+        int sy = cy + 346;
+        draw_rounded_rect_alpha(cx + 14, sy, win->w - 28, 54, 8, 0x0E1A26, 235);
+        draw_circle(cx + 28, sy + 18, 4, ai_service_started ? 0x00E5A0 : 0xFF6677);
+        draw_string(cx + 40, sy + 10, ai_service_started ? "Chat + Terminal share guest IPC"
+                                                         : "Guest AI service is not running", 0xD7E5EE);
+        draw_string(cx + 40, sy + 29, "Mutating actions pause for your approval.", 0x7F96A5);
     } else {
         /* Conversation scrollback: '>' lines are the user's echo (muted), the rest
          * are real service replies (cyan). Long lines WRAP to the window width and
@@ -2308,16 +2490,16 @@ static void ai_draw(window_t *win, uint32_t *buf, int pitch) {
         if (maxchars > 120) maxchars = 120;
         int maxrows = (input_y - top) / 15; if (maxrows < 1) maxrows = 1;
         /* Count total wrapped rows so we can drop the oldest and keep the newest. */
-        int total = 0;
-        for (int i = 0; i < ai_num_lines; i++) {
-            int len = 0; while (ai_lines[i][len]) len++;
-            int r = (len + maxchars - 1) / maxchars; if (r < 1) r = 1;
-            total += r;
-        }
-        int skip = total > maxrows ? total - maxrows : 0;
+        int total = ai_scroll_max_offset(win) + maxrows;
+        int skip = total > maxrows ? total - maxrows + win->scroll_offset : 0;
+        if (skip < 0) skip = 0;
+        if (skip > total - maxrows) skip = total - maxrows;
         int y = top, drawn = 0;
         for (int i = 0; i < ai_num_lines && y + 15 <= input_y; i++) {
             uint32_t color = (ai_lines[i][0] == '>') ? 0x8895A0 : 0x00E5FF;
+            if (str_contains(ai_lines[i], "[working]")) color = 0xFFCC44;
+            else if (str_contains(ai_lines[i], "[verified]")) color = 0x00FF88;
+            else if (str_contains(ai_lines[i], "[tool refused]")) color = 0xFFAA55;
             int len = 0; while (ai_lines[i][len]) len++;
             for (int off = 0; off == 0 || off < len; off += maxchars) {
                 if (drawn++ < skip) continue;
@@ -2360,7 +2542,7 @@ static void ai_click(window_t *win, int mx, int my) {
             chatlog_begin_session();
             chatlog_append(p);   /* persist the user's line to /CHAT.LOG */
             if (ai_send_prompt(ai_chips[i])) {
-                ai_waiting = 1; ai_wait_begin();
+                ai_chat_wait_begin();
                 ai_print("SUTRA AI: ...");
             } else {
                 ai_print("SUTRA AI: [could not reach AI service]");
@@ -2418,14 +2600,17 @@ static void ai_kbd(window_t *win, char c) {
                 chatlog_begin_session();
                 chatlog_append(p);
             } else {
-                chatlog_begin_session();
-                chatlog_append(p);   /* persist the user's line to /CHAT.LOG */
-                if (ai_send_prompt(input)) {
-                    ai_waiting = 1;
-                    ai_wait_begin();
-                    ai_print("SUTRA AI: ...");   /* awaiting service reply over IPC */
+                if (ai_waiting) {
+                    ai_print("SUTRA AI: still working; wait for the current reply");
                 } else {
-                    ai_print("SUTRA AI: [could not reach AI service]");
+                    chatlog_begin_session();
+                    chatlog_append(p);   /* persist the user's line to /CHAT.LOG */
+                    if (ai_send_prompt(input)) {
+                        ai_chat_wait_begin();
+                        ai_print("SUTRA AI: ...");   /* awaiting service reply over IPC */
+                    } else {
+                        ai_print("SUTRA AI: [could not reach AI service]");
+                    }
                 }
             }
             win->text_len = 0; win->text_buf[0] = 0;
@@ -3093,15 +3278,27 @@ void _start(void) {
 
     /* Create windows — assign to GLOBALS (NOT local shadows!) */
     w_sys  = create_window(200, 60, 350, 320, "Hardware Telemetry", sysmon_draw, 0, 0);
-    /* Sits in the gap between Quick Access (ends x170) and the centered wallpaper
-     * S (starts x545): x180+360=540, so both the left panel and the glowing S
-     * stay fully visible on the first frame. */
-    w_term = create_window(180, 150, 360, 300, "sutra-shell", terminal_draw, terminal_kbd, 0);
+    /* Recording layout: keep the two real AI surfaces side-by-side at the common
+     * 1024x768 VBox mode while retaining usable minimum widths on smaller modes. */
+    int demo_term_w = (SCREEN_W >= 1100) ? 460 : (SCREEN_W >= 900 ? 420 : 340);
+    int demo_chat_w;
+    if (SCREEN_W >= 1400) {
+        demo_chat_w = 760;  /* keep a host-sized recording readable, not stretched */
+    } else {
+        demo_chat_w = (int)SCREEN_W - demo_term_w - 26 - 48;
+        if (demo_chat_w < 360) demo_chat_w = 360;
+    }
+    int demo_pair_w = demo_term_w + 26 + demo_chat_w;
+    int demo_pair_x = (int)SCREEN_W > demo_pair_w + 48
+                    ? ((int)SCREEN_W - demo_pair_w) / 2 : 24;
+    int demo_term_x = demo_pair_x;
+    int demo_chat_x = demo_term_x + demo_term_w + 26;
+    w_term = create_window(demo_term_x, 150, demo_term_w, 330, "sutra-shell", terminal_draw, terminal_kbd, 0);
     w_fm   = create_window(250, 100, 400, 350, "Files", fm_draw, 0, fm_click);
     w_code = create_window(350, 150, 480, 380, "Sutra Studio", codestudio_draw, codestudio_kbd, codestudio_click);
     w_set  = create_window(400, 120, 360, 300, "Settings", settings_draw, 0, settings_click);
     w_cap  = create_window(300, 120, 450, 320, "Capabilities", cap_draw, 0, 0);
-    w_ai   = create_window(470, 70, 440, 520, "Chats", ai_draw, ai_kbd, ai_click);
+    w_ai   = create_window(demo_chat_x, 70, demo_chat_w, 520, "Chats", ai_draw, ai_kbd, ai_click);
     w_apps = create_window(330, 120, 360, 300, "Apps", apps_draw, 0, apps_click);
     /* Quick Access (top-left S) + AI Memory (a Quick Access tile). Both start
      * hidden; create_window already zeroes is_visible. */
@@ -3110,10 +3307,14 @@ void _start(void) {
     w_mem  = create_window(300, 90, 430, 360, "AI Memory", mem_draw, mem_kbd, mem_click);
     w_bin  = create_window(300, 110, 420, 320, "Recycle Bin", bin_draw, 0, bin_click);
 
-    /* Clean 1.webp first frame: no window auto-opens over the wallpaper + logo.
-     * The dock's Terminal icon opens sutra-shell on demand. */
-    w_term->is_visible = 0;
+    /* Developer-preview first frame: keep the two real AI surfaces visible so a
+     * recording can show Chat and sutra-shell using the same guest service. The
+     * wallpaper remains visible around them, and the user can still minimize or
+     * close either window normally. Chat receives focus so its prompt is ready. */
+    w_term->is_visible = 1;
     w_term->is_focused = 0;
+    w_ai->is_visible = 1;
+    w_ai->is_focused = 1;
     term_print("SUTRA OS Desktop initialized.");
     term_print("Type commands or use the dock.");
     draw_boot_screen(96);   /* window manager + apps constructed */
@@ -3143,7 +3344,14 @@ void _start(void) {
      * service is unreachable when a prompt is sent. */
     ai_ipc_reasm_init(&ai_res_reasm);
     int ai_pid = tool_exec("/AI_SVC.ELF");
-    if (ai_pid <= 0) { ai_print("SUTRA AI: service not present (/AI_SVC.ELF)"); }
+    if (ai_pid > 0) {
+        ai_service_started = 1;
+        term_print("   guest AI service started; Chat + Terminal share IPC");
+    } else {
+        ai_print("SUTRA AI: service not present (/AI_SVC.ELF)");
+        term_print("   guest AI service unavailable (/AI_SVC.ELF)");
+    }
+    mark_all_dirty();
     draw_boot_screen(99);   /* AI service launch attempted (non-fatal either way) */
 
     mark_all_dirty();
@@ -3300,6 +3508,13 @@ void _start(void) {
                         if (sc == w_fm) {
                             fm_scroll -= scroll_z * 28;         /* Files grid: pixels per notch */
                             if (fm_scroll < 0) fm_scroll = 0;
+                        } else if (sc == w_ai) {
+                            sc->scroll_offset -= scroll_z * 3;
+                            int max_offset = ai_scroll_max_offset(sc);
+                            if (sc->scroll_offset < -max_offset)
+                                sc->scroll_offset = -max_offset;
+                            if (sc->scroll_offset > 0)
+                                sc->scroll_offset = 0;
                         } else {
                             sc->scroll_offset -= scroll_z * 3; /* 3 lines per notch */
                             if (sc->scroll_offset < 0) sc->scroll_offset = 0;
@@ -3585,6 +3800,8 @@ void _start(void) {
                 if (w_sys && w_sys->is_visible) mark_window_dirty(w_sys); /* live telemetry */
                 g_caret_blink = !g_caret_blink;           /* blink the chat input caret */
                 if (w_ai && w_ai->is_visible && w_ai->is_focused) mark_window_dirty(w_ai);
+                if (w_term && w_term->is_visible && w_term->is_focused && term_ai_pending)
+                    mark_window_dirty(w_term);
             }
             stat_yields++;
             sys_yield();

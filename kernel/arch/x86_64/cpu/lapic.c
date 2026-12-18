@@ -1,8 +1,10 @@
 #include "lapic.h"
 #include "../acpi/acpi.h"
 #include "../mm/vmm.h"
-extern void serial_write(const char *);
-extern void serial_write_hex64(uint64_t);
+#include "../../../drivers/serial.h"
+#include "io.h"
+#include "smp.h"
+#include "timer.h"
 #define HIGHER_HALF_OFFSET 0xffff800000000000ULL
 
 #define LAPIC_ID            0x0020
@@ -26,8 +28,121 @@ extern void serial_write_hex64(uint64_t);
 #define LAPIC_TICR          0x0380
 #define LAPIC_TCCR          0x0390
 #define LAPIC_TDCR          0x03E0
+#define PIT_CHANNEL0_DATA   0x40
+#define PIT_COMMAND         0x43
+#define PIT_BASE_FREQUENCY  1193182u
+#define PIT_CALIBRATION_PERIODS 10u
+#define PIT_CALIBRATION_POLL_LIMIT 1000000u
+#define LAPIC_TIMER_VECTOR  32u
+#define LAPIC_TIMER_MASK    0x10000u
+#define LAPIC_TIMER_LEGACY_COUNT 0x200000u
 
 static uint32_t *lapic_base_ptr = 0;
+static volatile uint32_t g_timer_calibration_state;
+static uint32_t g_lapic_ticks_per_second;
+
+static uint16_t pit_channel0_read_count(void)
+{
+    outb(PIT_COMMAND, 0x00);
+    uint8_t low = inb(PIT_CHANNEL0_DATA);
+    uint8_t high = inb(PIT_CHANNEL0_DATA);
+    return (uint16_t)low | (uint16_t)((uint16_t)high << 8);
+}
+
+static int pit_channel0_wait_periods(uint32_t divisor, uint32_t periods)
+{
+    uint16_t threshold = (uint16_t)(divisor / 2u);
+    if (threshold == 0u) return 0;
+
+    for (uint32_t period = 0; period < periods; period++) {
+        uint32_t polls;
+        for (polls = 0; polls < PIT_CALIBRATION_POLL_LIMIT; polls++) {
+            if (pit_channel0_read_count() < threshold) break;
+            __asm__ volatile ("pause");
+        }
+        if (polls == PIT_CALIBRATION_POLL_LIMIT) return 0;
+
+        for (polls = 0; polls < PIT_CALIBRATION_POLL_LIMIT; polls++) {
+            if (pit_channel0_read_count() > threshold) break;
+            __asm__ volatile ("pause");
+        }
+        if (polls == PIT_CALIBRATION_POLL_LIMIT) return 0;
+    }
+    return 1;
+}
+
+static int lapic_calibrate_ticks_per_second(uint32_t *ticks_per_second)
+{
+    uint32_t pit_hz = timer_get_frequency();
+    if (!ticks_per_second || pit_hz == 0u) return 0;
+    uint32_t pit_divisor = PIT_BASE_FREQUENCY / pit_hz;
+    if (pit_divisor == 0u) return 0;
+
+    lapic_write(LAPIC_TDCR, 0x03u);
+    lapic_write(LAPIC_TIMER, LAPIC_TIMER_VECTOR | LAPIC_TIMER_MASK);
+    lapic_write(LAPIC_TICR, UINT32_MAX);
+    uint32_t start = lapic_read(LAPIC_TCCR);
+    if (start == 0u ||
+        !pit_channel0_wait_periods(pit_divisor,
+                                   PIT_CALIBRATION_PERIODS)) {
+        lapic_write(LAPIC_TICR, 0u);
+        return 0;
+    }
+
+    uint32_t end = lapic_read(LAPIC_TCCR);
+    lapic_write(LAPIC_TICR, 0u);
+    if (end >= start) return 0;
+
+    uint32_t elapsed = start - end;
+    uint64_t denominator = (uint64_t)pit_divisor *
+                           PIT_CALIBRATION_PERIODS;
+    uint64_t rate = ((uint64_t)elapsed * PIT_BASE_FREQUENCY +
+                     denominator / 2u) / denominator;
+    if (rate == 0u || rate > UINT32_MAX) return 0;
+    *ticks_per_second = (uint32_t)rate;
+    return 1;
+}
+
+static int lapic_timer_calibration_get(uint32_t *ticks_per_second)
+{
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(&g_timer_calibration_state, &expected, 1u,
+                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        uint32_t measured = 0u;
+        if (lapic_calibrate_ticks_per_second(&measured)) {
+            g_lapic_ticks_per_second = measured;
+            __atomic_store_n(&g_timer_calibration_state, 2u, __ATOMIC_RELEASE);
+            uint64_t flags = serial_line_begin();
+            serial_line_str("[lapic] timer calibrated; divided ticks/sec=");
+            serial_line_dec64(measured);
+            serial_line_str("\n");
+            serial_line_end(flags);
+            *ticks_per_second = measured;
+            return 1;
+        }
+        __atomic_store_n(&g_timer_calibration_state, 3u, __ATOMIC_RELEASE);
+        serial_write("[lapic] ERROR: PIT-referenced timer calibration failed\n");
+        return 0;
+    }
+
+    uint32_t state;
+    do {
+        state = __atomic_load_n(&g_timer_calibration_state, __ATOMIC_ACQUIRE);
+        if (state == 1u) __asm__ volatile ("pause");
+    } while (state == 1u);
+    if (state != 2u) return 0;
+    *ticks_per_second = g_lapic_ticks_per_second;
+    return 1;
+}
+
+static uint32_t lapic_online_cpu_count(void)
+{
+    uint32_t count = 0u;
+    for (int i = 0; i < g_cpu_count && i < MAX_CPUS; i++) {
+        if (g_cpus[i].is_online) count++;
+    }
+    return count == 0u ? 1u : count;
+}
 
 uint32_t lapic_read(uint32_t reg) {
     if (!lapic_base_ptr) return 0;
@@ -98,16 +213,30 @@ void lapic_init(void) {
 
 void lapic_timer_init(uint32_t frequency_hz) {
     if (!lapic_base_ptr) return;
-    
-    // V0.7: Isolated LAPIC Timer calibration logic.
-    // In a full implementation, we would calibrate the LAPIC ticks per second
-    // against the RTC, PIT, or ACPI PM timer. For now, we compute a safe
-    // static divider to keep the scheduler ticking reliably.
-    (void)frequency_hz;
-    
-    lapic_write(LAPIC_TDCR, 0x03); // Divide by 16
-    lapic_write(LAPIC_TIMER, 32 | 0x20000); // Vector 32, Periodic mode
-    lapic_write(LAPIC_TICR, 0x200000); // Initial count
+
+    uint32_t ticks_per_second = 0u;
+    uint32_t initial_count = LAPIC_TIMER_LEGACY_COUNT;
+    if (frequency_hz != 0u &&
+        lapic_timer_calibration_get(&ticks_per_second)) {
+        uint32_t calibrated_count =
+            lapic_timer_count_for_rate(ticks_per_second, frequency_hz);
+        uint32_t aggregate_hz =
+            timer_aggregate_frequency_hz(frequency_hz,
+                                         lapic_online_cpu_count());
+        if (calibrated_count != 0u && aggregate_hz != 0u) {
+            initial_count = calibrated_count;
+            timer_set_frequency_hz(aggregate_hz);
+        } else {
+            timer_set_frequency_hz(0u);
+            serial_write("[lapic] ERROR: calibrated timer frequency is out of range\n");
+        }
+    } else {
+        timer_set_frequency_hz(0u);
+    }
+
+    lapic_write(LAPIC_TDCR, 0x03u);
+    lapic_write(LAPIC_TIMER, LAPIC_TIMER_VECTOR | 0x20000u);
+    lapic_write(LAPIC_TICR, initial_count);
 }
 
 void lapic_eoi(void) {

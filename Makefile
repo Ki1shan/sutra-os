@@ -288,8 +288,8 @@ $(KERNEL_ELF): check-target-toolchain $(OBJECTS) kernel/arch/x86_64/linker.ld
 # source-to-ELF compile cannot use a dependency file.
 USER_CFLAGS = -nostdlib -ffreestanding -O2 -Wall -Wextra -static -fno-pic -fno-pie -mno-red-zone -mcmodel=large -mno-sse -mno-sse2 -mno-mmx -msoft-float
 # Deploy-image builds append extra user-space defines here (run_model.sh sets
-# -DQWEN_ENABLE_FULL_RESIDENT=1 for the >=~6GB model target so weights load once
-# into RAM; empty for ordinary/low-RAM dev builds, which stay on the chunked path).
+# -DQWEN_ENABLE_FULL_RESIDENT=1 for the >=4 GiB model target so weights load
+# once into RAM; empty for ordinary/low-RAM dev builds, which stay chunked).
 USER_CFLAGS += $(EXTRA_USER_CFLAGS)
 
 # $^ is not usable in these recipes: the header prerequisites above would land on
@@ -447,6 +447,14 @@ test: check-host-toolchain validate-model-package
 		tests/kernel/test_ai_tools.c tests/kernel/stub_ai_exec.c \
 		user/ai_tools.c user/ai_ast.c kernel/security/capability.c
 	$(BUILD_DIR)/test_ai_tools
+	# The model-to-tool directive parser is header-only and is also used directly
+	# by the freestanding service. Keep its escaped source-text delimiter rule in
+	# the host suite so a code file containing '|' cannot silently split a call.
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
+		-Iuser -Ikernel/include -o $(BUILD_DIR)/test_ai_directive \
+		tests/host/test_ai_directive.c tests/kernel/stub_ai_exec.c \
+		user/ai_tools.c user/ai_ast.c kernel/security/capability.c
+	$(BUILD_DIR)/test_ai_directive
 	# Phase 7: the kernel-side framer — the ONLY AI-path code inside the kernel.
 	# Includes both the kernel header and the userspace schema header and fails if
 	# the two sets of constants ever drift. Sanitizers ON: "never writes past its

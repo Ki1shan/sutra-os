@@ -59,7 +59,7 @@ void process_add_thread(struct process *p, struct thread *t)
      * on why those must be separate fields. */
     t->proc_next = p->threads;
     p->threads = t;
-    p->thread_count++;
+    __atomic_add_fetch(&p->thread_count, 1, __ATOMIC_SEQ_CST);
 }
 
 void process_remove_thread(struct process *p, struct thread *t)
@@ -103,7 +103,13 @@ void process_wait_threads_off_cpu(struct process *p)
     if (!p) return;
 
     for (struct thread *t = p->threads; t; t = t->proc_next) {
-        while (*(volatile int *)&t->on_cpu) {
+        /* A process may own several threads (SYS_THREAD_CREATE). Its siblings
+         * end at their own next timer tick once exit/kill has requested
+         * cancellation, so the reaper also waits for each to be TERMINATED and
+         * off the ready queue — freeing a queued thread would leave the
+         * scheduler holding a dangling pointer. */
+        while (*(volatile int *)&t->on_cpu || *(volatile int *)&t->on_rq ||
+               *(volatile thread_state_t *)&t->state != THREAD_TERMINATED) {
             __asm__ volatile ("pause");
         }
     }

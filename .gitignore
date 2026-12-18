@@ -34,3 +34,6 @@ ai/model/*
 *.bak
 *.orig
 *.rej
+
+# Local AI-assistant editor config (empty by default; personal, not project)
+opencode.jsonc

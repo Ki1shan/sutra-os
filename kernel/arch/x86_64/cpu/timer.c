@@ -15,8 +15,8 @@
 
 #define PIT_BASE_FREQUENCY 1193182u
 
-static volatile uint64_t timer_ticks = 0;
-static uint32_t timer_frequency_hz = 0;
+static uint64_t timer_ticks = 0;
+static volatile uint32_t timer_frequency_hz = 0;
 
 void timer_init(uint32_t frequency_hz)
 {
@@ -32,17 +32,22 @@ void timer_init(uint32_t frequency_hz)
 
 void timer_tick(void)
 {
-    timer_ticks++;
+    __atomic_add_fetch(&timer_ticks, 1u, __ATOMIC_RELAXED);
 }
 
 uint64_t timer_get_ticks(void)
 {
-    return timer_ticks;
+    return __atomic_load_n(&timer_ticks, __ATOMIC_RELAXED);
 }
 
 uint32_t timer_get_frequency(void)
 {
     return timer_frequency_hz;
+}
+
+void timer_set_frequency_hz(uint32_t frequency_hz)
+{
+    timer_frequency_hz = frequency_hz;
 }
 
 uint64_t timer_uptime_ms(void)

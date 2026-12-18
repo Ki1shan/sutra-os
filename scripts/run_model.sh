@@ -5,9 +5,15 @@
 #   scripts/run_model.sh qemu
 #   scripts/run_model.sh vbox-bios
 #   scripts/run_model.sh vbox-uefi
+#   SUTRA_MODEL_DISPLAY=gui scripts/run_model.sh vbox-bios
 #
 # Set SUTRA_MODEL_INIT_ELF to override the model disk's INIT.ELF with a test
 # driver, e.g. user/ai_chat_probe.elf.
+# Set SUTRA_PROFILE_INFERENCE=1 for stage timings in the full-resident VirtualBox
+# BIOS profile; profiling is intentionally rejected for chunked configurations.
+# VirtualBox defaults to the primary 4096 MiB / 4-vCPU profile. Set
+# SUTRA_MODEL_RAM_MB=6144 to run the 6 GiB comparison profile, or set
+# SUTRA_MODEL_CPUS=1..4 to select another VirtualBox vCPU count.
 # The model image is deliberately separate from the 16 MiB regression disk.
 # It is a 1536 MiB FAT16 volume, uses the real package under ai/model/, and
 # boots with enough guest RAM for the native userspace runtime.
@@ -27,11 +33,19 @@ elif [[ "${2:-}" == "--check" ]]; then
     MODE="check"
 fi
 DISK="${SUTRA_MODEL_DISK:-build/model-disk.img}"
-RAM_MB="${SUTRA_MODEL_RAM_MB:-2048}"
 DISK_MB="${SUTRA_MODEL_DISK_MB:-1536}"
 VM_NAME="${SUTRA_MODEL_VM:-sutra-os-model-${TARGET#vbox-}}"
 SERIAL="${SUTRA_MODEL_SERIAL:-build/${VM_NAME}-serial.log}"
 NATIVE_PORT="${SUTRA_NATIVE_PORT:-45573}"
+PROFILE_INFERENCE="${SUTRA_PROFILE_INFERENCE:-0}"
+DISPLAY_MODE="${SUTRA_MODEL_DISPLAY:-headless}"
+if [[ "$TARGET" == qemu ]]; then
+    RAM_MB="${SUTRA_MODEL_RAM_MB:-2048}"
+    MODEL_CPUS="${SUTRA_MODEL_CPUS:-1}"
+else
+    RAM_MB="${SUTRA_MODEL_RAM_MB:-4096}"
+    MODEL_CPUS="${SUTRA_MODEL_CPUS:-4}"
+fi
 case "$DISK" in
     /*) ;;
     *) DISK="$PWD/$DISK" ;;
@@ -46,6 +60,27 @@ need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required but is not insta
 
 [[ "$TARGET" == qemu || "$TARGET" == vbox-bios || "$TARGET" == vbox-uefi ]] ||
     die "unknown target '$TARGET' (use qemu, vbox-bios, or vbox-uefi)"
+[[ "$DISPLAY_MODE" == headless || "$DISPLAY_MODE" == gui ]] ||
+    die "SUTRA_MODEL_DISPLAY must be headless or gui"
+[[ "$TARGET" != qemu || "$DISPLAY_MODE" == headless ]] ||
+    die "SUTRA_MODEL_DISPLAY=gui is supported for VirtualBox targets only"
+[[ "$PROFILE_INFERENCE" == 0 || "$PROFILE_INFERENCE" == 1 ]] ||
+    die "SUTRA_PROFILE_INFERENCE must be 0 or 1"
+[[ "$RAM_MB" =~ ^[0-9]+$ && "$RAM_MB" -ge 1024 ]] ||
+    die "SUTRA_MODEL_RAM_MB must be an integer of at least 1024"
+[[ "$DISK_MB" =~ ^[0-9]+$ && "$DISK_MB" -ge 1536 ]] ||
+    die "SUTRA_MODEL_DISK_MB must be an integer of at least 1536"
+[[ "$MODEL_CPUS" =~ ^[1-4]$ ]] ||
+    die "SUTRA_MODEL_CPUS must be an integer from 1 to 4"
+if [[ "$TARGET" == qemu && "$MODEL_CPUS" != 1 ]]; then
+    die "SUTRA_MODEL_CPUS currently applies only to VirtualBox targets"
+fi
+if [[ "$PROFILE_INFERENCE" == 1 ]]; then
+    [[ "$TARGET" == vbox-bios && "$RAM_MB" =~ ^[0-9]+$ &&
+       "$RAM_MB" -ge 4096 &&
+       "${SUTRA_CHUNKED:-0}" != "1" ]] ||
+        die "inference profiling requires a 4096+ MiB full-resident vbox-bios profile"
+fi
 need make
 need python3
 need mformat
@@ -62,7 +97,10 @@ else
 fi
 need nasm
 if [[ "$TARGET" == qemu ]]; then
-    need qemu-system-x86_64
+    # Artifact-only preparation does not launch QEMU, so it must work on a
+    # build machine that has the WSL toolchain but keeps the VM hypervisor on
+    # another host. The explicit --check mode still verifies QEMU.
+    [[ "$MODE" == prepare ]] || need qemu-system-x86_64
 else
     VBOXMANAGE="${VBOXMANAGE:-$(command -v VBoxManage || command -v VBoxManage.exe || true)}"
     if [[ -z "$VBOXMANAGE" ]]; then
@@ -112,12 +150,17 @@ python3 scripts/validate_model_package.py ai/model ||
 # image would silently ship the SLOW chunked binary despite this flag. Force the
 # resident-sensitive objects to rebuild so the flag actually takes effect.
 rm -f user/ai_svc.elf user/qwen_infer.elf user/ai_dump.elf
+PROFILE_CFLAGS=""
+if [[ "$PROFILE_INFERENCE" == 1 ]]; then
+    PROFILE_CFLAGS=" -DQWEN_GUEST_PROFILE=1"
+fi
 if [[ "${SUTRA_CHUNKED:-0}" == "1" || "$RAM_MB" -lt 4096 ]]; then
     # Use chunked reads when requested or when configured RAM is below the
     # full-resident profile's approximate minimum.
     make iso TARGET_TOOLCHAIN="${TARGET_TOOLCHAIN:-host}"
 else
-    make iso TARGET_TOOLCHAIN="${TARGET_TOOLCHAIN:-host}" EXTRA_USER_CFLAGS="-DQWEN_ENABLE_FULL_RESIDENT=1"
+    make iso TARGET_TOOLCHAIN="${TARGET_TOOLCHAIN:-host}" \
+        EXTRA_USER_CFLAGS="-DQWEN_ENABLE_FULL_RESIDENT=1${PROFILE_CFLAGS}"
 fi
 python3 tests/integration/make_fat_image.py "$DISK" "$DISK_MB" --scratch --model ||
     die "could not provision model disk (check mtools and ai/model package)"
@@ -175,7 +218,7 @@ case "$TARGET" in
         fi
         # Reapply the complete machine profile on every run.  This repairs VMs
         # made by older launchers, including missing COM2 and wrong firmware.
-        "$VBOXMANAGE" modifyvm "$VM_NAME" --memory "$RAM_MB" --cpus 1 \
+        "$VBOXMANAGE" modifyvm "$VM_NAME" --memory "$RAM_MB" --cpus "$MODEL_CPUS" \
             --firmware "$FIRMWARE" --ioapic on \
             --uart1 0x3F8 4 --uartmode1 file "$SERIAL_PATH" \
             --uart2 0x2F8 3 --uartmode2 tcpserver "$NATIVE_PORT" \
@@ -224,7 +267,7 @@ case "$TARGET" in
             exit 0
         fi
         rm -f "$SERIAL"
-        "$VBOXMANAGE" startvm "$VM_NAME" --type headless ||
+        "$VBOXMANAGE" startvm "$VM_NAME" --type "$DISPLAY_MODE" ||
             die "VirtualBox could not start $VM_NAME"
         echo "Serial log: $SERIAL"
         ;;

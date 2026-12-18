@@ -466,21 +466,32 @@ static int vmm_demand_fill_current(uint64_t page)
         page < proc->demand_lo || page >= proc->demand_hi) {
         return 0;
     }
-    if (vmm_leaf_ok(leaf_entry(vmm_get_active_pml4_virt(), page), VMM_PRESENT)) {
-        return 1;
+    /*
+     * Check-then-map must be one step: two threads of the same process can fault
+     * on the same untouched page from different CPUs, and the loser must find the
+     * winner's frame rather than map a second zero page over data already written.
+     * ponytail: one global lock for all demand fills; per-process if first-touch
+     * contention ever shows up in a profile.
+     */
+    static spinlock_t demand_lock = {0};
+    uint64_t lock_flags = spin_lock_irqsave(&demand_lock);
+    int ok = 1;
+    if (!vmm_leaf_ok(leaf_entry(vmm_get_active_pml4_virt(), page), VMM_PRESENT)) {
+        void *frame = physical_page_alloc();
+        if (frame == NULL) {
+            ok = 0;
+        } else {
+            uint64_t phys = (uint64_t)(uintptr_t)frame;
+            zero_frame((uint64_t *)pmm_phys_to_virt(phys));
+            if (!vmm_map(vmm_get_active_pml4_virt(), page, phys,
+                         VMM_PRESENT | VMM_USER | VMM_WRITE | VMM_NX)) {
+                physical_page_free(frame);
+                ok = 0;
+            }
+        }
     }
-    void *frame = physical_page_alloc();
-    if (frame == NULL) {
-        return 0;
-    }
-    uint64_t phys = (uint64_t)(uintptr_t)frame;
-    zero_frame((uint64_t *)pmm_phys_to_virt(phys));
-    if (!vmm_map(vmm_get_active_pml4_virt(), page, phys,
-                 VMM_PRESENT | VMM_USER | VMM_WRITE | VMM_NX)) {
-        physical_page_free(frame);
-        return 0;
-    }
-    return 1;
+    spin_unlock_irqrestore(&demand_lock, lock_flags);
+    return ok;
 }
 
 static int range_all_leaves_ok(uint64_t va, uint64_t len, uint64_t required)
@@ -538,25 +549,8 @@ int vmm_service_page_fault(uint64_t fault_addr, uint64_t error_code)
      * model actually touches them. A user demand page must be VMM_USER|VMM_WRITE
      * (the segment was PF_W); NX matches BSS never being executed.
      */
-    {
-        struct cpu_local *cl = get_cpu_local();
-        struct thread *t = cl ? cl->current : NULL;
-        struct process *proc = t ? t->owner : NULL;
-        if (proc && proc->demand_hi != 0 &&
-            page >= proc->demand_lo && page < proc->demand_hi) {
-            void *frame = physical_page_alloc();
-            if (frame == NULL) {
-                return 0; /* out of RAM — let the fault be reported, not silently lost */
-            }
-            uint64_t phys = (uint64_t)(uintptr_t)frame;
-            zero_frame((uint64_t *)pmm_phys_to_virt(phys));
-            if (!vmm_map(vmm_get_active_pml4_virt(), page, phys,
-                         VMM_PRESENT | VMM_USER | VMM_WRITE | VMM_NX)) {
-                physical_page_free(frame);
-                return 0;
-            }
-            return 1;
-        }
+    if (vmm_demand_fill_current(page)) {
+        return 1;
     }
 
     if (g_expected_fault_page == 0 || page != g_expected_fault_page) {

@@ -33,6 +33,7 @@ Run the host regression suite:
 make test
 ```
 
-The current release baseline is documented in
-`docs/release/v0.8-virtualization-preview.md`. It is intended for virtual
-machines only; no bare-metal installation is required.
+The current AI developer-preview release baseline is documented in
+`docs/release/sutra-ai-developer-preview.md`. It is intended for VirtualBox
+and other supported virtual machines only; no bare-metal installation is
+required.

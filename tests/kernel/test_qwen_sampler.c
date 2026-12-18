@@ -17,6 +17,40 @@ static void check(int passed, const char *name)
     }
 }
 
+static int32_t reference_bf16_to_q16(uint16_t bits)
+{
+    uint32_t exponent = (bits >> 7) & 0xffu;
+    uint32_t fraction = bits & 0x7fu;
+    int negative = (bits & 0x8000u) != 0u;
+    int64_t magnitude;
+    int shift;
+
+    if (exponent == 0xffu) {
+        if (fraction != 0u) return 0;
+        return negative ? INT32_MIN : INT32_MAX;
+    }
+    if (exponent == 0u) {
+        magnitude = fraction;
+        shift = -117;
+    } else {
+        magnitude = 128u + fraction;
+        shift = (int)exponent - 118;
+    }
+    if (shift >= 0) {
+        if (shift >= 63 || magnitude > ((int64_t)INT32_MAX + 1) /
+                ((int64_t)1 << shift))
+            return negative ? INT32_MIN : INT32_MAX;
+        magnitude <<= shift;
+    } else {
+        int right = -shift;
+        magnitude = right >= 63 ? 0 : magnitude >> right;
+    }
+    if (negative) magnitude = -magnitude;
+    if (magnitude > INT32_MAX) return INT32_MAX;
+    if (magnitude < INT32_MIN) return INT32_MIN;
+    return (int32_t)magnitude;
+}
+
 int main(void)
 {
     const int32_t logits[] = {65536, 0};
@@ -46,6 +80,17 @@ int main(void)
                                     &state, &token_id);
     check(rc == QWEN_STREAM_BAD_ARGUMENT,
           "zero temperature is rejected");
+
+    int conversion_matches = 1;
+    for (uint32_t bits = 0u; bits <= UINT16_MAX; bits++) {
+        int32_t actual = qwen_runtime_bf16_to_q16((uint16_t)bits);
+        if (actual != reference_bf16_to_q16((uint16_t)bits)) {
+            conversion_matches = 0;
+            break;
+        }
+    }
+    check(conversion_matches,
+          "optimized BF16-to-Q16 conversion matches all 65536 inputs");
 
     const struct {
         int32_t input;

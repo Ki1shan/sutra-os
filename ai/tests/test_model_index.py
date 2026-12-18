@@ -70,10 +70,11 @@ def test_guest_phase3_streaming_contract():
         header,
     )
     assert re.search(r"#define\s+QWEN_RUNTIME_STREAM_CHUNK_ELEMENTS\s+1024u", header)
-    assert re.search(r"g_stream_chunk\[QWEN_RUNTIME_STREAM_CHUNK_BYTES\]", guest)
+    assert re.search(r"g_resident_chunk\[QWEN_RUNTIME_RESIDENT_CHUNK_BYTES\]", guest)
     assert "g_rms_values[QWEN_RUNTIME_MAX_ELEMENTS]" in guest
     assert "g_real_weight[QWEN_RUNTIME_MAX_ELEMENTS * 2u]" in guest
-    assert "add_sat_i64" in guest
+    assert "int64_t sums[4]" in guest
+    assert "sat_i32" in guest
     assert "qwen_runtime_stream_bf16" in guest
     assert "qwen_runtime_stream_projection_dot" in guest
     # Stream callbacks stay bounded to 2 KiB while avoiding tiny per-row copies.
@@ -115,8 +116,9 @@ def test_guest_phase4_ffn_swiglu_gate_contract():
         "model.layers.0.mlp.down_proj.weight",
     ):
         assert tensor in guest
-    assert "q16_silu" in guest
-    assert "add_sat_i64" in guest
+    assert "qwen_runtime_silu_q16" in guest
+    assert "int64_t sums[4]" in guest
+    assert "sat_i32" in guest
     assert "qwen_runtime_stream_ffn_swiglu" in guest
     assert "[qwen] REAL FFN PASS" in guest
     assert "[qwen] REAL FFN FAIL" in guest
@@ -255,3 +257,12 @@ def test_agent_prompt_uses_compact_chat_context_and_blocks_unenabled_tools():
     assert "CHAT_ONLY_PREAMBLE" in service
     assert "if (!tools_enabled)" in service
     assert "OS tools were not enabled for this message" in service
+
+
+def test_agentic_terminal_can_continue_after_verified_mutations():
+    service = (ROOT / "user" / "ai_service.c").read_text(encoding="utf-8")
+    assert re.search(r"#define\s+AGENT_MAX_STEPS\s+8u", service)
+    assert "[working] finalizing from verified observations" in service
+    assert "static int verified_mutation_tool" in service
+    assert "step == 0u && ran && verified_mutation_tool" not in service
+    assert "ai_directive_field_copy" in service

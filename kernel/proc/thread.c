@@ -27,6 +27,7 @@ void thread_init(struct thread *t, struct process *owner,
     t->on_cpu = 0; /* v0.8 SMP: not live on any CPU, not queued anywhere yet */
     t->on_rq = 0;
     t->ticks = 0;  /* v0.8 Phase 7: real CPU accounting starts at a measured zero */
+    t->parked = 0;
 
     /*
      * rsp starts at the top of the stack (stacks grow downward on
@@ -60,7 +61,8 @@ void thread_exit(struct thread *t)
     }
     t->state = THREAD_TERMINATED;
     if (t->owner) {
-        t->owner->thread_count--;
+        /* Atomic: sibling threads of one process can exit on different CPUs. */
+        __atomic_sub_fetch(&t->owner->thread_count, 1, __ATOMIC_SEQ_CST);
     }
     process_remove_thread(t->owner, t);
 }

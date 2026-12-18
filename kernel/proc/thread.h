@@ -153,6 +153,13 @@ struct thread {
      * being estimated from anything.
      */
     uint64_t ticks;
+
+    /*
+     * 1 exactly while this thread sleeps in SYS_THREAD_PARK. Written only under
+     * syscall.c's proc_lock; it is how SYS_THREAD_UNPARK tells a parked worker
+     * apart from a thread blocked in sys_wait or on an IPC channel.
+     */
+    int parked;
 };
 
 /*

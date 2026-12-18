@@ -636,7 +636,9 @@ def main():
     parser.add_argument("--target", choices=("qemu", "virtualbox-bios", "virtualbox-uefi"), default="qemu")
     parser.add_argument("--iso", type=Path, default=DEFAULT_ISO)
     parser.add_argument("--disk", type=Path, default=DEFAULT_DISK)
-    parser.add_argument("--ram-mb", type=int, default=2048)
+    parser.add_argument("--ram-mb", type=int, default=None,
+                        help="guest RAM in MiB (defaults to 2048 for QEMU and "
+                             "SUTRA_MODEL_RAM_MB or 4096 for VirtualBox)")
     parser.add_argument("--disk-mb", type=int, default=1536)
     parser.add_argument("--timeout", type=float, default=3600)
     parser.add_argument("--native-timeout-ms", type=int, default=None,
@@ -654,6 +656,9 @@ def main():
     args = parser.parse_args()
     if args.native_timeout_ms is not None and not 0 < args.native_timeout_ms <= NATIVE_TIMEOUT_MS:
         parser.error("--native-timeout-ms must be between 1 and %d" % NATIVE_TIMEOUT_MS)
+    if args.ram_mb is None:
+        default_ram = ("4096" if args.target.startswith("virtualbox") else "2048")
+        args.ram_mb = int(os.environ.get("SUTRA_MODEL_RAM_MB", default_ram))
     if not 0 <= args.token_id < 151936:
         parser.error("--token-id must be between 0 and 151935")
     if args.timeout <= 5:

@@ -1,11 +1,11 @@
 # VirtualBox Acceptance and Public ISO Setup
 
 VirtualBox is a supported VM target for the virtualization preview. The
-validated production profile uses a 64-bit `Other` guest, BIOS or UEFI firmware,
-2048 MiB of RAM, one virtual CPU, an IDE-attached ISO and 1536 MiB model disk,
-and a PCnet (`Am79C970A`) NAT
-adapter. The guest's network driver is selected from PCI discovery; do not
-substitute an RTL8139 adapter in VirtualBox.
+release Chat/Terminal matrix uses a 64-bit `Other` guest, BIOS firmware, four
+virtual CPUs, an IDE-attached ISO and 1536 MiB model disk, with 4096 MiB as the
+primary resident profile and 6144 MiB as the RAM comparison profile. The guest's
+network driver is selected from PCI discovery; do not substitute an RTL8139
+adapter in VirtualBox.
 
 ## Automated setup
 
@@ -32,6 +32,43 @@ python3 tests/integration/production_inference_acceptance_test.py --target virtu
 Repeat with `vbox-uefi`/`virtualbox-uefi`; firmware results are independent.
 Missing prerequisites are reported as `UNAVAILABLE`, not as failed inference.
 
+### 4-vCPU RAM comparison
+
+Run the same real Chat-and-Terminal probe twice. Keep the vCPU count, firmware,
+model package, prompts, and build inputs fixed; change only guest RAM. Separate
+VM and disk names keep each result reproducible and prevent one profile from
+reusing the other profile's VirtualBox disk.
+
+```sh
+export SUTRA_APPROVAL_KEY_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export SUTRA_MODEL_CPUS=4
+export SUTRA_MODEL_INIT_ELF=user/ai_chat_probe.elf
+
+for RAM in 4096 6144; do
+    export SUTRA_MODEL_RAM_MB="$RAM"
+    export SUTRA_MODEL_VM="sutra-os-model-bios-4c-${RAM}m"
+    export SUTRA_MODEL_DISK="build/model-disk-bios-4c-${RAM}m.img"
+    export SUTRA_MODEL_SERIAL="build/sutra-os-model-bios-4c-${RAM}m-serial.log"
+    scripts/run_model.sh vbox-bios --prepare-only
+    python3 tests/integration/production_chat_ipc_acceptance_test.py \
+        --timeout 1200 --stall-timeout 600
+done
+```
+
+Each passing run prints the exact profile and host wall time for the Chat and
+Terminal replies. Record those values before comparing throughput:
+
+| RAM | vCPUs | Chat reply | Terminal reply | Result |
+|---:|---:|---:|---:|---|
+| 4096 MiB | 4 | 49.2 s | 69.3 s | PASS |
+| 6144 MiB | 4 | 53.4 s | 73.4 s | PASS on clean repeat |
+
+The 4096 MiB profile is the minimum full-resident configuration. The 6144 MiB
+run tests whether additional headroom changes stability or host wall time; it
+must not be presented as faster until repeated runs establish stable behavior.
+One 6144 MiB run stalled during the first Terminal decode layer for 600 seconds;
+the passing repeat is recorded above, and the stall remains a stability item.
+
 The production inference acceptance script performs the VirtualBox launch and
 COM1 serial/package check only. Native generated-token acceptance requires the
 QEMU COM2 socket transport; VirtualBox's configured COM1 file is intentionally
@@ -44,7 +81,7 @@ For a manual VM, use:
 | --- | --- |
 | Type/version | Other / Other 64-bit |
 | Firmware | BIOS or EFI |
-| Memory/CPU | 2048 MiB / 1 CPU |
+| Memory/CPU | 4096 MiB / 4 CPU primary; 6144 MiB / 4 CPU comparison |
 | Optical drive | `build/buddy-os.iso` |
 | Runtime disk | `build/disk.img` converted to VDI |
 | Serial | COM1, `0x3F8`, IRQ 4, file output |

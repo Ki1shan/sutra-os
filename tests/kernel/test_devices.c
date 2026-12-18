@@ -16,6 +16,7 @@
  */
 
 #include "../../kernel/drivers/rtc.h"
+#include "../../kernel/arch/x86_64/cpu/lapic.h"
 #include "../../kernel/arch/x86_64/cpu/timer.h"
 #include <stdio.h>
 
@@ -48,12 +49,30 @@ int main(void)
     CHECK(timer_ticks_to_ms(2928, 100) == 29280, "2928 ticks @100Hz -> 29280 ms (v0.4's tick count)");
     CHECK(timer_ticks_to_ms(1000, 1000) == 1000, "1000 ticks @1000Hz -> 1000 ms");
     CHECK(timer_ticks_to_ms(1, 1) == 1000,       "1 tick @1Hz -> 1000 ms");
+    CHECK(timer_aggregate_frequency_hz(1000u, 1u) == 1000u,
+          "single-CPU timer rate is unchanged");
+    CHECK(timer_aggregate_frequency_hz(1000u, 4u) == 4000u,
+          "four per-CPU timer streams produce an aggregate 4 kHz time base");
+    CHECK(timer_aggregate_frequency_hz(UINT32_MAX, 2u) == 0u,
+          "aggregate timer rate overflow is rejected");
 
     /* --- hz==0 must be guarded, not a divide-by-zero --- */
     CHECK(timer_ticks_to_ms(1234, 0) == 0, "hz=0 guard -> 0 (no divide-by-zero)");
 
     /* --- realistic large uptime: one hour of 100 Hz ticks, no u64 overflow --- */
     CHECK(timer_ticks_to_ms(360000, 100) == 3600000, "1 hour of ticks -> 3,600,000 ms");
+
+    /* --- Calibrated LAPIC source count: divided ticks -> requested Hz. --- */
+    CHECK(lapic_timer_count_for_rate(6250000u, 1000u) == 6250u,
+          "6.25 MHz divided LAPIC rate -> 1 kHz initial count");
+    CHECK(lapic_timer_count_for_rate(6250000u, 100u) == 62500u,
+          "6.25 MHz divided LAPIC rate -> 100 Hz initial count");
+    CHECK(lapic_timer_count_for_rate(0u, 1000u) == 0u,
+          "zero measured LAPIC rate is rejected");
+    CHECK(lapic_timer_count_for_rate(6250000u, 0u) == 0u,
+          "zero requested LAPIC frequency is rejected");
+    CHECK(lapic_timer_count_for_rate(999u, 1000u) == 0u,
+          "unsupported LAPIC frequency is rejected");
 
     if (tests_failed == 0) {
         printf("test_devices: %d/%d checks passed\n", tests_run, tests_run);

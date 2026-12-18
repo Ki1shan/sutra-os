@@ -1,10 +1,9 @@
 /*
  * kernel/arch/x86_64/cpu/timer.h
  *
- * Minimal PIT (Programmable Interval Timer, port 0x40-0x43) driver.
- * Configures channel 0 for a periodic tick at a fixed frequency, which
- * fires as IRQ0 — remapped to vector 32 by pic.c, handled by the
- * hand-written preemptive ISR (timer_isr.asm -> timer_tick()).
+ * PIT (Programmable Interval Timer) driver and monotonic tick counter.
+ * The PIT provides the early boot reference; after SMP bring-up, timer_tick()
+ * is driven by the BSP's calibrated LAPIC timer.
  *
  * v0.5 G-A layers the "timer" milestone's timekeeping conveniences on top of the
  * raw tick counter: the configured frequency, a monotonic uptime in ms, and the
@@ -29,12 +28,23 @@ void timer_tick(void);
 /* Returns the number of timer ticks since timer_init(). */
 uint64_t timer_get_ticks(void);
 
-/* Returns the frequency (Hz) timer_init() was configured with, or 0 if it has
- * not been called yet. */
+/* Returns the current tick frequency, or 0 when precise uptime is unavailable. */
 uint32_t timer_get_frequency(void);
 
-/* Monotonic uptime in milliseconds since timer_init(), derived from the tick
- * counter (see timer.c). Advances only while interrupts are enabled. */
+/* Set the frequency of the active timer source. Used when boot switches from
+ * the PIT reference to the calibrated LAPIC periodic timer. */
+void timer_set_frequency_hz(uint32_t frequency_hz);
+
+static inline uint32_t timer_aggregate_frequency_hz(uint32_t per_cpu_hz,
+                                                     uint32_t cpu_count)
+{
+    uint64_t aggregate = (uint64_t)per_cpu_hz * cpu_count;
+    return aggregate <= UINT32_MAX ? (uint32_t)aggregate : 0u;
+}
+
+/* Monotonic uptime in milliseconds since timer_init(), derived from BSP ticks.
+ * LAPIC ticks from each online CPU are aggregated and scaled to a single time
+ * base. Advances only while interrupts are enabled. */
 uint64_t timer_uptime_ms(void);
 
 /*

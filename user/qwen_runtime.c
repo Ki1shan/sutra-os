@@ -15,6 +15,7 @@
 #define SC_FILE_CLOSE 15u
 #define SYS_FILE_SEEK 21u
 #define O_RDONLY       1u
+#define SC_UPTIME_MS  23u
 
 #define HEADER_MAX   65536u
 #define CONFIG_MAX    4096u
@@ -81,6 +82,68 @@ static int32_t g_layer_v[QWEN_RUNTIME_KV_ELEMENTS];
 static int32_t g_sequence_hidden[QWEN_RUNTIME_MAX_CONTEXT_TOKENS]
                               [QWEN_RUNTIME_HIDDEN_ELEMENTS];
 static int32_t g_sequence_norm[QWEN_RUNTIME_HIDDEN_ELEMENTS];
+
+/* Optional prefill cache.  A long prompt visits every position through one
+ * layer before moving to the next layer, so converting that layer's BF16
+ * weights once avoids repeating the same table lookup for every prompt token.
+ * The cache is enabled only for full-resident multi-token prefill; decode and
+ * chunked mode retain the existing bounded streaming path. */
+static int32_t g_cached_input_norm[QWEN_RUNTIME_HIDDEN_ELEMENTS];
+static int32_t g_cached_q_norm[QWEN_RUNTIME_HEAD_DIM];
+static int32_t g_cached_k_norm[QWEN_RUNTIME_HEAD_DIM];
+static int32_t g_cached_post_norm[QWEN_RUNTIME_HIDDEN_ELEMENTS];
+static int32_t g_cached_q_weight[
+    QWEN_RUNTIME_Q_ELEMENTS * QWEN_RUNTIME_HIDDEN_ELEMENTS];
+static int32_t g_cached_k_weight[
+    QWEN_RUNTIME_KV_ELEMENTS * QWEN_RUNTIME_HIDDEN_ELEMENTS];
+static int32_t g_cached_v_weight[
+    QWEN_RUNTIME_KV_ELEMENTS * QWEN_RUNTIME_HIDDEN_ELEMENTS];
+static int32_t g_cached_o_weight[
+    QWEN_RUNTIME_HIDDEN_ELEMENTS * QWEN_RUNTIME_Q_ELEMENTS];
+static int32_t g_cached_gate_weight[
+    QWEN_RUNTIME_FFN_ELEMENTS * QWEN_RUNTIME_HIDDEN_ELEMENTS];
+static int32_t g_cached_up_weight[
+    QWEN_RUNTIME_FFN_ELEMENTS * QWEN_RUNTIME_HIDDEN_ELEMENTS];
+static int32_t g_cached_down_weight[
+    QWEN_RUNTIME_HIDDEN_ELEMENTS * QWEN_RUNTIME_FFN_ELEMENTS];
+static uint32_t g_cached_layer = UINT32_MAX;
+static int g_layer_cache_enabled;
+static void print(const char *s);
+static void print_u64(uint64_t v);
+
+#if defined(QWEN_GUEST_PROFILE)
+struct qwen_profile_totals {
+    uint64_t qkv_ms;
+    uint64_t attention_ms;
+    uint64_t attention_output_ms;
+    uint64_t mlp_ms;
+};
+
+static struct qwen_profile_totals g_profile_totals;
+
+static uint64_t profile_now_ms(void)
+{
+    uint64_t now;
+    __asm__ volatile("int $0x80" : "=a"(now)
+                     : "a"(SC_UPTIME_MS) : "memory");
+    return now;
+}
+
+static void profile_report(const char *operation)
+{
+    print("[qwen] profile operation=");
+    print(operation);
+    print(" qkv_ms=");
+    print_u64(g_profile_totals.qkv_ms);
+    print(" attention_ms=");
+    print_u64(g_profile_totals.attention_ms);
+    print(" attention_output_ms=");
+    print_u64(g_profile_totals.attention_output_ms);
+    print(" mlp_ms=");
+    print_u64(g_profile_totals.mlp_ms);
+    print("\n");
+}
+#endif
 
 /* Q32.32 inverse frequencies: theta^(-2*i/128), as in Qwen3's RoPE.
  * Keeping the table in Q32 preserves low frequencies at long positions. */
@@ -700,36 +763,62 @@ static int32_t sat_i32(int64_t v)
     return (int32_t)v;
 }
 
-int32_t qwen_runtime_bf16_to_q16(uint16_t bits)
+static int32_t bf16_to_q16_scalar(uint16_t bits)
 {
     uint32_t exponent = (bits >> 7) & 0xffu;
     uint32_t fraction = bits & 0x7fu;
     int negative = (bits & 0x8000u) != 0u;
-    int64_t magnitude;
-    int shift;
 
     /* NaN is rejected as zero; infinity saturates in its signed direction. */
     if (exponent == 0xffu) {
         if (fraction != 0u) return 0;
         return negative ? INT32_MIN : INT32_MAX;
     }
-    if (exponent == 0u) {
-        magnitude = fraction;
-        shift = -117;             /* subnormal: fraction * 2^-133 * 2^16 */
-    } else {
-        magnitude = 128u + fraction;
-        shift = (int)exponent - 118; /* (128+fraction) * 2^(e-127) */
-    }
-    if (shift >= 0) {
-        if (shift >= 63 || magnitude > ((int64_t)INT32_MAX + 1) / ((int64_t)1 << shift))
-            return negative ? INT32_MIN : INT32_MAX;
+    /* Subnormals and normal exponents below 111 truncate to zero in Q16.16. */
+    if (exponent < 111u) return 0;
+    /* Exponents above 141 exceed the signed Q16.16 range for every mantissa. */
+    if (exponent > 141u) return negative ? INT32_MIN : INT32_MAX;
+
+    int32_t magnitude = (int32_t)(128u + fraction);
+    int shift = (int)exponent - 118;
+    if (shift >= 0)
         magnitude <<= shift;
-    } else {
-        int right = -shift;
-        magnitude = right >= 63 ? 0 : magnitude >> right;
+    else
+        magnitude >>= -shift;
+    return negative ? -magnitude : magnitude;
+}
+
+static int32_t g_bf16_q16_table[UINT16_MAX + 1u];
+static volatile uint32_t g_bf16_q16_table_state;
+
+static void bf16_q16_table_ensure(void)
+{
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(&g_bf16_q16_table_state, &expected, 1u,
+                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        for (uint32_t bits = 0u; bits <= UINT16_MAX; bits++)
+            g_bf16_q16_table[bits] = bf16_to_q16_scalar((uint16_t)bits);
+        __atomic_store_n(&g_bf16_q16_table_state, 2u, __ATOMIC_RELEASE);
+        return;
     }
-    if (negative) magnitude = -magnitude;
-    return sat_i32(magnitude);
+    while (__atomic_load_n(&g_bf16_q16_table_state, __ATOMIC_ACQUIRE) != 2u)
+        __asm__ volatile("pause");
+}
+
+int32_t qwen_runtime_bf16_to_q16(uint16_t bits)
+{
+    if (__atomic_load_n(&g_bf16_q16_table_state, __ATOMIC_ACQUIRE) == 2u)
+        return g_bf16_q16_table[bits];
+    bf16_q16_table_ensure();
+    return g_bf16_q16_table[bits];
+}
+
+/* Bulk kernels call bf16_q16_table_ensure() once before entering their hot
+ * loops.  Keeping the table lookup separate from the public checked helper
+ * avoids an atomic state load and an out-of-line call for every MAC. */
+static inline int32_t bf16_q16_lookup(uint16_t bits)
+{
+    return g_bf16_q16_table[bits];
 }
 
 static uint16_t fixture_le16(const uint8_t *p)
@@ -1059,6 +1148,62 @@ static int resident_read_window(const char *name, uint64_t tensor_offset,
     return QWEN_STREAM_OK;
 }
 
+/* Return a direct pointer into the full-resident model image for one tensor
+ * slice.  The normal callback path is still required for the bounded chunked
+ * profile, but the full-resident profile used for interactive inference should
+ * not pay a function-pointer callback, resident-window check, and offset
+ * calculation for every projection row.  The returned pointer is borrowed for
+ * the duration of the caller and is never retained across a model reload. */
+static int resident_full_slice(const char *name, uint64_t element_offset,
+                               uint32_t elements, const uint8_t **out)
+{
+    uint64_t tensor_offset;
+    uint64_t tensor_size;
+    uint64_t byte_offset;
+    uint64_t byte_count;
+    uint64_t absolute;
+    int found;
+
+    if (!name || !out || elements == 0u)
+        return QWEN_STREAM_BAD_ARGUMENT;
+    if (qwen_runtime_resident_load() != QWEN_RESIDENT_CHUNKED)
+        return QWEN_STREAM_IO;
+    if (!g_model_fully_resident)
+        return QWEN_STREAM_UNSUPPORTED;
+    if (element_offset > UINT64_MAX / 2u)
+        return QWEN_STREAM_LIMIT;
+
+    /* Reuse the tensor metadata already associated with the resident window.
+     * This is the hot path: consecutive rows of a projection use the same
+     * tensor name, so no index scan is needed after the first row. */
+    if (resident_name_equal(name) && g_resident_tensor_size != 0u) {
+        tensor_offset = g_resident_tensor_offset;
+        tensor_size = g_resident_tensor_size;
+    } else {
+        found = index_find(name, &tensor_offset, &tensor_size);
+        if (found < 0) return QWEN_STREAM_MALFORMED;
+        if (found == 0) return QWEN_STREAM_NOT_FOUND;
+        resident_copy_name(name);
+        g_resident_tensor_offset = tensor_offset;
+        g_resident_tensor_size = tensor_size;
+    }
+
+    byte_offset = element_offset * 2u;
+    byte_count = (uint64_t)elements * 2u;
+    if ((tensor_size & 1u) != 0u || byte_offset > tensor_size ||
+        byte_count > tensor_size - byte_offset)
+        return QWEN_STREAM_LIMIT;
+    if (tensor_offset > UINT64_MAX - byte_offset ||
+        g_model_payload_start > UINT64_MAX - tensor_offset - byte_offset)
+        return QWEN_STREAM_OFFSET;
+    absolute = g_model_payload_start + tensor_offset + byte_offset;
+    if (absolute > g_model_ram_len ||
+        byte_count > g_model_ram_len - absolute)
+        return QWEN_STREAM_IO;
+    *out = g_model_ram + absolute;
+    return QWEN_STREAM_OK;
+}
+
 static int stream_bf16_limited(const char *name, uint64_t element_offset,
                                uint32_t elements, uint32_t limit,
                                qwen_runtime_bf16_chunk_fn fn, void *context)
@@ -1133,6 +1278,7 @@ int qwen_runtime_stream_bf16(const char *name, uint64_t element_offset,
                              uint32_t elements, qwen_runtime_bf16_chunk_fn fn,
                              void *context)
 {
+    bf16_q16_table_ensure();
     return stream_bf16_limited(name, element_offset, elements,
                                QWEN_RUNTIME_HIDDEN_ELEMENTS, fn, context);
 }
@@ -1149,15 +1295,36 @@ static int projection_dot_chunk(uint32_t element_offset, const uint8_t *bytes,
                                 uint32_t elements, void *opaque)
 {
     struct projection_dot_context *ctx = (struct projection_dot_context *)opaque;
+    int64_t sums[4] = {0, 0, 0, 0};
+    bf16_q16_table_ensure();
     if (!ctx || !ctx->hidden || element_offset > ctx->capacity ||
         elements > ctx->capacity - element_offset)
         return 0;
-    for (uint32_t i = 0; i < elements; i++) {
-        ctx->sum += (int64_t)q16_mul(
-            qwen_runtime_bf16_to_q16(fixture_le16(bytes + i * 2u)),
-            qwen_runtime_bf16_to_q16(
+    uint32_t i = 0u;
+    for (; i + 3u < elements; i += 4u) {
+        sums[0] += q16_mul(
+            bf16_q16_lookup(fixture_le16(bytes + i * 2u)),
+            bf16_q16_lookup(
                 fixture_le16(ctx->hidden + (element_offset + i) * 2u)));
+        sums[1] += q16_mul(
+            bf16_q16_lookup(fixture_le16(bytes + (i + 1u) * 2u)),
+            bf16_q16_lookup(
+                fixture_le16(ctx->hidden + (element_offset + i + 1u) * 2u)));
+        sums[2] += q16_mul(
+            bf16_q16_lookup(fixture_le16(bytes + (i + 2u) * 2u)),
+            bf16_q16_lookup(
+                fixture_le16(ctx->hidden + (element_offset + i + 2u) * 2u)));
+        sums[3] += q16_mul(
+            bf16_q16_lookup(fixture_le16(bytes + (i + 3u) * 2u)),
+            bf16_q16_lookup(
+                fixture_le16(ctx->hidden + (element_offset + i + 3u) * 2u)));
     }
+    for (; i < elements; i++)
+        sums[0] += q16_mul(
+            bf16_q16_lookup(fixture_le16(bytes + i * 2u)),
+            bf16_q16_lookup(
+                fixture_le16(ctx->hidden + (element_offset + i) * 2u)));
+    ctx->sum += sums[0] + sums[1] + sums[2] + sums[3];
     return 1;
 }
 
@@ -1197,16 +1364,91 @@ static int ffn_dot_chunk(uint32_t element_offset, const uint8_t *bytes,
                          uint32_t elements, void *opaque)
 {
     struct ffn_dot_context *ctx = (struct ffn_dot_context *)opaque;
+    int64_t sums[4] = {0, 0, 0, 0};
+    bf16_q16_table_ensure();
     if (!ctx || !ctx->vector || element_offset > ctx->capacity ||
         elements > ctx->capacity - element_offset)
         return 0;
-    for (uint32_t i = 0; i < elements; i++) {
-        int32_t weight = qwen_runtime_bf16_to_q16(
-            fixture_le16(bytes + i * 2u));
-        ctx->sum += (int64_t)q16_mul(
-            weight, ctx->vector[element_offset + i]);
+    uint32_t i = 0u;
+    for (; i + 3u < elements; i += 4u) {
+        sums[0] += q16_mul(bf16_q16_lookup(
+            fixture_le16(bytes + i * 2u)), ctx->vector[element_offset + i]);
+        sums[1] += q16_mul(bf16_q16_lookup(
+            fixture_le16(bytes + (i + 1u) * 2u)),
+            ctx->vector[element_offset + i + 1u]);
+        sums[2] += q16_mul(bf16_q16_lookup(
+            fixture_le16(bytes + (i + 2u) * 2u)),
+            ctx->vector[element_offset + i + 2u]);
+        sums[3] += q16_mul(bf16_q16_lookup(
+            fixture_le16(bytes + (i + 3u) * 2u)),
+            ctx->vector[element_offset + i + 3u]);
     }
+    for (; i < elements; i++)
+        sums[0] += q16_mul(bf16_q16_lookup(
+            fixture_le16(bytes + i * 2u)), ctx->vector[element_offset + i]);
+    ctx->sum += sums[0] + sums[1] + sums[2] + sums[3];
     return 1;
+}
+
+/* Direct full-resident Q16 dot product.  Projection and FFN rows are
+ * independent, so the resident image can be consumed without entering the
+ * generic BF16 callback path for every row.  Returning UNSUPPORTED means only
+ * that the model is in chunked mode; callers then use the existing streaming
+ * implementation. */
+static int resident_full_q16_dot(const char *name, uint64_t element_offset,
+                                 uint32_t elements, const int32_t *vector,
+                                 int32_t *out)
+{
+    const uint8_t *bytes = 0;
+    int64_t sums[4] = {0, 0, 0, 0};
+    int result;
+    uint32_t i = 0u;
+
+    if (!vector || !out || elements == 0u)
+        return QWEN_STREAM_BAD_ARGUMENT;
+    bf16_q16_table_ensure();
+    result = resident_full_slice(name, element_offset, elements, &bytes);
+    if (result != QWEN_STREAM_OK)
+        return result;
+
+    for (; i + 3u < elements; i += 4u) {
+        sums[0] += q16_mul(bf16_q16_lookup(
+            fixture_le16(bytes + i * 2u)), vector[i]);
+        sums[1] += q16_mul(bf16_q16_lookup(
+            fixture_le16(bytes + (i + 1u) * 2u)), vector[i + 1u]);
+        sums[2] += q16_mul(bf16_q16_lookup(
+            fixture_le16(bytes + (i + 2u) * 2u)), vector[i + 2u]);
+        sums[3] += q16_mul(bf16_q16_lookup(
+            fixture_le16(bytes + (i + 3u) * 2u)), vector[i + 3u]);
+    }
+    for (; i < elements; i++)
+        sums[0] += q16_mul(bf16_q16_lookup(
+            fixture_le16(bytes + i * 2u)), vector[i]);
+    *out = sat_i32(sums[0] + sums[1] + sums[2] + sums[3]);
+    return QWEN_STREAM_OK;
+}
+
+static int q16_cached_dot(const int32_t *weights, uint64_t element_offset,
+                          uint32_t elements, const int32_t *vector,
+                          int32_t *out)
+{
+    int64_t sums[4] = {0, 0, 0, 0};
+    uint32_t i = 0u;
+    if (!weights || !vector || !out || elements == 0u ||
+        element_offset > UINT32_MAX ||
+        element_offset + elements > UINT32_MAX)
+        return QWEN_STREAM_BAD_ARGUMENT;
+
+    for (; i + 3u < elements; i += 4u) {
+        sums[0] += q16_mul(weights[element_offset + i], vector[i]);
+        sums[1] += q16_mul(weights[element_offset + i + 1u], vector[i + 1u]);
+        sums[2] += q16_mul(weights[element_offset + i + 2u], vector[i + 2u]);
+        sums[3] += q16_mul(weights[element_offset + i + 3u], vector[i + 3u]);
+    }
+    for (; i < elements; i++)
+        sums[0] += q16_mul(weights[element_offset + i], vector[i]);
+    *out = sat_i32(sums[0] + sums[1] + sums[2] + sums[3]);
+    return QWEN_STREAM_OK;
 }
 
 static int32_t q16_exp_neg(int32_t value);
@@ -1238,8 +1480,8 @@ int32_t qwen_runtime_silu_q16(int32_t value)
 static int ffn_row_dot(const char *name, uint32_t row, uint32_t columns,
                        const int32_t *vector, int32_t *out)
 {
-    struct ffn_dot_context ctx;
     uint64_t start;
+    int result;
     if (!name || !vector || !out || columns == 0u ||
         columns > QWEN_RUNTIME_FFN_ELEMENTS ||
         (uint64_t)row > UINT64_MAX / columns)
@@ -1247,10 +1489,16 @@ static int ffn_row_dot(const char *name, uint32_t row, uint32_t columns,
     start = (uint64_t)row * columns;
     if (start > UINT64_MAX / 2u)
         return QWEN_STREAM_LIMIT;
+
+    result = resident_full_q16_dot(name, start, columns, vector, out);
+    if (result != QWEN_STREAM_UNSUPPORTED)
+        return result;
+
+    struct ffn_dot_context ctx;
     ctx.vector = vector;
     ctx.capacity = columns;
     ctx.sum = 0;
-    int result = stream_bf16_limited(
+    result = stream_bf16_limited(
         name, start, columns, QWEN_RUNTIME_FFN_ELEMENTS,
         ffn_dot_chunk, &ctx);
     if (result != QWEN_STREAM_OK) return result;
@@ -1365,11 +1613,12 @@ static int copy_bf16_q16_chunk(uint32_t element_offset, const uint8_t *bytes,
                                uint32_t elements, void *opaque)
 {
     struct q16_copy_context *ctx = (struct q16_copy_context *)opaque;
+    bf16_q16_table_ensure();
     if (!ctx || !ctx->dst || element_offset > ctx->capacity ||
         elements > ctx->capacity - element_offset)
         return 0;
     for (uint32_t i = 0; i < elements; i++)
-        ctx->dst[element_offset + i] = qwen_runtime_bf16_to_q16(
+        ctx->dst[element_offset + i] = bf16_q16_lookup(
             fixture_le16(bytes + i * 2u));
     return 1;
 }
@@ -1383,6 +1632,46 @@ static int stream_q16_vector(const char *name, uint32_t elements,
     return qwen_runtime_stream_bf16(name, 0u, elements,
                                     copy_bf16_q16_chunk, &ctx) ==
            QWEN_STREAM_OK;
+}
+
+static int q16_matrix_load(const char *name, uint32_t rows, uint32_t columns,
+                           int32_t *dst)
+{
+    const uint8_t *bytes = 0;
+    uint64_t count64;
+    int result;
+
+    if (!name || !dst || rows == 0u || columns == 0u ||
+        columns > QWEN_RUNTIME_FFN_ELEMENTS ||
+        (uint64_t)rows > UINT64_MAX / columns)
+        return QWEN_STREAM_BAD_ARGUMENT;
+    count64 = (uint64_t)rows * columns;
+    if (count64 > UINT32_MAX)
+        return QWEN_STREAM_LIMIT;
+
+    /* Full-resident prefill can convert a complete tensor in one contiguous
+     * pass.  Chunked mode falls back to one bounded row at a time. */
+    result = resident_full_slice(name, 0u, (uint32_t)count64, &bytes);
+    if (result == QWEN_STREAM_OK) {
+        bf16_q16_table_ensure();
+        for (uint32_t i = 0u; i < (uint32_t)count64; i++)
+            dst[i] = bf16_q16_lookup(fixture_le16(bytes + i * 2u));
+        return QWEN_STREAM_OK;
+    }
+    if (result != QWEN_STREAM_UNSUPPORTED)
+        return result;
+
+    for (uint32_t row = 0u; row < rows; row++) {
+        struct q16_copy_context ctx;
+        ctx.dst = dst + (uint64_t)row * columns;
+        ctx.capacity = columns;
+        result = stream_bf16_limited(
+            name, (uint64_t)row * columns, columns,
+            QWEN_RUNTIME_FFN_ELEMENTS, copy_bf16_q16_chunk, &ctx);
+        if (result != QWEN_STREAM_OK)
+            return result;
+    }
+    return QWEN_STREAM_OK;
 }
 
 static int q16_head_norm(const int32_t *input, const int32_t *weight,
@@ -1635,6 +1924,8 @@ static int q16_dot_chunk(uint32_t element_offset, const uint8_t *bytes,
                          uint32_t elements, void *opaque)
 {
     struct q16_dot_context *ctx = (struct q16_dot_context *)opaque;
+    int64_t sums[4] = {0, 0, 0, 0};
+    bf16_q16_table_ensure();
     if (!ctx || !ctx->vector || element_offset > ctx->capacity ||
         elements > ctx->capacity - element_offset) {
         print("[qwen] dot callback bounds offset=");
@@ -1646,10 +1937,26 @@ static int q16_dot_chunk(uint32_t element_offset, const uint8_t *bytes,
         print("\n");
         return 0;
     }
-    for (uint32_t i = 0; i < elements; i++)
-        ctx->sum += q16_mul(
-            qwen_runtime_bf16_to_q16(fixture_le16(bytes + i * 2u)),
+    uint32_t i = 0u;
+    for (; i + 3u < elements; i += 4u) {
+        sums[0] += q16_mul(
+            bf16_q16_lookup(fixture_le16(bytes + i * 2u)),
             ctx->vector[element_offset + i]);
+        sums[1] += q16_mul(
+            bf16_q16_lookup(fixture_le16(bytes + (i + 1u) * 2u)),
+            ctx->vector[element_offset + i + 1u]);
+        sums[2] += q16_mul(
+            bf16_q16_lookup(fixture_le16(bytes + (i + 2u) * 2u)),
+            ctx->vector[element_offset + i + 2u]);
+        sums[3] += q16_mul(
+            bf16_q16_lookup(fixture_le16(bytes + (i + 3u) * 2u)),
+            ctx->vector[element_offset + i + 3u]);
+    }
+    for (; i < elements; i++)
+        sums[0] += q16_mul(
+            bf16_q16_lookup(fixture_le16(bytes + i * 2u)),
+            ctx->vector[element_offset + i]);
+    ctx->sum += sums[0] + sums[1] + sums[2] + sums[3];
     return 1;
 }
 
@@ -2351,14 +2658,24 @@ int qwen_runtime_stream_full_logits(const int32_t *hidden_q16,
         vocab_rows > QWEN_RUNTIME_MAX_VOCAB_ROWS)
         return QWEN_STREAM_BAD_ARGUMENT;
     for (uint32_t row = 0u; row < vocab_rows; row++) {
-        struct q16_dot_context dot = { hidden_q16, QWEN_RUNTIME_HIDDEN_ELEMENTS, 0 };
-        int result = stream_bf16_limited(
+        int32_t logit;
+        int result = resident_full_q16_dot(
             "model.embed_tokens.weight",
             (uint64_t)row * QWEN_RUNTIME_HIDDEN_ELEMENTS,
-            QWEN_RUNTIME_HIDDEN_ELEMENTS, QWEN_RUNTIME_HIDDEN_ELEMENTS,
-            q16_dot_chunk, &dot);
+            QWEN_RUNTIME_HIDDEN_ELEMENTS, hidden_q16, &logit);
+        if (result == QWEN_STREAM_UNSUPPORTED) {
+            struct q16_dot_context dot = {
+                hidden_q16, QWEN_RUNTIME_HIDDEN_ELEMENTS, 0
+            };
+            result = stream_bf16_limited(
+                "model.embed_tokens.weight",
+                (uint64_t)row * QWEN_RUNTIME_HIDDEN_ELEMENTS,
+                QWEN_RUNTIME_HIDDEN_ELEMENTS, QWEN_RUNTIME_HIDDEN_ELEMENTS,
+                q16_dot_chunk, &dot);
+            logit = sat_i32(dot.sum);
+        }
         if (result != QWEN_STREAM_OK) return result;
-        if (!fn(row, sat_i32(dot.sum), context)) return QWEN_STREAM_IO;
+        if (!fn(row, logit, context)) return QWEN_STREAM_IO;
     }
     return QWEN_STREAM_OK;
 }
@@ -2380,9 +2697,11 @@ int qwen_runtime_check_limits(uint32_t context_tokens,
     return QWEN_STREAM_OK;
 }
 
-void qwen_runtime_restart(void)
+void qwen_runtime_session_reset(void)
 {
     g_cache_len = 0u;
+    g_layer_cache_enabled = 0;
+    g_cached_layer = UINT32_MAX;
     g_input_token_count = 0u;
     for (uint32_t i = 0u; i < QWEN_RUNTIME_MAX_TOKEN_IDS; i++)
         g_input_token_ids[i] = 0u;
@@ -2392,6 +2711,11 @@ void qwen_runtime_restart(void)
         g_bpe_length[i] = 0u;
         g_bpe_added[i] = UINT16_MAX;
     }
+}
+
+void qwen_runtime_restart(void)
+{
+    qwen_runtime_session_reset();
     /*
      * A failed index or short model read must not poison the next request.
      * Drop the resident file/cached index so a subsequent request performs a
@@ -2402,6 +2726,8 @@ void qwen_runtime_restart(void)
         g_model_fd = -1;
     }
     g_model_payload_start = 0u;
+    g_model_ram_len = 0u;
+    g_model_fully_resident = 0;
     g_model_cursor = 0u;
     g_model_cursor_valid = 0;
     g_resident_chunk_data = 0;
@@ -2458,20 +2784,149 @@ static int stream_q16_norm_named(const char *name, const int32_t *input,
     return 1;
 }
 
+static int q16_rmsnorm_weighted(const int32_t *input,
+                                const int32_t *weight, int32_t *output)
+{
+    uint64_t squares = 0u;
+    if (!input || !weight || !output)
+        return 0;
+    for (uint32_t i = 0u; i < QWEN_RUNTIME_HIDDEN_ELEMENTS; i++) {
+        uint64_t v = input[i] < 0 ? (uint64_t)(-input[i]) :
+                                      (uint64_t)input[i];
+        uint64_t sq = v != 0u && v > UINT64_MAX / v ? UINT64_MAX : v * v;
+        squares = UINT64_MAX - squares < sq ? UINT64_MAX : squares + sq;
+    }
+    uint64_t scale = isqrt_u64(squares / QWEN_RUNTIME_HIDDEN_ELEMENTS + 1u);
+    if (!scale) return 0;
+    for (uint32_t i = 0u; i < QWEN_RUNTIME_HIDDEN_ELEMENTS; i++)
+        output[i] = q16_mul(sat_i32(((int64_t)input[i] << 16) /
+                                     (int64_t)scale), weight[i]);
+    return 1;
+}
+
+static int load_layer_q16_cache(uint32_t layer)
+{
+    char name[96];
+    int result;
+    if (g_cached_layer == layer)
+        return QWEN_STREAM_OK;
+
+    layer_name(name, layer, ".input_layernorm.weight");
+    result = q16_matrix_load(name, 1u, QWEN_RUNTIME_HIDDEN_ELEMENTS,
+                             g_cached_input_norm);
+    if (result != QWEN_STREAM_OK) return result;
+    layer_name(name, layer, ".self_attn.q_norm.weight");
+    result = q16_matrix_load(name, 1u, QWEN_RUNTIME_HEAD_DIM,
+                             g_cached_q_norm);
+    if (result != QWEN_STREAM_OK) return result;
+    layer_name(name, layer, ".self_attn.k_norm.weight");
+    result = q16_matrix_load(name, 1u, QWEN_RUNTIME_HEAD_DIM,
+                             g_cached_k_norm);
+    if (result != QWEN_STREAM_OK) return result;
+    layer_name(name, layer, ".self_attn.q_proj.weight");
+    result = q16_matrix_load(name, QWEN_RUNTIME_Q_ELEMENTS,
+                             QWEN_RUNTIME_HIDDEN_ELEMENTS, g_cached_q_weight);
+    if (result != QWEN_STREAM_OK) return result;
+    layer_name(name, layer, ".self_attn.k_proj.weight");
+    result = q16_matrix_load(name, QWEN_RUNTIME_KV_ELEMENTS,
+                             QWEN_RUNTIME_HIDDEN_ELEMENTS, g_cached_k_weight);
+    if (result != QWEN_STREAM_OK) return result;
+    layer_name(name, layer, ".self_attn.v_proj.weight");
+    result = q16_matrix_load(name, QWEN_RUNTIME_KV_ELEMENTS,
+                             QWEN_RUNTIME_HIDDEN_ELEMENTS, g_cached_v_weight);
+    if (result != QWEN_STREAM_OK) return result;
+    layer_name(name, layer, ".self_attn.o_proj.weight");
+    result = q16_matrix_load(name, QWEN_RUNTIME_HIDDEN_ELEMENTS,
+                             QWEN_RUNTIME_Q_ELEMENTS, g_cached_o_weight);
+    if (result != QWEN_STREAM_OK) return result;
+    layer_name(name, layer, ".post_attention_layernorm.weight");
+    result = q16_matrix_load(name, 1u, QWEN_RUNTIME_HIDDEN_ELEMENTS,
+                             g_cached_post_norm);
+    if (result != QWEN_STREAM_OK) return result;
+    layer_name(name, layer, ".mlp.gate_proj.weight");
+    result = q16_matrix_load(name, QWEN_RUNTIME_FFN_ELEMENTS,
+                             QWEN_RUNTIME_HIDDEN_ELEMENTS,
+                             g_cached_gate_weight);
+    if (result != QWEN_STREAM_OK) return result;
+    layer_name(name, layer, ".mlp.up_proj.weight");
+    result = q16_matrix_load(name, QWEN_RUNTIME_FFN_ELEMENTS,
+                             QWEN_RUNTIME_HIDDEN_ELEMENTS,
+                             g_cached_up_weight);
+    if (result != QWEN_STREAM_OK) return result;
+    layer_name(name, layer, ".mlp.down_proj.weight");
+    result = q16_matrix_load(name, QWEN_RUNTIME_HIDDEN_ELEMENTS,
+                             QWEN_RUNTIME_FFN_ELEMENTS,
+                             g_cached_down_weight);
+    if (result != QWEN_STREAM_OK) return result;
+
+    g_cached_layer = layer;
+    return QWEN_STREAM_OK;
+}
+
+static int layer_norm_named(const char *name, const int32_t *input,
+                            int32_t *output, const int32_t *cached_weight)
+{
+    if (!g_layer_cache_enabled)
+        return stream_q16_norm_named(name, input, output) == 1 ?
+               QWEN_STREAM_OK : QWEN_STREAM_NOT_FOUND;
+    return q16_rmsnorm_weighted(input, cached_weight, output) ?
+           QWEN_STREAM_OK : QWEN_STREAM_LIMIT;
+}
+
+static int layer_vector_named(const char *name, uint32_t elements,
+                              int32_t *output, const int32_t *cached_weight)
+{
+    if (!g_layer_cache_enabled)
+        return stream_q16_vector(name, elements, output) ?
+               QWEN_STREAM_OK : QWEN_STREAM_NOT_FOUND;
+    for (uint32_t i = 0u; i < elements; i++) output[i] = cached_weight[i];
+    return QWEN_STREAM_OK;
+}
+
+static int layer_projection_named(const char *name, uint32_t row,
+                                  uint32_t columns, const int32_t *vector,
+                                  int32_t *out, const int32_t *cached_weight)
+{
+    if (!g_layer_cache_enabled)
+        return stream_q16_projection(name, row, columns, vector, out);
+    return q16_cached_dot(cached_weight, (uint64_t)row * columns,
+                          columns, vector, out);
+}
+
+static int layer_ffn_named(const char *name, uint32_t row, uint32_t columns,
+                           const int32_t *vector, int32_t *out,
+                           const int32_t *cached_weight)
+{
+    if (!g_layer_cache_enabled)
+        return ffn_row_dot(name, row, columns, vector, out);
+    return q16_cached_dot(cached_weight, (uint64_t)row * columns,
+                          columns, vector, out);
+}
+
 static int stream_q16_projection(const char *name, uint32_t row,
                                  uint32_t columns, const int32_t *vector,
                                  int32_t *out)
 {
-    struct q16_dot_context ctx;
+    uint64_t start;
+    int result;
     if (!name || !vector || !out || columns == 0u ||
         columns > QWEN_RUNTIME_Q_ELEMENTS)
         return QWEN_STREAM_BAD_ARGUMENT;
+
+    start = (uint64_t)row * columns;
+    if (start > UINT64_MAX / 2u)
+        return QWEN_STREAM_LIMIT;
+    result = resident_full_q16_dot(name, start, columns, vector, out);
+    if (result != QWEN_STREAM_UNSUPPORTED)
+        return result;
+
+    struct q16_dot_context ctx;
     ctx.vector = vector;
     ctx.capacity = columns;
     ctx.sum = 0;
-    int result = stream_bf16_limited(name, (uint64_t)row * columns, columns,
-                                     QWEN_RUNTIME_Q_ELEMENTS,
-                                     q16_dot_chunk, &ctx);
+    result = stream_bf16_limited(name, start, columns,
+                                 QWEN_RUNTIME_Q_ELEMENTS,
+                                 q16_dot_chunk, &ctx);
     if (result == QWEN_STREAM_OK) *out = sat_i32(ctx.sum);
     return result;
 }
@@ -2506,11 +2961,22 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
 {
     char name[96];
     int result, checkpoint_result;
+#if defined(QWEN_GUEST_PROFILE)
+    uint64_t profile_start;
+#endif
     if (position >= QWEN_RUNTIME_KV_CACHE_TOKENS)
         return QWEN_STREAM_LIMIT;
+    if (g_layer_cache_enabled) {
+        int cache_result = load_layer_q16_cache(layer);
+        if (cache_result != QWEN_STREAM_OK) return cache_result;
+    }
+#if defined(QWEN_GUEST_PROFILE)
+    profile_start = profile_now_ms();
+#endif
     layer_name(name, layer, ".input_layernorm.weight");
-    if (!stream_q16_norm_named(name, hidden, g_sequence_norm))
-        return QWEN_STREAM_NOT_FOUND;
+    result = layer_norm_named(name, hidden, g_sequence_norm,
+                              g_cached_input_norm);
+    if (result != QWEN_STREAM_OK) return result;
     layer_name(name, layer, ".self_attn.q_proj.weight");
     for (uint32_t r = 0u; r < QWEN_RUNTIME_Q_ELEMENTS; r++) {
         if ((r & 31u) == 0u) {
@@ -2518,8 +2984,9 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             if (checkpoint_result != QWEN_STREAM_OK)
                 return checkpoint_result;
         }
-        result = stream_q16_projection(name, r,
-            QWEN_RUNTIME_HIDDEN_ELEMENTS, g_sequence_norm, &g_layer_q[r]);
+        result = layer_projection_named(name, r,
+            QWEN_RUNTIME_HIDDEN_ELEMENTS, g_sequence_norm, &g_layer_q[r],
+            g_cached_q_weight);
         if (result != QWEN_STREAM_OK) {
             runtime_stage("q projection failed", result);
             return result;
@@ -2533,8 +3000,9 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             if (checkpoint_result != QWEN_STREAM_OK)
                 return checkpoint_result;
         }
-        result = stream_q16_projection(name, r,
-            QWEN_RUNTIME_HIDDEN_ELEMENTS, g_sequence_norm, &g_layer_k[r]);
+        result = layer_projection_named(name, r,
+            QWEN_RUNTIME_HIDDEN_ELEMENTS, g_sequence_norm, &g_layer_k[r],
+            g_cached_k_weight);
         if (result != QWEN_STREAM_OK) {
             runtime_stage("k projection failed", result);
             return result;
@@ -2547,24 +3015,32 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             if (checkpoint_result != QWEN_STREAM_OK)
                 return checkpoint_result;
         }
-        result = stream_q16_projection(name, r,
-            QWEN_RUNTIME_HIDDEN_ELEMENTS, g_sequence_norm, &g_layer_v[r]);
+        result = layer_projection_named(name, r,
+            QWEN_RUNTIME_HIDDEN_ELEMENTS, g_sequence_norm, &g_layer_v[r],
+            g_cached_v_weight);
         if (result != QWEN_STREAM_OK) {
             runtime_stage("v projection failed", result);
             return result;
         }
     }
+#if defined(QWEN_GUEST_PROFILE)
+    g_profile_totals.qkv_ms += profile_now_ms() - profile_start;
+    profile_start = profile_now_ms();
+#endif
     if (position == 0u) print("[qwen] qkv projections complete\n");
     layer_name(name, layer, ".self_attn.q_norm.weight");
-    if (!stream_q16_vector(name, QWEN_RUNTIME_HEAD_DIM, g_q_norm_weight))
-        return QWEN_STREAM_NOT_FOUND;
+    result = layer_vector_named(name, QWEN_RUNTIME_HEAD_DIM, g_q_norm_weight,
+                                g_cached_q_norm);
+    if (result != QWEN_STREAM_OK) return result;
     layer_name(name, layer, ".self_attn.k_norm.weight");
-    if (!stream_q16_vector(name, QWEN_RUNTIME_HEAD_DIM, g_k_norm_weight) ||
+    result = layer_vector_named(name, QWEN_RUNTIME_HEAD_DIM, g_k_norm_weight,
+                                g_cached_k_norm);
+    if (result != QWEN_STREAM_OK ||
         !q16_head_norm(g_layer_q, g_q_norm_weight,
                        QWEN_RUNTIME_Q_HEADS, g_layer_q) ||
         !q16_head_norm(g_layer_k, g_k_norm_weight,
                        QWEN_RUNTIME_KV_HEADS, g_layer_k))
-        return QWEN_STREAM_LIMIT;
+        return result != QWEN_STREAM_OK ? result : QWEN_STREAM_LIMIT;
     qwen_rope(g_layer_q, QWEN_RUNTIME_Q_HEADS, position);
     qwen_rope(g_layer_k, QWEN_RUNTIME_KV_HEADS, position);
     for (uint32_t i = 0u; i < QWEN_RUNTIME_KV_ELEMENTS; i++) {
@@ -2577,6 +3053,10 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
                            g_layer_attn))
             return QWEN_STREAM_LIMIT;
     }
+#if defined(QWEN_GUEST_PROFILE)
+    g_profile_totals.attention_ms += profile_now_ms() - profile_start;
+    profile_start = profile_now_ms();
+#endif
     layer_name(name, layer, ".self_attn.o_proj.weight");
     for (uint32_t r = 0u; r < QWEN_RUNTIME_HIDDEN_ELEMENTS; r++) {
         int32_t value;
@@ -2590,8 +3070,9 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             print_u64(r);
             print("\n");
         }
-        result = stream_q16_projection(name, r,
-            QWEN_RUNTIME_Q_ELEMENTS, g_layer_attn, &value);
+        result = layer_projection_named(name, r,
+            QWEN_RUNTIME_Q_ELEMENTS, g_layer_attn, &value,
+            g_cached_o_weight);
         if (result != QWEN_STREAM_OK) {
             print("[qwen] attention output row=");
             print_u64(r);
@@ -2602,6 +3083,10 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
         hidden[r] = sat_i32((int64_t)hidden[r] + value);
         g_ffn_gate[r] = value;
     }
+#if defined(QWEN_GUEST_PROFILE)
+    g_profile_totals.attention_output_ms += profile_now_ms() - profile_start;
+    profile_start = profile_now_ms();
+#endif
 #if defined(QWEN_GUEST_HIDDEN_DUMP)
     if (layer == 11u && position == 39u) {
         dump_q16_vector("layer11.attention", g_ffn_gate,
@@ -2611,8 +3096,9 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
     }
 #endif
     layer_name(name, layer, ".post_attention_layernorm.weight");
-    if (!stream_q16_norm_named(name, hidden, g_sequence_norm))
-        return QWEN_STREAM_NOT_FOUND;
+    result = layer_norm_named(name, hidden, g_sequence_norm,
+                              g_cached_post_norm);
+    if (result != QWEN_STREAM_OK) return result;
 #if defined(QWEN_GUEST_HIDDEN_DUMP)
     if (layer == 11u && position == 39u)
         dump_q16_vector("layer11.post_attention_norm", g_sequence_norm,
@@ -2625,8 +3111,9 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             if (checkpoint_result != QWEN_STREAM_OK)
                 return checkpoint_result;
         }
-        result = ffn_row_dot(name, r, QWEN_RUNTIME_HIDDEN_ELEMENTS,
-                             g_sequence_norm, &g_ffn_gate[r]);
+        result = layer_ffn_named(name, r, QWEN_RUNTIME_HIDDEN_ELEMENTS,
+                                 g_sequence_norm, &g_ffn_gate[r],
+                                 g_cached_gate_weight);
         if (result != QWEN_STREAM_OK) {
             runtime_stage("ffn gate projection failed", result);
             return result;
@@ -2639,8 +3126,9 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             if (checkpoint_result != QWEN_STREAM_OK)
                 return checkpoint_result;
         }
-        result = ffn_row_dot(name, r, QWEN_RUNTIME_HIDDEN_ELEMENTS,
-                             g_sequence_norm, &g_ffn_up[r]);
+        result = layer_ffn_named(name, r, QWEN_RUNTIME_HIDDEN_ELEMENTS,
+                                 g_sequence_norm, &g_ffn_up[r],
+                                 g_cached_up_weight);
         if (result != QWEN_STREAM_OK) {
             runtime_stage("ffn up projection failed", result);
             return result;
@@ -2666,8 +3154,9 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
             if (checkpoint_result != QWEN_STREAM_OK)
                 return checkpoint_result;
         }
-        result = ffn_row_dot(name, r, QWEN_RUNTIME_FFN_ELEMENTS,
-                             g_ffn_activation, &value);
+        result = layer_ffn_named(name, r, QWEN_RUNTIME_FFN_ELEMENTS,
+                                 g_ffn_activation, &value,
+                                 g_cached_down_weight);
         if (result != QWEN_STREAM_OK) {
             runtime_stage("ffn down projection failed", result);
             return result;
@@ -2677,6 +3166,9 @@ static int process_position(uint32_t layer, uint32_t position, int32_t *hidden,
 #endif
         hidden[r] = sat_i32((int64_t)hidden[r] + value);
     }
+#if defined(QWEN_GUEST_PROFILE)
+    g_profile_totals.mlp_ms += profile_now_ms() - profile_start;
+#endif
 #if defined(QWEN_GUEST_HIDDEN_DUMP)
     if (layer == 11u && position == 39u)
         dump_q16_vector("layer11.mlp_down", g_sequence_norm,
@@ -2695,6 +3187,11 @@ int qwen_runtime_stream_all_layers_controlled(
         return QWEN_STREAM_BAD_ARGUMENT;
     if (qwen_runtime_resident_load() != QWEN_RESIDENT_CHUNKED)
         return QWEN_STREAM_IO;
+    g_layer_cache_enabled = g_model_fully_resident && token_count >= 4u;
+    g_cached_layer = UINT32_MAX;
+#if defined(QWEN_GUEST_PROFILE)
+    g_profile_totals = (struct qwen_profile_totals){0};
+#endif
     for (uint32_t token = 0u; token < token_count; token++) {
         int checkpoint_result = runtime_checkpoint(checkpoint, context);
         if (checkpoint_result != QWEN_STREAM_OK) return checkpoint_result;
@@ -2744,6 +3241,9 @@ int qwen_runtime_stream_all_layers_controlled(
             out[token * QWEN_RUNTIME_HIDDEN_ELEMENTS + i] =
                 g_sequence_norm[i];
     }
+#if defined(QWEN_GUEST_PROFILE)
+    profile_report("prefill");
+#endif
     return QWEN_STREAM_OK;
 }
 
@@ -2761,9 +3261,14 @@ int qwen_runtime_decode_step_controlled(
     if (!hidden_bf16 || !out) return QWEN_STREAM_BAD_ARGUMENT;
     if (qwen_runtime_resident_load() != QWEN_RESIDENT_CHUNKED)
         return QWEN_STREAM_IO;
+    g_layer_cache_enabled = 0;
+    g_cached_layer = UINT32_MAX;
     uint32_t position = g_cache_len;
     if (position == 0u) return QWEN_STREAM_BAD_ARGUMENT; /* prefill required */
     if (position >= QWEN_RUNTIME_KV_CACHE_TOKENS) return QWEN_STREAM_LIMIT;
+#if defined(QWEN_GUEST_PROFILE)
+    g_profile_totals = (struct qwen_profile_totals){0};
+#endif
     /* Decode residual scratch: position is beyond the prefilled range, so this
      * row never clobbers a prefilled hidden. */
     int32_t *hidden = g_sequence_hidden[position];
@@ -2788,6 +3293,9 @@ int qwen_runtime_decode_step_controlled(
         return QWEN_STREAM_NOT_FOUND;
     for (uint32_t i = 0u; i < QWEN_RUNTIME_HIDDEN_ELEMENTS; i++)
         out[i] = g_sequence_norm[i];
+#if defined(QWEN_GUEST_PROFILE)
+    profile_report("decode");
+#endif
     return QWEN_STREAM_OK;
 }
 
