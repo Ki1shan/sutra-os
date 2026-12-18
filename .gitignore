@@ -20,6 +20,7 @@ __pycache__/
 /src/
 /build-binutils/
 /build-gcc/
+/cross-toolchain/
 
 # Model payload — provisioned by scripts/fetch_model.py; only the pinned
 # MODEL_MANIFEST.json (+ README and test fixtures) belong in git.
