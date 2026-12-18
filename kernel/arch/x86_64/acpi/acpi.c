@@ -11,6 +11,33 @@ extern void serial_write_dec64(uint64_t);
 static struct rsdp_descriptor2 *rsdp = NULL;
 static struct acpi_sdt_header *root_sdt = NULL;
 static int is_xsdt = 0;
+/* Cached at acpi_init() so acpi_shutdown() never has to walk the RSDT/XSDT
+ * from a context that may already be tearing the system down. */
+static struct fadt *g_fadt = NULL;
+
+struct fadt {
+    struct acpi_sdt_header header;
+    uint32_t firmware_ctrl;
+    uint32_t dsdt;
+    uint8_t reserved;
+    uint8_t preferred_power_management;
+    uint16_t sci_interrupt;
+    uint32_t smi_command_port;
+    uint8_t acpi_enable;
+    uint8_t acpi_disable;
+    uint8_t s4_bios_req;
+    uint8_t pstate_control;
+    uint32_t pm1a_event_block;
+    uint32_t pm1b_event_block;
+    uint32_t pm1a_control_block;
+    uint32_t pm1b_control_block;
+    /* other fields omitted for brevity */
+} __attribute__((packed));
+
+static uint32_t rd32_unaligned(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 
 uint32_t acpi_lapic_base = 0;
 uint32_t acpi_ioapic_base = 0;
@@ -166,46 +193,169 @@ void acpi_init(void *rsdp_address) {
         return;
     }
     
+    /* Cache the FADT now: acpi_shutdown() needs PM1a/PM1b + SMI command ports,
+     * and if shutdown ever runs late we don't want to depend on table walking. */
+    g_fadt = (struct fadt *)acpi_find_table("FACP");
+    if (g_fadt) {
+        serial_write("[acpi] FADT cached: PM1a_cnt=");
+        serial_write_hex64(g_fadt->pm1a_control_block);
+        serial_write(" SMI_cmd=");
+        serial_write_hex64(g_fadt->smi_command_port);
+        serial_write("\n");
+    } else {
+        serial_write("[acpi] No FADT found at init; shutdown will not be available.\n");
+    }
+    
     parse_madt();
 }
 
-struct fadt {
-    struct acpi_sdt_header header;
-    uint32_t firmware_ctrl;
-    uint32_t dsdt;
-    uint8_t reserved;
-    uint8_t preferred_power_management;
-    uint16_t sci_interrupt;
-    uint32_t smi_command_port;
-    uint8_t acpi_enable;
-    uint8_t acpi_disable;
-    uint8_t s4_bios_req;
-    uint8_t pstate_control;
-    uint32_t pm1a_event_block;
-    uint32_t pm1b_event_block;
-    uint32_t pm1a_control_block;
-    uint32_t pm1b_control_block;
-    /* other fields omitted for brevity */
-} __attribute__((packed));
+/*
+ * Find the SLP_TYP value for the S5 (soft-off) sleep state.
+ *
+ * The firmware declares it in the DSDT as:  Name(\_S5, Package(n){val, ...})
+ * which is encoded in AML as:
+ *
+ *     0x08  '_' 'S' '5' '_'  0x12 <pkg-length> <num-elements> <element...>
+ *     (NameOp) (-------name-------) (PackageOp)
+ *
+ * The element is usually ByteConst (0x0A value), but QEMU/VirtualBox firmwares
+ * have been seen emitting ZeroOp/OneOp for small values, so all three are
+ * handled. Only the first element (SLP_TYPa) is read — that is the one PM1a
+ * control block wants. Returns 0 on success and stores the value in *slp_typ.
+ *
+ * Why scan instead of hardcode: SLP_TYP is firmware-specific. QEMU i440fx,
+ * q35 and VirtualBox use different values, and a wrong guess either does
+ * nothing or puts the machine into a state it cannot leave. Parsing the DSDT
+ * is the only answer that works on all of them.
+ */
+static int acpi_find_s5_slp_typ(uint8_t *slp_typ) {
+    *slp_typ = 0;
+    if (!g_fadt || g_fadt->dsdt == 0) {
+        serial_write("[acpi] No DSDT pointer in FADT; cannot find \\_S5_.\n");
+        return -1;
+    }
+
+    const uint8_t *dsdt =
+        (const uint8_t *)((uint64_t)g_fadt->dsdt + HIGHER_HALF_OFFSET);
+    uint32_t len = 36; /* sizeof(struct acpi_sdt_header); header sanity below */
+    {
+        /* Read the real length from the DSDT header, bounded so a corrupt
+         * table can never walk us off the mapping. */
+        uint32_t declared = rd32_unaligned(dsdt + 4);
+        if (declared >= 36 && declared <= 0x00100000u) {
+            len = declared;
+        }
+    }
+
+    for (uint32_t i = 0; i + 7 < len; i++) {
+        if (dsdt[i]     != 0x08 || /* NameOp            */
+            dsdt[i + 1] != 0x5F || dsdt[i + 2] != 'S' ||
+            dsdt[i + 3] != '5'  || dsdt[i + 4] != 0x5F ||
+            dsdt[i + 5] != 0x12) { /* PackageOp      */
+            continue;
+        }
+
+        /* Skip the package length encoding: 1 byte when the top bits are 00,
+         * otherwise (top-bits + 1) bytes total. We only need to get past it. */
+        uint32_t j = i + 6;
+        uint8_t len_byte = dsdt[j++];
+        if (len_byte & 0x80) {
+            j += (uint32_t)((len_byte >> 6) & 0x3u); /* extra length bytes */
+        }
+
+        if (j >= len) { return -1; }
+        /* num_elements — ignored: SLP_TYPa is always element 0. */
+        j++;
+        if (j >= len) { return -1; }
+
+        switch (dsdt[j]) {
+        case 0x00: /* ZeroOp */
+            *slp_typ = 0;
+            return 0;
+        case 0x01: /* OneOp */
+            *slp_typ = 1;
+            return 0;
+        case 0x0A: /* ByteConst */
+            if (j + 1 >= len) { return -1; }
+            *slp_typ = dsdt[j + 1];
+            return 0;
+        default:
+            /* Word/dword/string packages: not a shape any x86 firmware uses
+             * for \_S5_. Report failure honestly instead of guessing. */
+            serial_write("[acpi] \\_S5_ package element type 0x");
+            serial_write_hex64(dsdt[j]);
+            serial_write(" not handled\n");
+            return -1;
+        }
+    }
+
+    serial_write("[acpi] No \\_S5_ package found in DSDT.\n");
+    return -1;
+}
 
 void acpi_shutdown(void) {
-    struct fadt *fadt = (struct fadt *)acpi_find_table("FACP");
+    struct fadt *fadt = g_fadt;
+    if (!fadt) {
+        /* acpi_init never ran or failed. One last direct lookup, then stop. */
+        fadt = (struct fadt *)acpi_find_table("FACP");
+        if (fadt) { g_fadt = fadt; }
+    }
     if (!fadt) {
         serial_write("[acpi] No FADT found, cannot shutdown.\n");
         return;
     }
-    
-    // Send ACPI ENABLE
+
+    /* Enter ACPI mode if the firmware demands it (SMI command + value set).
+     * Most VM firmwares are already in ACPI mode; this is a no-op there. */
     if (fadt->smi_command_port && fadt->acpi_enable) {
         outb(fadt->smi_command_port, fadt->acpi_enable);
-        for (volatile int i=0; i<100000; i++) {} // brief delay
+        /* SCI_EN is bit 0 of the PM1 event block. Wait bounded, not forever:
+         * a firmware that never enables must not hang the shutdown path. */
+        if (fadt->pm1a_event_block) {
+            for (int i = 0; i < 100000; i++) {
+                if (inw(fadt->pm1a_event_block) & 0x1u) { break; }
+            }
+        }
     }
-    
-    // S5 sleep type for VirtualBox / QEMU
-    // Usually bit 10-12 contains the SLP_TYPa. In VirtualBox/QEMU, outw(pm1a_control_block, 0x2000 | (5<<10)) works
-    if (fadt->pm1a_control_block) {
-        outw(fadt->pm1a_control_block, (1<<13) | (5<<10));
-        // Also try 0<<10 just in case
-        outw(fadt->pm1a_control_block, (1<<13) | (0<<10));
+
+    uint8_t slp_typ = 0;
+    int have_s5 = (acpi_find_s5_slp_typ(&slp_typ) == 0);
+    if (have_s5) {
+        serial_write("[acpi] \\_S5_ SLP_TYP parsed as ");
+        serial_write_dec64(slp_typ);
+        serial_write(" - shutting down.\n");
+    } else {
+        /* No parseable \_S5_: try the two values VM firmwares historically
+         * ship, oldest QEMU/Bochs (5) then VirtualBox/others (1->0). This is
+         * a fallback, not the path of truth. */
+        serial_write("[acpi] WARNING: \\_S5_ unavailable, falling back to "
+                     "hardcoded SLP_TYP values.\n");
     }
+
+    /* The spec requires SLP_TYP and SLP_EN in ONE write to the control block.
+     * Two writes (type, then enable) can sleep the machine with a stale type. */
+    uint16_t typ_values[3];
+    int n = 0;
+    if (have_s5) {
+        typ_values[n++] = (uint16_t)(slp_typ & 0x7u);
+    } else {
+        typ_values[n++] = 5;
+        typ_values[n++] = 0;
+        typ_values[n++] = 1;
+    }
+
+    for (int k = 0; k < n; k++) {
+        uint16_t val = (uint16_t)((typ_values[k] << 10) | (1u << 13));
+        if (fadt->pm1a_control_block) {
+            outw(fadt->pm1a_control_block, val);
+        }
+        if (fadt->pm1b_control_block) {
+            outw(fadt->pm1b_control_block, val);
+        }
+        /* A correct firmware powers off here. If we are still running, the
+         * next candidate gets its chance. */
+        for (volatile int i = 0; i < 1000000; i++) { }
+    }
+
+    serial_write("[acpi] Shutdown write did not power off the machine.\n");
 }

@@ -590,6 +590,13 @@ user/ipc_recv.elf: user/ipc_recv.c
 user/ipc_init.elf: user/ipc_init.c
 	$(TARGET_CC) $(USER_CFLAGS) -o $@ $<
 
+# Phase 1 ACPI-shutdown verification payload (see tests/integration/
+# acpi_poweroff_test.py). Used as INIT.ELF: writes a marker, issues
+# SYS_POWEROFF (40) and expects the kernel's acpi_shutdown() to power the VM
+# off before the syscall returns. Freestanding, standalone, like child.elf.
+user/poweroff_test.elf: user/poweroff_test.c
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ $<
+
 # v0.8 desktop Pillar 3: headless AI-IPC round-trip driver (see tests/integration/
 # v0.8_ai_ipc_roundtrip_test.py). Used as INIT.ELF: spawns /AI_SVC.ELF, encodes a
 # real REQUEST with ai_encode, ships it over CH_AI_REQ via the ai_ipc.h chunk
