@@ -258,7 +258,7 @@ clean-build-verify:
 vm-release-validate: check-release-toolchain metadata iso $(DISK_IMG)
 	@command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "ERROR: QEMU is required for VM release validation."; exit 1; }
 	@timeout 45s qemu-system-x86_64 -cdrom $(ISO) -boot d \
-		-drive file=$(DISK_IMG),if=ide,index=0,format=raw -serial vm-release.log \
+		-drive file=$(DISK_IMG),if=ide,index=0,format=raw -serial file:vm-release.log \
 		-no-reboot -no-shutdown -m 256M -accel tcg -display none || test $$? -eq 124
 	@grep -q "INIT DONE" vm-release.log || { echo "ERROR: VM did not reach INIT DONE."; exit 1; }
 	@rm -f vm-release.log
