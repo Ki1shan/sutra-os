@@ -331,6 +331,10 @@ static void reap_process(uint64_t pid)
         extern void process_wait_threads_off_cpu(struct process *p);
         extern void process_teardown(struct process *p);
 
+        /* Phase 2: a killed process never runs SYS_EXIT, so its sockets would
+         * leak until the slots happen to expire. Release them at reap too —
+         * idempotent with the SYS_EXIT path. */
+        net_socket_release_all((int32_t)pid);
         process_wait_threads_off_cpu(p);                            /* no CPU is on any of its stacks */
         process_teardown(p);                                        /* threads + address space */
         physical_page_free((void *)(uintptr_t)pmm_virt_to_phys(p)); /* the process-struct page */
@@ -1181,8 +1185,22 @@ static int64_t sys_rename(uint64_t uold, uint64_t unew) {
     }
 }
 
-static int64_t sys_socket(void) {
-    int fd = net_socket_open();
+/* ---- ring-3 socket entry (Phase 2) ----------------------------------------
+ * The socket table is kernel-global, so every fd that crosses the ring
+ * boundary is checked against the CALLER's pid before it may be used: a
+ * CAP_NET process must not read, write, or close another process's socket by
+ * guessing small integer fds. net_socket_owner() returns -1 for a free or
+ * invalid fd; those fall through to the net layer, whose own valid_fd() check
+ * produces the honest -EINVAL. Only "valid and owned by someone else" is
+ * refused here, as -EPERM — the same shape as the capability gate above. */
+static int socket_owned_by(uint64_t fd, uint64_t pid)
+{
+    int32_t owner = net_socket_owner((int)fd);
+    return owner < 0 || (uint64_t)(uint32_t)owner == pid;
+}
+
+static int64_t sys_socket(uint64_t owner_pid) {
+    int fd = net_socket_open_for((int32_t)owner_pid);
     if (fd < 0) return -(int64_t)BUDDY_EINVAL;
     return fd;
 }
@@ -1265,11 +1283,18 @@ int syscall_dispatch(struct syscall_frame *f)
      * syscall returns -EPERM; the caller keeps running and copes with the error.
      * ponytail: denials logged unconditionally; per-ALLOW audit is deferred to the
      * ai/permissions layer (coarse, per-tool) rather than logged here per raw
-     * syscall, which the compositor would flood. */
+     * syscall, which the compositor would flood.
+     *
+     * cur_pid is the caller's identity for the dispatch below. Beyond the
+     * capability bit it also names the OWNER of ring-3 resources: socket fds
+     * are checked against it (see the SYS_SOCKET..SYS_SOCKET_CLOSE cases) so a
+     * CAP_NET process cannot touch another process's socket by guessing fds. */
+    uint64_t cur_pid = 0;
     {
         struct thread *cur = get_cpu_local()->current;
         struct process *cp = cur ? cur->owner : (struct process *)0;
         if (cp) {
+            cur_pid = cp->id;
             uint64_t need = cap_required_for_syscall(f->rax);
             if (need && (cp->caps & need) != need) {
                 uint64_t af = serial_line_begin();
@@ -1387,21 +1412,25 @@ int syscall_dispatch(struct syscall_frame *f)
         f->rax = (uint64_t)sys_rename(f->rdi, f->rsi);
         return SYSCALL_RESUME;
     case SYS_SOCKET:
-        f->rax = (uint64_t)sys_socket();
+        f->rax = (uint64_t)sys_socket(cur_pid);
         return SYSCALL_RESUME;
     case SYS_CONNECT:
+        if (!socket_owned_by(f->rdi, cur_pid)) { f->rax = (uint64_t)(-(int64_t)BUDDY_EPERM); return SYSCALL_RESUME; }
         f->rax = (uint64_t)sys_connect(f->rdi, f->rsi, f->rdx);
         return SYSCALL_RESUME;
     case SYS_SEND:
+        if (!socket_owned_by(f->rdi, cur_pid)) { f->rax = (uint64_t)(-(int64_t)BUDDY_EPERM); return SYSCALL_RESUME; }
         f->rax = (uint64_t)sys_send(f->rdi, f->rsi, f->rdx);
         return SYSCALL_RESUME;
     case SYS_RECV:
+        if (!socket_owned_by(f->rdi, cur_pid)) { f->rax = (uint64_t)(-(int64_t)BUDDY_EPERM); return SYSCALL_RESUME; }
         f->rax = (uint64_t)sys_recv(f->rdi, f->rsi, f->rdx);
         return SYSCALL_RESUME;
     case SYS_DNS_RESOLVE:
         f->rax = (uint64_t)sys_dns_resolve(f->rdi, f->rsi);
         return SYSCALL_RESUME;
     case SYS_SOCKET_CLOSE:
+        if (!socket_owned_by(f->rdi, cur_pid)) { f->rax = (uint64_t)(-(int64_t)BUDDY_EPERM); return SYSCALL_RESUME; }
         f->rax = (uint64_t)sys_socket_close(f->rdi);
         return SYSCALL_RESUME;
     case SYS_NET_STATE:
@@ -1532,6 +1561,12 @@ int syscall_dispatch(struct syscall_frame *f)
 
         struct thread *me = get_cpu_local()->current;
         int ex_pid = (me && me->owner) ? (int)me->owner->id : -1;
+
+        /* Phase 2: release this process's sockets NOW, not at reap. A zombie
+         * whose parent never waits must not hold the 4 global socket slots
+         * forever. release_all is idempotent; reap_process repeats it for the
+         * kill path where SYS_EXIT never runs. */
+        if (ex_pid >= 0) net_socket_release_all((int32_t)ex_pid);
 
         extern void thread_exit(struct thread *t);
         if (me) thread_exit(me); /* -> THREAD_TERMINATED; stays linked in owner->threads for the reaper */

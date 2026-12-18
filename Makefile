@@ -530,6 +530,11 @@ test: check-host-toolchain validate-model-package
 	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_net_socket \
 		tests/kernel/test_net_socket.c kernel/net/socket.c
 	$(BUILD_DIR)/test_net_socket
+	# Phase 2: socket ownership — fds belong to the opening process, release_all
+	# frees exactly that process's slots, closed/expired slots lose their owner.
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_net_socket_owner \
+		tests/kernel/test_net_socket_owner.c kernel/net/socket.c
+	$(BUILD_DIR)/test_net_socket_owner
 	# Phase 7: the HOST half of the AI bridge. Standard-library python3 only, so it
 	# runs in this suite rather than beside it: it pins the wire codec against bytes
 	# the C encoder really produced, enforces the System Contract hash, and proves

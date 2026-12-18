@@ -8,6 +8,10 @@ static struct net_ipv4_config g_cfg;
 static uint8_t g_gateway[ETH_ALEN];
 static struct net_tcp_socket g_sockets[NET_SOCKET_MAX];
 static uint8_t g_used[NET_SOCKET_MAX];
+/* Owner pid per slot (-1 = free or kernel-internal). Written by open_for /
+ * release_all / close, read by net_socket_owner(). See socket.h for the
+ * locking honesty note: this adds a lookup, not a new concurrency class. */
+static int32_t g_owner[NET_SOCKET_MAX];
 static uint16_t g_next_port = 49152;
 static uint8_t g_frame[ETH_HDR_LEN + IPV4_HDR_LEN + NET_TCP_HDR_LEN + NET_TCP_MSS];
 
@@ -20,19 +24,38 @@ int net_socket_attach(struct netif *iface, const struct net_ipv4_config *cfg,
         !cfg || !cfg->valid || !gateway_mac) return -1;
     g_iface = iface; g_cfg = *cfg; net_mac_copy(g_gateway, gateway_mac);
     for (unsigned i = 0; i < NET_SOCKET_MAX; i++) {
-        g_used[i] = 0; net_tcp_init(&g_sockets[i]);
+        g_used[i] = 0; g_owner[i] = -1; net_tcp_init(&g_sockets[i]);
     }
     return 0;
 }
 
 int net_socket_open(void)
 {
+    return net_socket_open_for(-1);
+}
+
+int net_socket_open_for(int32_t owner_pid)
+{
     if (!g_iface) return -1;
     for (unsigned i = 0; i < NET_SOCKET_MAX; i++)
         if (!g_used[i]) {
-            g_used[i] = 1; net_tcp_init(&g_sockets[i]); return (int)i;
+            g_used[i] = 1; g_owner[i] = owner_pid;
+            net_tcp_init(&g_sockets[i]); return (int)i;
         }
     return -1;
+}
+
+int32_t net_socket_owner(int fd)
+{
+    if (!valid_fd(fd)) return -1;
+    return g_owner[fd];
+}
+
+void net_socket_release_all(int32_t owner_pid)
+{
+    for (int fd = 0; fd < (int)NET_SOCKET_MAX; fd++)
+        if (g_used[fd] && g_owner[fd] == owner_pid)
+            net_socket_close(fd);
 }
 
 int net_socket_connect(int fd, uint32_t address, uint16_t port, uint32_t now)
@@ -84,7 +107,7 @@ int net_socket_recv(int fd, uint8_t *buf, uint16_t cap)
 int net_socket_close(int fd)
 {
     if (!valid_fd(fd)) return -1;
-    g_used[fd] = 0; net_tcp_init(&g_sockets[fd]); return 0;
+    g_used[fd] = 0; g_owner[fd] = -1; net_tcp_init(&g_sockets[fd]); return 0;
 }
 
 void net_socket_poll(uint32_t now)
@@ -125,7 +148,9 @@ void net_socket_poll(uint32_t now)
 
     }
     for (unsigned i = 0; i < NET_SOCKET_MAX; i++)
-        if (g_used[i] && net_tcp_expired(&g_sockets[i], now) < 0) g_used[i] = 0;
+        if (g_used[i] && net_tcp_expired(&g_sockets[i], now) < 0) {
+            g_used[i] = 0; g_owner[i] = -1;
+        }
 }
 
 int net_dns_resolve(const char *name, uint32_t *address, uint32_t now)
