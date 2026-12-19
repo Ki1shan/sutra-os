@@ -10,10 +10,39 @@ they can touch the system, and mutating tools require operator approval.
 
 *First load, real framebuffer capture (no mockup): the desktop with
 `sutra-shell` and the Chats panel sharing one AI service over IPC, the
-procedurally generated wallpaper, and the top bar with live status. Note what
-the Chats panel is doing in this capture — the boot had no model package
-attached, so the AI service **honestly reports it could not start** instead of
-pretending. Telling the truth is a feature.*
+procedurally generated wallpaper, and the top bar with live status.*
+
+**About the two messages in this capture** — they are not a contradiction,
+they are the honesty feature working:
+
+- The terminal says *"guest AI service started; Chat + Terminal share IPC"*:
+  the service **process** was spawned and the IPC channel is bound — the
+  plumbing is live ("IPC online" in both title bars).
+- The Chats panel says *"AI service could not start: the approval key and
+  model package are not present"*: when the service looked for the two things
+  it **requires to infer** — the operator approval key (`AI_KEY.BIN`) and the
+  model package — it found neither on this boot (deliberately: this is a
+  model-less first boot) and **said so plainly** instead of pretending.
+
+A boot without the model package is a valid SUTRA boot: the desktop, shell,
+filesystem, and networking all work, and the AI surfaces tell you exactly
+what is missing. Nothing half-pretends.
+
+## The real thing answering
+
+With the model package installed and the approval key provisioned, the same
+two surfaces stream real 28-layer Qwen3-0.6B replies — captured live the same
+way (QEMU framebuffer, typed through the emulated keyboard):
+
+| Natural-language terminal | Chats panel |
+|---|---|
+| ![sutra-shell answering a typed natural-language prompt with the resident model](docs/screenshots/terminal-model-reply.png) | ![Chats panel answering a typed prompt with the resident model](docs/screenshots/chat-model-reply.png) |
+
+The prompt is the same arithmetic question on both surfaces, on purpose: the
+answer proves *understanding*, not echo. The full pipeline is external and unfakeable — typed bytes →
+emulated 8042 → kernel → focused-window dispatch → IPC frame → ring-3
+inference → streamed reply frames → rendered pixels, with the service logging
+the exact prompt and the generated-token count to its own serial output.
 
 ## Why this exists
 
