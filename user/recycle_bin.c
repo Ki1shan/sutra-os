@@ -81,10 +81,15 @@ static int rb_ensure(void)
 {
     int64_t rc = sc(SC_MKDIR, (uint64_t)(uintptr_t)BIN_DIR, 0, 0);
     if (rc < 0 && rc != -E_EEXIST) return (int)rc;
-    /* Create the index only if absent (O_CREAT is create-only, so EEXIST = fine). */
+    /* Create the index only if absent (O_CREAT is create-only, so EEXIST = fine).
+     * ABI note, learned the hard way in QEMU: SYS_FILE_OPEN returns the RAW VFS
+     * codes (VFS_EEXIST == -8), while SYS_MKDIR/RENAME/UNLINK map their codes to
+     * the Linux values (EEXIST == 17) — so "already exists" arrives as -8 here
+     * but as -17 from the mutators. Accept both or every delete after the first
+     * fails closed with the item renamed back. */
     int64_t fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)BIN_INDEX, O_CREAT | O_WRONLY, 0);
     if (fd >= 0) { (void)sc(SC_FILE_CLOSE, (uint64_t)fd, 0, 0); }
-    else if (fd != -E_EEXIST) { return (int)fd; }
+    else if (fd != -E_EEXIST && fd != -8) { return (int)fd; }
     return 0;
 }
 

@@ -653,38 +653,48 @@ The minimum honest release sequence is:
 
 The following are the major gaps that prevent a production-grade claim:
 
-- No complete native Qwen3 inference runtime.
-- No production cross-toolchain in the current environment.
-- FAT16/VFS scalability and power-loss journaling limits.
+- Native Qwen3 inference: DONE in userspace (Phase 3, proven in QEMU; the
+  28-layer runtime, tokenizer, sampling, and streaming all run in ring 3).
+  Remaining inference gaps are operational, not existence: VirtualBox
+  inference acceptance still pending a VBox host, and per-request
+  timeout/cancellation/OOM policy is not complete.
+- FAT16 scalability: improved in Phase 4 (64 KB-cluster volumes to ~3.9 GB,
+  2 GB default model disk), but power-loss journaling limits remain.
 - No graceful ACPI shutdown.
-- No general userspace socket ABI.
-- No live TCP/DNS acceptance.
+- Userspace sockets: the socket LIFECYCLE is proven in userspace (Phase 3);
+  a live TCP/DNS acceptance run is still open.
 - No VMware validation.
 - No declared redistribution license.
 - No final clean release artifact set.
 - Guest model integrity activation is not yet a complete signed trust system.
-- Model runtime resource, timeout, cancellation, and OOM policies are not
-  complete.
+- Local .SUTRA packages (Phase 4.3) have no network distribution path until a
+  TCP stack exists; the web.* tool rows remain honestly unimplemented.
 
 ## 9. Recommended next-session order
 
 1. Preserve this handoff and inspect the full worktree diff.
-2. Resolve the production cross-toolchain.
-3. Finish release packaging and licensing decisions.
-4. Decide whether to implement userspace socket descriptors/syscalls or keep
-   TCP/DNS as a kernel control-plane feature.
-5. Continue Phase 3 in userspace: tokenizer, arithmetic, one-layer reference,
-   full Qwen3 inference, sampling, streaming, and failure handling.
-6. Add live TCP/DNS VM tests only after the socket lifecycle is stable.
-7. Rebuild and rerun all QEMU and VirtualBox gates from a clean release tree.
+2. Phase 4 remaining: framebuffer negotiated resolution (QEMU VBE dispi +
+   Settings integration), then a Phase 4 acceptance sweep.
+3. Refresh the stale handoff sections as each Phase 4 task lands (this
+   document's sections 8-10 were rewritten at the Phase 4 kickoff).
+4. Phase 5 (release): Apache 2.0 license, CONTRIBUTING.md, CI, GitHub push —
+   all commits so far are LOCAL; nothing is pushed until Phase 5 infra exists.
+5. VirtualBox inference + chat acceptance when a VBox host is available; the
+   harness is ready and runs unattended.
+6. Rebuild and rerun all QEMU gates from a clean release tree.
 
 ## 10. Final statement
 
 SUTRA OS is a substantially working virtual-machine operating-system platform
 with a tested AI-native safety and development foundation. QEMU and VirtualBox
-boot, storage, lifecycle, AI-service, and Ethernet acceptance are proven.
+boot, storage, lifecycle, AI-service, and Ethernet acceptance are proven, and
+as of Phase 3-4 the flagship claim is real: the real Qwen3 model runs in
+ring-3 userspace on the SSE-enabled kernel, and a natural-language prompt
+travels free text -> IPC -> tokenizer -> 28-layer transformer -> streamed
+reply entirely inside the guest (proven in QEMU by both the native COM2 frame
+path and the desktop chat/terminal IPC path).
 
-It is not yet a finished public normal-OS release because the largest feature
-area - native model inference - remains incomplete, the production
-cross-toolchain is unavailable in the current environment, userspace sockets
-are not exposed, and final release/legal/reproducibility gates remain open.
+It is not yet a finished public release because release/legal gates (license,
+CONTRIBUTING, CI, GitHub push) remain open, VirtualBox inference acceptance
+awaits a VBox host, and networking beyond the userspace socket lifecycle is
+not yet proven. All commits are local until the Phase 5 push.

@@ -516,6 +516,13 @@ test: check-host-toolchain validate-model-package
 	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_fat64 \
 		tests/kernel/test_fat64.c
 	$(BUILD_DIR)/test_fat64 $(BUILD_DIR)/fat64_fixture.img
+	python3 scripts/make_sutra_pkg.py --elf user/child.elf --name pkgdemo \
+		--entry PKGDEMO.ELF --version 1.0 \
+		--description "fixture package for the host .SUTRA format test" \
+		-o $(BUILD_DIR)/pkg_fixture.sutra
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_sutra_pkg \
+		tests/kernel/test_sutra_pkg.c
+	$(BUILD_DIR)/test_sutra_pkg $(BUILD_DIR)/pkg_fixture.sutra
 	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_fat_write \
 		tests/kernel/test_fat_write.c
 	$(BUILD_DIR)/test_fat_write $(BUILD_DIR)/fat16_fixture.img

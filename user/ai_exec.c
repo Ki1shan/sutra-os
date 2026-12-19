@@ -30,6 +30,7 @@
 #include "ai_tools.h"
 #include "sutra.h"
 #include "recycle_bin.h"
+#include "sutra_pkg.h"
 
 /* Syscall numbers (kernel/arch/x86_64/cpu/syscall.h) and VFS open flags
  * (kernel/fs/vfs.h). Duplicated as literals because ring 3 links no kernel
@@ -2322,5 +2323,598 @@ int ai_h_proc_terminate(const ai_arg_t *a, ai_result_t *r)
     }
     out_str(r, "process_termination=requested pid=");
     out_u64(r, a[0].u);
+    return AI_E_OK;
+}
+
+/* ============ Phase 4.3: local .SUTRA packages ===============================
+ *
+ * A .SUTRA package (user/sutra_pkg.h) is ONE file in /PKG: a 52-byte header
+ * (magic, version, lengths, payload SHA-256), a manifest, and the raw ELF
+ * payload. There is no network and no remote index, so these handlers are
+ * LOCAL ONLY and say so: pkg.discover lists a directory of packages,
+ * pkg.install installs /PKG/<name>.SUTRA into /APPS after verifying the
+ * payload hash, pkg.remove moves the installed entry to the Recycle Bin.
+ * The web.* rows stay honestly unimplemented; the day a TCP stack exists, a
+ * fetch handler lands beside these, not inside them.
+ *
+ * Trust rules honored here:
+ *   - the manifest is untrusted DATA: only entry=/name=/version= are read,
+ *     entry is validated by sutra_pkg_name_ok() before it can touch a path,
+ *     and every manifest-derived string is emitted through out_ascii();
+ *   - the payload hash is checked BEFORE anything is written (a mismatch
+ *     touches nothing), and the installed file is re-read and re-hashed
+ *     AFTER the commit (fs.write's verify discipline, chunked);
+ *   - an existing /APPS/<entry> is moved to the Recycle Bin first — never
+ *     silently clobbered, always reversible;
+ *   - a failed verify removes the bogus installed file and says exactly what
+ *     happened, including a cleanup failure if that also fails.
+ *
+ * Static buffers, same justification as g_item above: this service runs one
+ * handler at a time and has no allocator. */
+#define PKG_CHUNK_SZ 4096u
+static uint8_t g_pkg_chunk[PKG_CHUNK_SZ];
+static uint8_t g_pkg_manifest[SUTRA_PKG_MANIFEST_MAX + 1u];
+static uint8_t g_pkg_hdr[SUTRA_PKG_HEADER_SIZE];
+
+/* Read up to `want` bytes, looping over short reads (the kernel may split).
+ * Returns AI_E_OK with *got_total set (short only at EOF), or a real mapped
+ * error. */
+static int pkg_read_some(int64_t fd, uint8_t *buf, uint32_t want,
+                         uint32_t *got_total)
+{
+    uint32_t got = 0u;
+    while (got < want) {
+        int64_t rr = sc(SC_FILE_READ, fd, (uint64_t)(uintptr_t)(buf + got),
+                        want - got);
+        if (rr < 0) { return vfs_to_ai(rr); }
+        if (rr == 0) { break; }                 /* EOF */
+        got += (uint32_t)rr;
+    }
+    *got_total = got;
+    return AI_E_OK;
+}
+
+/* "/<dir><name><ext>" from a validated single-component NAME. A package name
+ * can never carry a separator (sutra_pkg_name_ok), so a package name can
+ * never aim this path outside the intended directory. */
+static int pkg_build_path(const char *name, const char *dir, const char *ext,
+                          char *out, uint32_t cap)
+{
+    if (!sutra_pkg_name_ok(name)) { return AI_E_INVAL; }
+    uint32_t n = 0u;
+    for (uint32_t i = 0; dir[i]; i++) {
+        if (n + 1u >= cap) { return AI_E_INVAL; }
+        out[n++] = dir[i];
+    }
+    for (uint32_t i = 0; name[i]; i++) {
+        if (n + 1u >= cap) { return AI_E_INVAL; }
+        out[n++] = name[i];
+    }
+    for (uint32_t i = 0; ext[i]; i++) {
+        if (n + 1u >= cap) { return AI_E_INVAL; }
+        out[n++] = ext[i];
+    }
+    out[n] = 0;
+    return AI_E_OK;
+}
+
+static int pkg_suffix_is_sutra(const char *name, uint32_t len)
+{
+    if (len <= 6u) { return 0; }
+    const char *suf = name + len - 6u;           /* ".SUTRA" */
+    return (suf[0] == '.' &&
+            (suf[1] == 'S' || suf[1] == 's') &&
+            (suf[2] == 'U' || suf[2] == 'u') &&
+            (suf[3] == 'T' || suf[3] == 't') &&
+            (suf[4] == 'R' || suf[4] == 'r') &&
+            (suf[5] == 'A' || suf[5] == 'a'));
+}
+
+/* Open /PKG/<name>.SUTRA, validate the header, read the manifest, and extract
+ * entry= (required, validated) plus name=/version= (optional, for reports).
+ * On success *out_fd is left positioned at the payload and *h_out is filled.
+ * On failure the reason is staged in `r`, the fd is closed, and the mapped
+ * error is returned. */
+static int pkg_open_manifest(const char *name, ai_result_t *r,
+                             int64_t *out_fd, sutra_pkg_header_t *h_out,
+                             char *ppath_out, uint32_t ppath_cap,
+                             char *entry, uint32_t entry_cap,
+                             char *pname, uint32_t pname_cap,
+                             char *pversion, uint32_t pversion_cap)
+{
+    int g = pkg_build_path(name, "/PKG/", ".SUTRA", ppath_out, ppath_cap);
+    if (g != AI_E_OK) { return fail(r, g); }
+    int64_t fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)ppath_out, O_RDONLY, 0);
+    if (fd < 0) {
+        out_str(r, "package not found: ");
+        out_str(r, ppath_out);
+        return fail(r, vfs_to_ai(fd));
+    }
+    uint32_t got = 0u;
+    int err = pkg_read_some(fd, g_pkg_hdr, SUTRA_PKG_HEADER_SIZE, &got);
+    if (err != AI_E_OK) {
+        (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        return fail(r, err);
+    }
+    if (got < SUTRA_PKG_HEADER_SIZE) {
+        (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        out_str(r, "not a SUTRA package (shorter than the 52-byte header)");
+        return fail(r, AI_E_INVAL);
+    }
+    int rc = sutra_pkg_parse_header(g_pkg_hdr, got, h_out);
+    if (rc == -1) {
+        (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        out_str(r, "not a SUTRA package (magic mismatch)");
+        return fail(r, AI_E_INVAL);
+    }
+    if (rc == -3) {
+        (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        out_str(r, "unsupported package version ");
+        out_u64(r, rd_u32(g_pkg_hdr + 8));
+        out_str(r, " (this OS reads version ");
+        out_u64(r, SUTRA_PKG_VERSION);
+        out_str(r, ")");
+        return fail(r, AI_E_UNSUPPORTED);
+    }
+    if (rc != 0) {
+        (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        out_str(r, "package manifest/payload length out of range");
+        return fail(r, AI_E_INVAL);
+    }
+    err = pkg_read_some(fd, g_pkg_manifest, h_out->manifest_len, &got);
+    if (err != AI_E_OK) {
+        (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        return fail(r, err);
+    }
+    if (got != h_out->manifest_len) {
+        (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        out_str(r, "package truncated inside the manifest");
+        return fail(r, AI_E_IO);
+    }
+    if (sutra_pkg_manifest_field((const char *)g_pkg_manifest,
+                                 h_out->manifest_len, "entry",
+                                 entry, entry_cap) != 0 ||
+        !sutra_pkg_name_ok(entry)) {
+        (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        out_str(r, "package manifest has no usable entry= name");
+        return fail(r, AI_E_INVAL);
+    }
+    /* name=/version= are report-only; absence is honest (reported as such). */
+    (void)sutra_pkg_manifest_field((const char *)g_pkg_manifest,
+                                   h_out->manifest_len, "name",
+                                   pname, pname_cap);
+    (void)sutra_pkg_manifest_field((const char *)g_pkg_manifest,
+                                   h_out->manifest_len, "version",
+                                   pversion, pversion_cap);
+    *out_fd = fd;
+    return AI_E_OK;
+}
+
+/* On an rb_delete failure, name WHICH layer failed: the raw code plus a
+ * three-point probe (bin dir present? index present? source still there?).
+ * An installer that just says "failed" makes the operator guess; probes let
+ * it check. Runs only on the failure path. */
+static void pkg_rb_diagnose(ai_result_t *r, const char *apath, int rc)
+{
+    out_str(r, " (rb rc=-");
+    out_u64(r, (uint64_t)(-rc));
+    int64_t ls = sc(SC_DIR_LIST, (uint64_t)(uintptr_t)"/BIN",
+                    (uint64_t)(uintptr_t)g_pkg_hdr, sizeof(g_pkg_hdr));
+    out_str(r, (ls >= 0) ? " bin=present" : " bin=ABSENT");
+    int64_t idx = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)"/BIN/INDEX.TSV",
+                     O_RDONLY, 0);
+    if (idx >= 0) { (void)sc(SC_FILE_CLOSE, idx, 0, 0); }
+    out_str(r, (idx == -2) ? " index=ABSENT"
+                           : ((idx >= 0) ? " index=present" : " index=?"));
+    int64_t src = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)apath, O_RDONLY, 0);
+    if (src >= 0) { (void)sc(SC_FILE_CLOSE, src, 0, 0); }
+    out_str(r, (src == -2) ? " src=gone" : ((src >= 0) ? " src=present"
+                                                       : " src=?"));
+    out_str(r, ")");
+}
+
+/* ---- pkg.install: /PKG/<name>.SUTRA -> /APPS/<entry>, hash-verified --------- */
+int ai_h_pkg_install(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+
+    char ppath[AI_PATH_MAX + 1u];
+    char apath[AI_PATH_MAX + 1u];
+    char entry[SUTRA_PKG_NAME_MAX + 8u];
+    char pname[SUTRA_PKG_NAME_MAX + 1u];
+    char pversion[48];
+    int64_t fd = 0;
+    sutra_pkg_header_t h;
+    int err = pkg_open_manifest(a[0].s, r, &fd, &h, ppath, sizeof(ppath),
+                                entry, sizeof(entry),
+                                pname, sizeof(pname),
+                                pversion, sizeof(pversion));
+    if (err != AI_E_OK) { return err; }
+
+    int g = pkg_build_path(entry, "/APPS/", "", apath, sizeof(apath));
+    if (g != AI_E_OK) {
+        (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        return fail(r, g);
+    }
+
+    /* An existing install is moved to the Recycle Bin first — reversible,
+     * never silently clobbered. */
+    int replaced = 0;
+    int64_t old = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)apath, O_RDONLY, 0);
+    if (old >= 0) {
+        (void)sc(SC_FILE_CLOSE, old, 0, 0);
+        int rc = rb_delete(apath);
+        if (rc < 0) {
+            (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+            out_str(r, "previous /APPS entry could not be moved to the "
+                       "Recycle Bin: ");
+            out_str(r, apath);
+            pkg_rb_diagnose(r, apath, rc);
+            return fail(r, fsmut_to_ai(rc));
+        }
+        replaced = 1;
+    } else if (old != -2) {                     /* -2 = ENOENT: nothing there */
+        (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        return fail(r, vfs_to_ai(old));
+    }
+
+    /* PASS 1: hash the whole payload BEFORE writing anything. A mismatch
+     * touches nothing: no install, no clobber, no bin move. */
+    sha256_ctx_t sha;
+    sha256_init(&sha);
+    uint32_t remaining = h.payload_len;
+    while (remaining > 0u) {
+        uint32_t want = (remaining < PKG_CHUNK_SZ) ? remaining : PKG_CHUNK_SZ;
+        uint32_t got = 0u;
+        err = pkg_read_some(fd, g_pkg_chunk, want, &got);
+        if (err != AI_E_OK) {
+            (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+            return fail(r, err);
+        }
+        if (got == 0u) {
+            (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+            out_str(r, "package truncated inside the payload");
+            return fail(r, AI_E_IO);
+        }
+        sha256_update(&sha, g_pkg_chunk, got);
+        remaining -= got;
+    }
+    (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+    uint8_t digest[32];
+    sha256_final(&sha, digest);
+    if (!hash_equal(digest, h.payload_sha256)) {
+        out_str(r, "package payload hash MISMATCH - nothing was installed");
+        return fail(r, AI_E_VERIFY);
+    }
+
+    /* PASS 2: copy payload -> /APPS/<entry>. No seek syscall exists, so the
+     * re-opened package is skipped past header+manifest with a bounded read. */
+    fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)ppath, O_RDONLY, 0);
+    if (fd < 0) { return fail(r, vfs_to_ai(fd)); }
+    uint64_t skip = (uint64_t)SUTRA_PKG_HEADER_SIZE + h.manifest_len;
+    while (skip > 0u) {
+        uint32_t want = (skip < PKG_CHUNK_SZ) ? (uint32_t)skip : PKG_CHUNK_SZ;
+        uint32_t got = 0u;
+        err = pkg_read_some(fd, g_pkg_chunk, want, &got);
+        if (err != AI_E_OK || got == 0u) {
+            (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+            return fail(r, (err != AI_E_OK) ? err : AI_E_IO);
+        }
+        skip -= got;
+    }
+    int64_t ofd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)apath,
+                     O_CREAT | O_WRONLY, 0);
+    if (ofd < 0 && ofd == -2) {
+        /* A real installer creates its target directory. /APPS may not exist
+         * on a fresh disk; mkdir it (EXISTS is fine — another installer won
+         * the race) and retry the create. */
+        int64_t md = sc(SC_MKDIR, (uint64_t)(uintptr_t)"/APPS", 0, 0);
+        if (md == 0 || md == -17) {
+            ofd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)apath,
+                     O_CREAT | O_WRONLY, 0);
+        }
+    }
+    if (ofd < 0) {
+        (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        return fail(r, vfs_to_ai(ofd));
+    }
+    uint32_t copied = 0u;
+    int io_err = 0;
+    remaining = h.payload_len;
+    while (remaining > 0u) {
+        uint32_t want = (remaining < PKG_CHUNK_SZ) ? remaining : PKG_CHUNK_SZ;
+        uint32_t got = 0u;
+        err = pkg_read_some(fd, g_pkg_chunk, want, &got);
+        if (err != AI_E_OK) { io_err = err; break; }
+        if (got == 0u) { io_err = AI_E_IO; break; }
+        /* The kernel caps a single write at 512 bytes and returns per-call
+         * PROGRESS, not an error, on a partial write — so drain each chunk
+         * with short-write-aware sub-writes instead of demanding one-shot
+         * completion. */
+        uint32_t written = 0u;
+        while (written < got) {
+            int64_t ww = sc(SC_FILE_WRITE, ofd,
+                            (uint64_t)(uintptr_t)(g_pkg_chunk + written),
+                            got - written);
+            if (ww < 0) { io_err = vfs_to_ai(ww); break; }
+            if (ww == 0) { io_err = AI_E_IO; break; }
+            written += (uint32_t)ww;
+        }
+        if (io_err != 0) { break; }
+        copied += got;
+        remaining -= got;
+    }
+    int64_t cl = sc(SC_FILE_CLOSE, ofd, 0, 0);  /* the commit itself */
+    (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+    if (io_err != 0 || cl < 0 || copied != h.payload_len) {
+        /* An installer's first duty on failure: leave NOTHING behind that
+         * fs.exists would later call a working app. Remove the partial file
+         * (best-effort) and report exactly what happened. */
+        int64_t urc = sc(SC_UNLINK, (uint64_t)(uintptr_t)apath, 0, 0);
+        out_str(r, "install FAILED mid-write (");
+        if (io_err != 0) {
+            out_str(r, "io err="); out_u64(r, (uint64_t)io_err);
+        } else if (cl < 0) {
+            out_str(r, "close err=-"); out_u64(r, (uint64_t)(-cl));
+        } else {
+            out_str(r, "short: "); out_u64(r, copied);
+            out_str(r, " of "); out_u64(r, h.payload_len);
+        }
+        out_str(r, "); partial file ");
+        if (urc == 0) {
+            out_str(r, "removed");
+        } else {
+            out_str(r, "could NOT be removed - delete ");
+            out_str(r, apath);
+            out_str(r, " manually");
+        }
+        if (replaced) {
+            out_str(r, " (previous version is in the Recycle Bin)");
+        }
+        return fail(r, (io_err != 0) ? io_err
+                                     : ((cl < 0) ? vfs_to_ai(cl) : AI_E_IO));
+    }
+
+    /* PASS 3: verify the INSTALLED bytes by re-reading and re-hashing. */
+    int64_t vfd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)apath, O_RDONLY, 0);
+    if (vfd < 0) {
+        out_str(r, "wrote but could not re-open to verify");
+        return fail(r, AI_E_VERIFY);
+    }
+    sha256_init(&sha);
+    uint32_t total = 0u;
+    for (;;) {
+        uint32_t got = 0u;
+        err = pkg_read_some(vfd, g_pkg_chunk, PKG_CHUNK_SZ, &got);
+        if (err != AI_E_OK) {
+            (void)sc(SC_FILE_CLOSE, vfd, 0, 0);
+            return fail(r, err);
+        }
+        if (got == 0u) { break; }
+        sha256_update(&sha, g_pkg_chunk, got);
+        total += got;
+        if (total > h.payload_len) { break; }   /* longer than declared */
+    }
+    (void)sc(SC_FILE_CLOSE, vfd, 0, 0);
+    sha256_final(&sha, digest);
+    if (total != h.payload_len || !hash_equal(digest, h.payload_sha256)) {
+        int64_t urc = sc(SC_UNLINK, (uint64_t)(uintptr_t)apath, 0, 0);
+        out_str(r, "verify FAILED after write; installed file ");
+        if (urc == 0) {
+            out_str(r, "removed");
+        } else {
+            out_str(r, "could NOT be removed — delete ");
+            out_str(r, apath);
+            out_str(r, " manually");
+        }
+        if (replaced) {
+            out_str(r, " (previous version is in the Recycle Bin)");
+        }
+        return fail(r, AI_E_VERIFY);
+    }
+
+    out_str(r, "installed name=");
+    out_ascii(r, (pname[0] != 0) ? pname : a[0].s, AI_STR_MAX);
+    if (pversion[0] != 0) {
+        out_str(r, " version=");
+        out_ascii(r, pversion, AI_STR_MAX);
+    }
+    out_str(r, " path=");
+    out_str(r, apath);
+    out_str(r, " bytes=");
+    out_u64(r, h.payload_len);
+    out_str(r, " sha256=verified");
+    if (replaced) {
+        out_str(r, " (previous version moved to the Recycle Bin)");
+    }
+    return AI_E_OK;
+}
+
+/* ---- pkg.remove: /APPS/<entry> -> Recycle Bin, package file kept ------------ */
+int ai_h_pkg_remove(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+
+    char ppath[AI_PATH_MAX + 1u];
+    char apath[AI_PATH_MAX + 1u];
+    char entry[SUTRA_PKG_NAME_MAX + 8u];
+    char pname[SUTRA_PKG_NAME_MAX + 1u];
+    char pversion[48];
+    int64_t fd = 0;
+    sutra_pkg_header_t h;
+    int err = pkg_open_manifest(a[0].s, r, &fd, &h, ppath, sizeof(ppath),
+                                entry, sizeof(entry),
+                                pname, sizeof(pname),
+                                pversion, sizeof(pversion));
+    if (err != AI_E_OK) { return err; }
+    (void)sc(SC_FILE_CLOSE, fd, 0, 0);          /* manifest only; no payload */
+
+    int g = pkg_build_path(entry, "/APPS/", "", apath, sizeof(apath));
+    if (g != AI_E_OK) { return fail(r, g); }
+
+    int64_t chk = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)apath, O_RDONLY, 0);
+    if (chk == -2) {
+        out_str(r, "not installed (or already removed): ");
+        out_str(r, apath);
+        return fail(r, AI_E_NOENT);
+    }
+    if (chk < 0) { return fail(r, vfs_to_ai(chk)); }
+    (void)sc(SC_FILE_CLOSE, chk, 0, 0);
+
+    int rc = rb_delete(apath);
+    if (rc < 0) {
+        out_str(r, "remove failed for ");
+        out_str(r, apath);
+        pkg_rb_diagnose(r, apath, rc);
+        return fail(r, fsmut_to_ai(rc));
+    }
+    out_str(r, "removed name=");
+    out_ascii(r, (pname[0] != 0) ? pname : a[0].s, AI_STR_MAX);
+    out_str(r, " path=");
+    out_str(r, apath);
+    out_str(r, " (reversible with bin.restore; package file kept in /PKG)");
+    return AI_E_OK;
+}
+
+/* ---- pkg.discover: list the .SUTRA packages in a LOCAL directory ------------
+ * Same listing discipline as workspace.list: count first, stage each item into
+ * g_item, emit only whole items, and report exactly what was left out. A file
+ * that will not parse is LISTED with its real reason, never skipped silently. */
+int ai_h_pkg_discover(const ai_arg_t *a, ai_result_t *r)
+{
+    if (!a || !r) { return AI_E_INVAL; }
+    res_begin(r);
+
+    const char *dir = a[0].s;
+    int g = path_guard(dir);
+    if (g != AI_E_OK) { return fail(r, g); }
+
+    int64_t got = sc(SC_DIR_LIST, (uint64_t)(uintptr_t)dir,
+                     (uint64_t)(uintptr_t)g_names, sizeof(g_names));
+    if (got < 0) { return fail(r, errno_to_ai(got)); }
+    uint32_t used = (uint32_t)((uint64_t)got > NAMES_MAX
+                                   ? NAMES_MAX : (uint64_t)got);
+
+    /* Pass 1: count the *.SUTRA files (directories carry a trailing '/'). */
+    uint32_t total = 0u, off = 0u;
+    while (off < used) {
+        const char *name = &g_names[off];
+        uint32_t len = 0u;
+        while (off + len < used && g_names[off + len] != '\0') { len++; }
+        if (off + len >= used) { break; }
+        if (name[len - 1u] != '/' && pkg_suffix_is_sutra(name, len)) {
+            total++;
+        }
+        off += len + 1u;
+    }
+
+    out_str(r, "dir=");
+    out_ascii(r, dir, AI_STR_MAX);
+    out_str(r, " packages=");
+    out_u64(r, total);
+    if (total == 0u) {
+        out_str(r, " (no .SUTRA packages here)");
+        return AI_E_OK;
+    }
+    out_ch(r, ':');
+
+    /* Pass 2: one staged item per package, whole items only. */
+    uint32_t shown = 0u;
+    off = 0u;
+    while (off < used) {
+        const char *name = &g_names[off];
+        uint32_t len = 0u;
+        while (off + len < used && g_names[off + len] != '\0') { len++; }
+        if (off + len >= used) { break; }
+        off += len + 1u;
+        if (len == 0u || name[len - 1u] == '/' ||
+            !pkg_suffix_is_sutra(name, len)) {
+            continue;
+        }
+
+        /* Build "<dir>/<name>" — dir may or may not end with '/'. */
+        char fp[AI_PATH_MAX + 1u];
+        uint32_t n = 0u;
+        for (uint32_t i = 0; dir[i] && n < AI_PATH_MAX; i++) {
+            fp[n++] = dir[i];
+        }
+        if (n > 0u && fp[n - 1u] != '/' && n < AI_PATH_MAX) { fp[n++] = '/'; }
+        for (uint32_t i = 0; i < len && n < AI_PATH_MAX; i++) {
+            fp[n++] = name[i];
+        }
+        fp[n] = 0;
+
+        res_begin(&g_item);
+        out_str(&g_item, " file=");
+        out_ascii(&g_item, fp, AI_STR_MAX);
+
+        int64_t fd = sc(SC_FILE_OPEN, (uint64_t)(uintptr_t)fp, O_RDONLY, 0);
+        if (fd >= 0) {
+            sutra_pkg_header_t h;
+            uint32_t hdr_got = 0u;
+            if (pkg_read_some(fd, g_pkg_hdr, SUTRA_PKG_HEADER_SIZE,
+                              &hdr_got) == AI_E_OK &&
+                hdr_got >= SUTRA_PKG_HEADER_SIZE &&
+                sutra_pkg_parse_header(g_pkg_hdr, hdr_got, &h) == 0) {
+                uint32_t man_got = 0u;
+                if (pkg_read_some(fd, g_pkg_manifest, h.manifest_len,
+                                  &man_got) == AI_E_OK &&
+                    man_got == h.manifest_len) {
+                    char pname[SUTRA_PKG_NAME_MAX + 1u];
+                    char pversion[48];
+                    char pdesc[96];
+                    if (sutra_pkg_manifest_field((const char *)g_pkg_manifest,
+                                                 h.manifest_len, "name",
+                                                 pname, sizeof(pname)) != 0 ||
+                        pname[0] == 0) {
+                        /* fall back to the file stem, honestly derived */
+                        uint32_t stem = len - 6u;
+                        if (stem > SUTRA_PKG_NAME_MAX) {
+                            stem = SUTRA_PKG_NAME_MAX;
+                        }
+                        for (uint32_t i = 0; i < stem; i++) {
+                            pname[i] = name[i];
+                        }
+                        pname[stem] = 0;
+                    }
+                    (void)sutra_pkg_manifest_field(
+                        (const char *)g_pkg_manifest, h.manifest_len,
+                        "version", pversion, sizeof(pversion));
+                    if (sutra_pkg_manifest_field((const char *)g_pkg_manifest,
+                                                 h.manifest_len, "description",
+                                                 pdesc, sizeof(pdesc)) != 0) {
+                        pdesc[0] = 0;
+                    }
+                    out_str(&g_item, " name=");
+                    out_ascii(&g_item, pname, AI_STR_MAX);
+                    if (pversion[0] != 0) {
+                        out_str(&g_item, " version=");
+                        out_ascii(&g_item, pversion, AI_STR_MAX);
+                    }
+                    if (pdesc[0] != 0) {
+                        out_str(&g_item, " desc=");
+                        out_ascii(&g_item, pdesc, AI_STR_MAX);
+                    }
+                } else {
+                    out_str(&g_item, " (manifest unreadable)");
+                }
+            } else {
+                out_str(&g_item, " (not a SUTRA package)");
+            }
+            (void)sc(SC_FILE_CLOSE, fd, 0, 0);
+        } else {
+            out_str(&g_item, " (unreadable)");
+        }
+        if (!out_item(r)) { break; }
+        shown++;
+    }
+
+    if (shown < total) {
+        out_str(r, " [+");
+        out_u64(r, total - shown);
+        out_str(r, " not shown]");
+    }
     return AI_E_OK;
 }

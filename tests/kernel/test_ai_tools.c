@@ -69,9 +69,9 @@ static int seq_(const char *a, const char *b)
  * Syscall numbers per the dispatcher switch in kernel/arch/x86_64/cpu/syscall.c:
  *   2 SPAWN  3 WAIT  4 MMAP_FB  5 GET_FB_INFO  11 OBS_POLL
  *   12 FILE_OPEN  13 FILE_READ  14 FILE_WRITE  15 FILE_CLOSE
- *   19 PROC_STAT  20 DIR_LIST  22 PROC_KILL  46 MKDIR
+ *   19 PROC_STAT  20 DIR_LIST  22 PROC_KILL  46 MKDIR  49 UNLINK  50 RENAME
  */
-static const struct { const char *name; uint64_t sys[5]; } g_syscalls_used[] = {
+static const struct { const char *name; uint64_t sys[8]; } g_syscalls_used[] = {
     { "fs.read",        { 12, 13, 15, 0 } },
     { "fs.write",       { 12, 14, 15, 0 } },  /* open+close need FS_READ too    */
     { "fs.append",      { 12, 13, 14, 15 } },  /* read-modify-write to grow      */
@@ -91,6 +91,9 @@ static const struct { const char *name; uint64_t sys[5]; } g_syscalls_used[] = {
     { "diff.preview",     { 12, 13, 15, 0 } },
     { "fs.mkdir",         { 46, 20, 0, 0 } },  /* SYS_MKDIR + verify via DIR_LIST */
     { "fs.delete",        { 50, 12, 13, 14, 15 } }, /* rename into /BIN + index r/w  */
+    { "pkg.discover",     { 20, 12, 13, 15, 0, 0, 0, 0 } }, /* DIR_LIST + per-package reads */
+    { "pkg.install",      { 12, 13, 14, 15, 20, 46, 49, 50 } }, /* copy+verify; cleanup paths can mkdir/unlink/dir-list */
+    { "pkg.remove",       { 12, 13, 15, 20, 50, 0, 0, 0 } }, /* manifest read + rb_delete; diagnose can dir-list */
     { "fs.rename",        { 50, 0, 0, 0 } },  /* SYS_RENAME only -> CAP_FS_WRITE  */
     { "bin.restore",      { 50, 12, 13, 14, 15 } }, /* rename back + index r/w       */
     { "bin.empty",        { 49, 20, 12, 14, 15 } }, /* UNLINK+DIR_LIST recurse+index */
@@ -324,7 +327,7 @@ int main(void)
         if (!e) { continue; }
 
         uint64_t want = 0;
-        for (uint32_t k = 0; k < 5u; k++) {
+        for (uint32_t k = 0; k < 8u; k++) {
             uint64_t s = g_syscalls_used[i].sys[k];
             if (s) { want |= cap_required_for_syscall(s); }
         }
