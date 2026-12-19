@@ -588,8 +588,18 @@ clean:
 	rm -f user/*.elf
 
 
-# bg_wallpaper.bgra is a generated asset, not a committed blob: regenerate it
-# deterministically so a clean checkout can build user/init.elf. 1280x720 BGRA.
+# splash.bgra / bootlogo.bgra / bg_wallpaper.bgra are generated assets, not
+# committed blobs (release-engineering rule: a clean checkout must be able to
+# build user/init.elf without binary assets). The generators are tracked and
+# deterministic: splash renders from user/wallpaper_src.webp when present and
+# falls back to a procedural scene; bootlogo renders the tracked hex-S logo.
+# GitHub CI (ubuntu-latest) builds these targets from a pristine clone.
+
+splash.bgra:
+	python3 scripts/gen_desktop_wallpaper.py
+
+bootlogo.bgra:
+	python3 scripts/gen_bootlogo.py
 
 %.bgra.o: %.bgra check-target-toolchain
 	$(TARGET_OBJCOPY) -I binary -O elf64-x86-64 -B i386 $< $@

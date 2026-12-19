@@ -11,6 +11,9 @@ Output is raw RGBA bytes (byte0=R,g,b,a) matching init.c draw_bitmap / the
 kernel boot blitter. Transparent background so it blits over pure black.
 Dimensions (W/H) are echoed into the C side (BOOT_LOGO_W/H) by hand — keep 340x440.
 """
+import os
+import tempfile
+
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 W, H = 340, 440
@@ -50,7 +53,9 @@ bb = d.textbbox((0, 0), word, font=font)
 tw = bb[2] - bb[0]
 d.text(((W - tw) // 2 - bb[0], 330), word, font=font, fill=(255, 255, 255, 255))
 
-out.save("/mnt/c/tmp/bootlogo_preview.png")
+# Preview goes to the system temp dir: the generator must work on any host
+# (CI runners have no /mnt/c); the preview is a developer aid, not a product.
+out.save(os.path.join(tempfile.gettempdir(), "bootlogo_preview.png"))
 with open("bootlogo.bgra", "wb") as f:
     f.write(out.tobytes())   # RGBA order
 print("bootlogo.bgra", W, "x", H, "=", W * H * 4, "bytes")
