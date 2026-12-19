@@ -694,6 +694,29 @@ The following are the major gaps that prevent a production-grade claim:
    harness is ready and runs unattended.
 6. Rebuild and rerun all QEMU gates from a clean release tree.
 
+### Phase 5 #1 addendum — release acceptance sweep evidence (recorded, not claimed)
+
+After the release docs landed (GPL-3.0-or-later LICENSE, THIRD-PARTY-NOTICES
+audit, CONTRIBUTING, CI workflow, clean architecture document, README), the
+clean release acceptance sweep was rerun from `make clean`:
+
+- make test (from truly clean): exit=0.
+- pkg_install_qemu_test.py: exit=0 (full package flow + post-mortem
+  byte-compare).
+- display_modes_qemu_test.py: exit=0 (negotiated 8 modes, kernel self-test,
+  ring-3 set-mode proof).
+- production_chat_ipc_qemu_acceptance_test.py: exit=0 — chat prompt answered
+  with expected semantics at 226 s, terminal at 346 s, full-resident build,
+  model disk rebuilt fresh (ISO sha256=6a014d0af1b4b63b..., model-disk
+  sha256=15f3026d1dd364da...).
+- One operational note: the chat gate's shell runner was killed once at a
+  600 s wall cap mid-run (cold model-disk cache made prepare slower than the
+  earlier same-day run); it was rerun with no cap and passed. This is a
+  harness-environment note, not a guest failure.
+
+Remaining for Phase 5: GitHub push (all commits still LOCAL), and the
+VirtualBox acceptance runs on a host with VBoxManage.
+
 ## 10. Final statement
 
 SUTRA OS is a substantially working virtual-machine operating-system platform
