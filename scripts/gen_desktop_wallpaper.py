@@ -15,13 +15,17 @@ eyeballing. Supersampled 2x then LANCZOS-downscaled for clean flat edges.
 """
 import math
 import os
+import tempfile
+
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 W, H = 1280, 720
 SS = 2                      # supersample factor
 OUT_BGRA = os.environ.get("OUT_BGRA", "splash.bgra")  # Makefile embeds root splash.bgra
-OUT_PNG = os.environ.get("OUT_PNG", "/mnt/c/tmp/wp_gen.png")
+# PNG preview is a developer aid, not a product: default to the system temp dir
+# so the generator runs on any host (CI runners have no /mnt/c).
+OUT_PNG = os.environ.get("OUT_PNG", os.path.join(tempfile.gettempdir(), "wp_gen.png"))
 SEED = 7
 
 # Palette (flat, cool blues + cyan accent)
