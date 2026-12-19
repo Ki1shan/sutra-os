@@ -72,6 +72,19 @@ local-only); guest timer telemetry is unreliable for performance claims;
 inference is sequential (SMP scaling unproven); VM-only — no bare-metal
 support is claimed. Full list in the architecture document.
 
+## Development method
+
+SUTRA OS is developed **with AI coding assistants under continuous human
+direction** — the owner authors the goals, architecture decisions, review
+and testing; assistants write and verify code. The project treats this as a
+disclosed method, not something to hide, and pairs it with the rule that
+makes it trustworthy: **every capability claim is machine-verified by a gate
+that builds from current source** (`make test`, `tests/integration/`), so the
+evidence stands regardless of who — or what — typed the code. The commit
+history reflects this honestly: human-owned work and AI-assistant sessions
+(Copilot, Antigravity, and others) are labeled as they actually occurred;
+see `.mailmap`.
+
 ## License
 
 SUTRA OS is licensed under **GPL-3.0-or-later** — see `LICENSE`.

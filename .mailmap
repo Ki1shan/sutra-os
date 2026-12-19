@@ -1,0 +1,11 @@
+# Mailmap — display-name consolidation for the public repository.
+# This file changes how identities are DISPLAYED (git log/shortlog); it does
+# not rewrite or falsify history. It groups placeholder machine identities
+# under the human owner, and keeps AI-assistant identities explicitly
+# labeled as such — because the project discloses its development method
+# (see README.md, "Development method").
+Kishan <kishan.pentester@gmail.com> <root@MSI.localdomain>
+Kishan <kishan.pentester@gmail.com> Buddy OS Dev <dev@buddy-os.local>
+Kishan <kishan.pentester@gmail.com> Kishan <kishan@localhost>
+Copilot (AI assistant) <223556219+Copilot@users.noreply.github.com> Copilot <223556219+Copilot@users.noreply.github.com>
+Antigravity (AI assistant) <antigravity@google.com> Antigravity <antigravity@google.com>
