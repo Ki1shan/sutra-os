@@ -6,6 +6,40 @@ inference. The model executes **in ring 3, never in the kernel**; AI-originated
 actions cross a typed registry, a capability check, and an audit log before
 they can touch the system, and mutating tools require operator approval.
 
+![SUTRA OS desktop on first boot](docs/screenshots/desktop-first-boot.png)
+
+*First load, real framebuffer capture (no mockup): the desktop with
+`sutra-shell` and the Chats panel sharing one AI service over IPC, the
+procedurally generated wallpaper, and the top bar with live status. Note what
+the Chats panel is doing in this capture — the boot had no model package
+attached, so the AI service **honestly reports it could not start** instead of
+pretending. Telling the truth is a feature.*
+
+## Why this exists
+
+SUTRA OS challenges four defaults of the current system:
+
+- **The POSIX entry fee.** Every mainstream OS assumes you first learn a
+  command vocabulary — `ls -la`, `chmod 755`, `netstat -tlnp`. SUTRA's
+  terminal speaks **natural language first**: type what you want in plain
+  English and the model answers; real shell commands still work, but they are
+  the fallback, not the ticket.
+- **AI as a cloud subscription.** Here the model ships *with the OS*, runs on
+  your machine in user space, and works offline. No account, no API key, no
+  telemetry. The AI is part of the system — the way a printer driver is.
+- **Autonomous action without consent.** The model can *propose* mutating
+  actions (install a package, delete a file), but nothing executes until a
+  human approves — and that approval is HMAC-signed on the IPC wire. The most
+  dangerous moment in agentic computing still requires your key.
+- **The "OS = Linux with a new wallpaper" shortcut.** This is a new kernel:
+  own bootloader configuration, scheduler, IPC, VFS, network stack, and TLS
+  1.3 implementation. Few projects do this anymore, and it is why the source
+  is worth reading.
+
+And one honest counterpoint up front: **SUTRA OS does not kill POSIX, and
+does not claim to.** It is a working alternative surface — slower, smaller,
+and younger — whose architecture points at where the interaction could go.
+
 ## What works today (proven, not claimed)
 
 Every claim below is backed by a gate that builds from current source and
@@ -29,6 +63,40 @@ runs against the real OS (`make test`, `tests/integration/`):
   modes are refused, never half-applied.
 - **Processes, SMP, IPC** — 4-vCPU discovery, block/resume IPC, zero-leak
   process lifecycle verified per-PID.
+
+## How it works
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  RING 3 (userspace)                                     │
+│                                                         │
+│   Terminal ─┐                                           │
+│             ├─► ai_send_prompt() ──► CH_AI_REQ channel   │
+│   Chat panel┘            (same IPC, same encoder)        │
+│                          │                              │
+│                          ▼                              │
+│                   /AI_SVC.ELF (a normal process!)       │
+│                          │                              │
+│        tokenizer ─► 28 transformer layers ─► tokens     │
+│        (SSE-accelerated math; ~1.2 GB of weights        │
+│         consumed as DATA — the kernel doesn't care)     │
+│                          │                              │
+│                          ▼                              │
+│   CH_AI_RES channel ◄── streamed reply frames           │
+│                          │                              │
+│   "working 47s" badge ◄──┤ non-blocking drain: desktop   │
+│   120s "still working" ──┘ stays alive the whole time    │
+│                                                         │
+│   mutating action? → approval modal → HMAC YES → run    │
+├─────────────────────────────────────────────────────────┤
+│  RING 0 (kernel) — IPC channels, capabilities, VFS,     │
+│  scheduler, TCP/IP, display. ZERO model awareness.      │
+└─────────────────────────────────────────────────────────┘
+```
+
+The model is **data, not code**: the kernel has no AI awareness. Inference is
+just another userspace process over IPC channels — a crashed model cannot take
+the OS down, and the capability system polices what every process may touch.
 
 ## Requirements
 
@@ -56,6 +124,21 @@ make release    # strict reproducible-build validation (cross toolchain required
 A clean clone ships the model *manifest*, not the 1.2 GB weights; install the
 package with `python3 scripts/fetch_model.py` (hash-pinned, fail-closed — see
 `ai/model/README.md`).
+
+### What the first boot is like
+
+With a workspace disk authored (`tests/integration/make_fat_image.py`), the
+desktop loads the wallpaper, top bar, and the Terminal + Chats pair sharing
+one AI service. With the model package installed, prompts stream real replies
+(see `scripts/run_model.sh`); without it, the AI surfaces say so plainly.
+
+## Performance honesty
+
+Stated numbers, not marketing: under QEMU TCG (software emulation), decode is
+roughly **13 seconds per token**; a chat reply lands in minutes. On VirtualBox
+with 4 vCPUs, replies arrive in ~2–3 minutes. The profile is measured (MLP
+≈ 59%, QKV ≈ 29% of prefill) and SIMD optimization is the known next lever.
+This is a *working* conversational OS, not a fast one — yet.
 
 ## Documentation
 
