@@ -73,4 +73,5 @@ jobs:
           path: |
             /tmp/serial_pkg_install.log
             /tmp/serial_display_modes.log
+            /tmp/qemu_int_debug.log
           if-no-files-found: ignore

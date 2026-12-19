@@ -125,7 +125,7 @@ def parse(buf):
 class Bridge:
     """The host end of COM2. QEMU listens; this script connects."""
 
-    def __init__(self, port, connect_timeout=_FRAME_TIMEOUT):
+    def __init__(self, port, connect_timeout=_FRAME_TIMEOUT, qemu=None):
         deadline = time.time() + connect_timeout
         self.sock = None
         while time.time() < deadline:
@@ -137,6 +137,7 @@ class Bridge:
         if self.sock is None:
             raise RuntimeError('could not connect to QEMU COM2 on port %d' % port)
         self.sock.settimeout(1.0)
+        self.qemu = qemu
         self.buf = b''
         self.rx = 0
         self.tx = 0
@@ -148,6 +149,13 @@ class Bridge:
     def next_frame(self, timeout=_FRAME_TIMEOUT):
         deadline = time.time() + timeout
         while True:
+            if self.qemu is not None and self.qemu.poll() is not None:
+                # QEMU exited early: triple fault (with -no-reboot), shutdown,
+                # or crash. Fail immediately with the evidence, not the clock.
+                raise TimeoutError(
+                    'QEMU exited early (rc=%s) before a frame arrived; '
+                    'guest serial tail: %r'
+                    % (self.qemu.returncode, _tail(SERIAL_LOG, 600)))
             if len(self.buf) >= AI_HDR_SIZE:
                 if self.buf[:4] != AI_MAGIC:
                     raise ValueError('COM2 carried non-frame bytes: %r'
@@ -249,6 +257,12 @@ def main():
          '-chardev', 'socket,id=aibr,host=127.0.0.1,port=%d,server=on,wait=off'
                      % BRIDGE_PORT,
          '-serial', 'chardev:aibr',
+         # Pin the CPU model: older QEMU defaults (qemu64) lack features the
+         # desktop boot exercises on newer QEMU; 'max' matches the author's
+         # validated QEMU 11 profile closely. Trace interrupts/resets to the
+         # debug log so an early guest crash is diagnosable from artifacts.
+         '-cpu', 'max',
+         '-d', 'int,cpu_reset', '-D', '/tmp/qemu_int_debug.log',
          '-accel', 'tcg', '-display', 'none', '-no-reboot', '-no-shutdown',
          '-m', '256M'],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ROOT)
@@ -256,7 +270,7 @@ def main():
     br = None
     try:
         try:
-            br = Bridge(BRIDGE_PORT)
+            br = Bridge(BRIDGE_PORT, qemu=qemu)
         except RuntimeError as exc:
             return fail('%s (serial log tail: %r)'
                         % (exc, _tail(SERIAL_LOG, 400)))
