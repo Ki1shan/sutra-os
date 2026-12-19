@@ -1,39 +1,79 @@
 # SUTRA OS
 
-SUTRA OS is a native x86_64 operating-system project with a kernel,
-userspace, capability security, filesystem support, and an OS-side AI
-bridge.
+SUTRA OS is a from-scratch x86_64 operating system — freestanding C and
+assembly, no libc in kernel or payloads — whose userspace runs its own AI
+inference. The model executes **in ring 3, never in the kernel**; AI-originated
+actions cross a typed registry, a capability check, and an audit log before
+they can touch the system, and mutating tools require operator approval.
 
-## Project structure
+## What works today (proven, not claimed)
 
-- `kernel/` - kernel memory management, scheduling, SMP, IPC, devices, and networking.
-- `user/` - freestanding userspace programs and AI services.
-- `ai/` - host-side AI protocol, runtime boundary, configuration, and model assets.
-- `boot/` - Limine bootloader configuration and vendored boot files.
-- `tests/` - host regression tests and QEMU integration tests.
-- `docs/` - architecture, development, and release documentation.
+Every claim below is backed by a gate that builds from current source and
+runs against the real OS (`make test`, `tests/integration/`):
+
+- **Boots on QEMU and VirtualBox** (Limine v12.5.1, BIOS + UEFI).
+- **Real 28-layer Qwen3-0.6B inference in userspace** — on-guest tokenizer,
+  transformer, sampling, streamed replies through the desktop chat/terminal
+  IPC path (QEMU acceptance gate; VirtualBox harness ready and previously
+  accepted on a VBox host).
+- **Networking** — real DNS → TCP → HTTP fetch from ring 3; TLS 1.3 client
+  proven against published RFC test vectors.
+- **Storage** — FAT16 with read/write/create/delete/rename; 64 KB-cluster
+  volumes to ~3.9 GB.
+- **Capability security** — per-path policy, kernel-enforced denial, audit
+  records; the denial is proven from ring 3, not asserted by tests.
+- **Local .SUTRA packages** — hash-verified install (nothing written on hash
+  mismatch), Recycle-Bin-reversible removal, honest discovery tooling.
+- **Negotiated display resolution** — the mode list comes from the hardware
+  (write/readback verification), switchable live from Settings; over-max
+  modes are refused, never half-applied.
+- **Processes, SMP, IPC** — 4-vCPU discovery, block/resume IPC, zero-leak
+  process lifecycle verified per-PID.
+
+## Requirements
+
+| Profile | Guest RAM | Use |
+|---|---|---|
+| Regression / tests | 256 MiB | `make test`, QEMU acceptance gates |
+| Full-resident inference | 4096 MiB | the real model answering prompts |
+
+Host: any x86_64 machine with `qemu-system-x86_64`, `mtools`, `nasm`, Python 3
+(stdlib only), and `gcc` (a true `x86_64-elf` cross-toolchain is preferred for
+releases — `make release` requires it). VirtualBox acceptance additionally
+needs a host with `VBoxManage`. Measured inference timings and their honesty
+caveats: `docs/architecture/sutra-os-architecture.md`.
 
 ## Build and test
 
-Build the kernel and userspace:
-
 ```sh
-make all
+make            # kernel.elf + all user payloads
+make test       # full host suite (sanitizers on for security claims)
+make iso        # bootable ISO
+make run        # boot it under QEMU
+make release    # strict reproducible-build validation (cross toolchain required)
 ```
 
-Generate the bootable ISO:
+A clean clone ships the model *manifest*, not the 1.2 GB weights; install the
+package with `python3 scripts/fetch_model.py` (hash-pinned, fail-closed — see
+`ai/model/README.md`).
 
-```sh
-make iso
-```
+## Documentation
 
-Run the host regression suite:
+- Architecture, hardware requirements, measured performance, known
+  limitations: `docs/architecture/sutra-os-architecture.md`
+- Contributing: `CONTRIBUTING.md`
+- Third-party components and license compatibility: `THIRD-PARTY-NOTICES.md`
+- Maintainer handoff (current state, next steps): `PROJECT_HANDOFF.md`
 
-```sh
-make test
-```
+## Known limitations
 
-The current AI developer-preview release baseline is documented in
-`docs/release/sutra-ai-developer-preview.md`. It is intended for VirtualBox
-and other supported virtual machines only; no bare-metal installation is
-required.
+Stated, not hidden: `web.*` AI tools are unimplemented (packages are
+local-only); guest timer telemetry is unreliable for performance claims;
+inference is sequential (SMP scaling unproven); VM-only — no bare-metal
+support is claimed. Full list in the architecture document.
+
+## License
+
+SUTRA OS is licensed under **GPL-3.0-or-later** — see `LICENSE`.
+Third-party components (Limine, the Qwen3 model package) and their
+compatibility analysis are recorded in `THIRD-PARTY-NOTICES.md`.

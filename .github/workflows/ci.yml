@@ -1,0 +1,66 @@
+# SUTRA OS CI.
+#
+# What CI can honestly prove from a GitHub ubuntu-latest runner:
+#   - the tree builds from clean (host-GCC fallback profile — CI has no
+#     x86_64-elf cross toolchain; `make release`'s strict double-clean-build
+#     requires the cross profile and runs on maintainer machines instead),
+#   - the full host test suite passes (sanitizers on for security claims),
+#   - the Phase 4 QEMU acceptance gates pass against the real kernel.
+#
+# What CI deliberately does NOT run, and why (honesty over green ticks):
+#   - production_chat_ipc_qemu_acceptance_test.py: needs the 1.2 GB model
+#     payload and ~10 min of TCG inference per prompt; maintainers run it
+#     from a clean tree before tagging a release (see docs/release-checklist).
+#   - vm-release-validate / clean-build-verify: REQUIRE the true x86_64-elf
+#     cross toolchain (RELEASE=1 refuses the host fallback by design).
+#
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build + host test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc nasm mtools python3
+
+      - name: Toolchain check
+        run: make check-target-toolchain
+
+      - name: Full host test suite (from clean)
+        run: |
+          make clean
+          make test
+
+  qemu-gates:
+    name: QEMU acceptance gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc nasm mtools python3 qemu-system-x86
+
+      # The focused Phase 4 gates: each builds from current source, boots the
+      # real kernel, and proves one feature over the native bridge wire.
+      - name: Package gate (pkg.install/discover/remove over the real bridge)
+        run: python3 tests/integration/pkg_install_qemu_test.py
+
+      - name: Display gate (negotiated resolution, boot self-test + ring 3)
+        run: python3 tests/integration/display_modes_qemu_test.py
