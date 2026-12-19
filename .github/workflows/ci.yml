@@ -75,3 +75,23 @@ jobs:
             /tmp/serial_display_modes.log
             /tmp/qemu_int_debug.log
           if-no-files-found: ignore
+
+      # Forensics: a ring-3 #UD at a given RIP is only diagnosable against the
+      # EXACT binary the runner built (compiler versions differ from local).
+      - name: Upload built binaries (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-binaries
+          path: |
+            build/kernel.elf
+            user/ai_svc.elf
+            user/init.elf
+          if-no-files-found: ignore
+
+      - name: Record toolchain versions
+        if: always()
+        run: |
+          gcc --version | head -1
+          qemu-system-x86_64 --version | head -1
+          python3 --version
