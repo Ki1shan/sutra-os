@@ -722,6 +722,72 @@ static int64_t sys_display_poll(void) {
     return 1;
 }
 
+static int64_t sys_display_set_mode(uint64_t width, uint64_t height) {
+    extern void vga_console_get_framebuffer(uint64_t *, uint64_t *, uint64_t *,
+                                            uint64_t *, uint64_t *);
+    extern int vbox_display_set_mode(uint32_t width, uint32_t height);
+    if (width == 0 || height == 0 || width > 65535u || height > 65535u) {
+        return -(int64_t)22; /* EINVAL: not expressible in dispi registers */
+    }
+    uint64_t old_phys = 0, old_width = 0, old_height = 0, old_pitch = 0, old_bpp = 0;
+    vga_console_get_framebuffer(&old_phys, &old_width, &old_height, &old_pitch, &old_bpp);
+
+    int rc = vbox_display_set_mode((uint32_t)width, (uint32_t)height);
+    if (rc <= 0) {
+        /* 0 = already that mode; <0 = the readback gate or policy refused it.
+         * Both are honest results, not errors to mask. */
+        serial_write("[display] svc set-mode ");
+        serial_write_dec64(width);
+        serial_write("x");
+        serial_write_dec64(height);
+        serial_write(rc == 0 ? " -> unchanged\n" : " -> REJECTED\n");
+        return rc;
+    }
+
+    /* Same contract as sys_display_poll: extend the CALLER's fixed mapping so
+     * the new geometry is fully visible; restore the old mode if it cannot. */
+    int64_t mapped = (int64_t)sys_mmap_fb();
+    if (mapped < 0) {
+        serial_write("[display] ERROR: mapping could not grow after set-mode\n");
+        if (old_phys && vbox_display_set_mode((uint32_t)old_width,
+                                              (uint32_t)old_height) < 0)
+            serial_write("[display] ERROR: failed to restore prior mode\n");
+        return mapped;
+    }
+    serial_write("[display] svc set-mode ");
+    serial_write_dec64(width);
+    serial_write("x");
+    serial_write_dec64(height);
+    serial_write(" -> APPLIED (ring 3)\n");
+    return 1;
+}
+
+/* ABI with user/gui.h's struct display_modes: count, current mode, then up to
+ * 10 negotiated (hardware-verified) modes. Zero modes honestly means the
+ * hardware exposed no dispi interface. */
+struct display_modes_abi {
+    uint32_t count;
+    uint32_t current_w;
+    uint32_t current_h;
+    uint32_t w[10];
+    uint32_t h[10];
+};
+
+static int64_t sys_display_modes(uint64_t u_out) {
+    extern uint32_t display_modes_get(uint32_t *, uint32_t *, uint32_t);
+    extern void vga_console_get_framebuffer(uint64_t *, uint64_t *, uint64_t *,
+                                            uint64_t *, uint64_t *);
+    struct display_modes_abi out;
+    out.count = display_modes_get(out.w, out.h, 10u);
+    uint64_t phys = 0, cw = 0, ch = 0, pitch = 0, bpp = 0;
+    vga_console_get_framebuffer(&phys, &cw, &ch, &pitch, &bpp);
+    out.current_w = phys ? (uint32_t)cw : 0;
+    out.current_h = phys ? (uint32_t)ch : 0;
+    extern int copy_to_user(uint64_t dst, const void *src, uint64_t len);
+    if (copy_to_user(u_out, &out, sizeof(out)) != 0) return -1;
+    return 0;
+}
+
 static int64_t sys_read_event_syscall(uint64_t u_ev) {
     struct gui_event {
         uint32_t type;
@@ -1525,6 +1591,12 @@ int syscall_dispatch(struct syscall_frame *f)
     }
     case SYS_DISPLAY_POLL:
         f->rax = (uint64_t)sys_display_poll();
+        return SYSCALL_RESUME;
+    case SYS_DISPLAY_SET_MODE: // 53: rdi=width, rsi=height. Requires CAP_FB.
+        f->rax = (uint64_t)sys_display_set_mode(f->rdi, f->rsi);
+        return SYSCALL_RESUME;
+    case SYS_DISPLAY_MODES: // 54: rdi=user buffer. Requires CAP_FB.
+        f->rax = (uint64_t)sys_display_modes(f->rdi);
         return SYSCALL_RESUME;
     case SYS_POWEROFF:
         extern void acpi_shutdown(void);

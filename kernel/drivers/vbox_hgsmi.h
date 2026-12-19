@@ -224,4 +224,14 @@ int vbox_display_poll(void);
 /* Restore a known framebuffer mode after a userspace mapping-growth failure. */
 int vbox_display_set_mode(uint32_t width, uint32_t height);
 
+/* ---- Phase 4.4: generic VBE Dispi negotiation (QEMU + VirtualBox) --------- */
+
+/* Boot-time: detect the Dispi interface and negotiate the mode list (see
+ * vbox_hgsmi.c). Also runs the boot self-test when called via kernel_main. */
+void display_selftest(void);
+
+/* Copy up to `cap` negotiated (hardware-verified) modes into out_w/out_h.
+ * Returns how many were negotiated; 0 honestly means "none". */
+uint32_t display_modes_get(uint32_t *out_w, uint32_t *out_h, uint32_t cap);
+
 #endif /* BUDDY_VBOX_HGSMI_H */

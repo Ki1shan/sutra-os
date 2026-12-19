@@ -13,6 +13,8 @@
 #define SYS_YIELD       16
 #define SYS_HOST_CURSOR 51
 #define SYS_DISPLAY_POLL 52
+#define SYS_DISPLAY_SET_MODE 53
+#define SYS_DISPLAY_MODES 54
 #define SYS_EXIT        60
 
 struct fb_info {
@@ -20,6 +22,18 @@ struct fb_info {
     uint32_t height;
     uint32_t pitch;
     uint32_t bpp;
+};
+
+/* The kernel's negotiated display modes (SYS_DISPLAY_MODES ABI — keep the
+ * field order in sync with struct display_modes_abi in kernel syscall.c).
+ * `count` is how many of w[]/h[] are filled; it honestly reads 0 when the
+ * hardware exposed no VBE dispi interface. */
+struct display_modes {
+    uint32_t count;
+    uint32_t current_w;
+    uint32_t current_h;
+    uint32_t w[10];
+    uint32_t h[10];
 };
 
 struct gui_event {
@@ -67,5 +81,23 @@ static inline int sys_host_cursor(void) {
 static inline int sys_display_poll(void) {
     int64_t ret;
     asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_DISPLAY_POLL) : "memory");
+    return (int)ret;
+}
+
+/* Apply an explicit 32bpp mode (Phase 4.4). The kernel verifies the hardware
+ * took it (dispi readback) and grows this process's framebuffer mapping.
+ * Returns 1 applied, 0 already that mode, negative refused. */
+static inline int sys_display_set_mode(uint32_t width, uint32_t height) {
+    int64_t ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"((uint64_t)SYS_DISPLAY_SET_MODE),
+                 "D"((uint64_t)width), "S"((uint64_t)height) : "memory");
+    return (int)ret;
+}
+
+/* Read the negotiated mode list + current mode. Returns 0 on success. */
+static inline int sys_display_modes(struct display_modes *out) {
+    int64_t ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"((uint64_t)SYS_DISPLAY_MODES),
+                 "D"(out) : "memory");
     return (int)ret;
 }

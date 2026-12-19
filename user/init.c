@@ -1860,6 +1860,20 @@ static void cap_draw(window_t *win, uint32_t *buf, int pitch) {
 /* ================================================================
  *  SETTINGS
  * ================================================================ */
+/* Phase 4.4: the display section is backed by the kernel's NEGOTIATED mode
+ * list (SYS_DISPLAY_MODES) — modes the hardware verified by dispi readback at
+ * boot, not a hardcoded table. Clicking a mode issues SYS_DISPLAY_SET_MODE;
+ * the kernel verifies the hardware took it (readback), grows this process's
+ * framebuffer mapping, and desktop_refresh_display() re-reads the geometry and
+ * re-clamps every window. The status line always says what really happened. */
+static struct display_modes g_disp_modes;
+static int g_disp_modes_loaded = 0;
+static char g_disp_status[56] = "";
+static void settings_load_modes(void) {
+    if (g_disp_modes_loaded) return;
+    if (sys_display_modes(&g_disp_modes) == 0) g_disp_modes_loaded = 1;
+}
+
 /* Real connectivity probe result (filled by the Test Internet button). Honest:
  * blank until run, then "online" only if a real DNS+TCP handshake to a public
  * host actually completed — never a fabricated status. */
@@ -1931,6 +1945,40 @@ static void settings_draw(window_t *win, uint32_t *buf, int pitch) {
     draw_rect(x + 216, y + 223, 24, 22, 0x2A3545);
     draw_string(x + 224, y + 228, "+", 0xFFFFFF);
     draw_string(x + 10, y + 258, "Clock is read-only (no RTC-set syscall).", 0x8895A0);
+
+    /* ---- Display (negotiated VBE dispi modes; a click applies live) ---- */
+    settings_load_modes();
+    draw_string(x + 10, y + 290, "Display", 0x00FFCC);
+    char cur[24]; int ci = 0;
+    const char *now = "Now: ";
+    for (int k = 0; now[k]; k++) cur[ci++] = now[k];
+    if (fb_info.width == 0) { u_strcpy(cur, "Now: unknown"); ci = 12; }
+    else {
+        ci = 5; u_itoa((int)fb_info.width, cur + ci);
+        while (cur[ci]) ci++;
+        cur[ci++] = 'x';
+        u_itoa((int)fb_info.height, cur + ci);
+    }
+    draw_string(x + 10, y + 314, cur, 0x00E5FF);
+    if (g_disp_modes.count == 0) {
+        draw_string(x + 10, y + 338, "no VBE dispi - mode changes unavailable",
+                    0x8895A0);
+    } else {
+        for (uint32_t i = 0; i < g_disp_modes.count && i < 10; i++) {
+            int col = (int)(i % 2), row = (int)(i / 2);
+            int bx = x + 10 + col * 120, by = y + 338 + row * 26;
+            uint32_t active = (fb_info.width == g_disp_modes.w[i] &&
+                               fb_info.height == g_disp_modes.h[i]);
+            draw_rect(bx, by, 110, 22, active ? 0x00AAFF : 0x2A3545);
+            char lbl[14]; int li = 0;
+            u_itoa((int)g_disp_modes.w[i], lbl);
+            while (lbl[li]) li++;
+            lbl[li++] = 'x';
+            u_itoa((int)g_disp_modes.h[i], lbl + li);
+            draw_string(bx + 12, by + 4, lbl, 0xFFFFFF);
+        }
+    }
+    if (g_disp_status[0]) draw_string(x + 10, y + 452, g_disp_status, 0x00E5FF);
 }
 static void settings_click(window_t *win, int mx, int my) {
     (void)win;
@@ -1950,6 +1998,38 @@ static void settings_click(window_t *win, int mx, int my) {
     if (my >= 223 && my <= 245) {
         if (mx >= 150 && mx <= 174) { if (tz_offset_hours > -12) tz_offset_hours--; mark_all_dirty(); }
         else if (mx >= 216 && mx <= 240) { if (tz_offset_hours < 14) tz_offset_hours++; mark_all_dirty(); }
+    }
+    /* Display mode buttons (2 columns x 5 rows of negotiated modes) */
+    if (my >= 338 && my <= 468 && g_disp_modes.count > 0) {
+        int row = (my - 338) / 26;
+        int col = (mx >= 130 && mx <= 240) ? 1 : ((mx >= 10 && mx <= 120) ? 0 : -1);
+        if (row >= 0 && row < 5 && col >= 0) {
+            uint32_t idx = (uint32_t)(row * 2 + col);
+            if (idx < g_disp_modes.count) {
+                uint32_t w = g_disp_modes.w[idx], h = g_disp_modes.h[idx];
+                if (fb_info.width == w && fb_info.height == h) {
+                    u_strcpy(g_disp_status, "already active");
+                } else {
+                    int rc = sys_display_set_mode(w, h);
+                    if (rc > 0) {
+                        desktop_refresh_display();  /* re-read geometry, reclamp windows */
+                        char st[40]; int si = 0;
+                        const char *ap = "applied ";
+                        for (int k = 0; ap[k]; k++) st[si++] = ap[k];
+                        u_itoa((int)w, st + si);
+                        while (st[si]) si++;
+                        st[si++] = 'x';
+                        u_itoa((int)h, st + si);
+                        u_strcpy(g_disp_status, st);
+                    } else if (rc == 0) {
+                        u_strcpy(g_disp_status, "already active");
+                    } else {
+                        u_strcpy(g_disp_status, "refused (hardware/policy)");
+                    }
+                }
+                mark_all_dirty();
+            }
+        }
     }
 }
 
@@ -3296,7 +3376,7 @@ void _start(void) {
     w_term = create_window(demo_term_x, 150, demo_term_w, 330, "sutra-shell", terminal_draw, terminal_kbd, 0);
     w_fm   = create_window(250, 100, 400, 350, "Files", fm_draw, 0, fm_click);
     w_code = create_window(350, 150, 480, 380, "Sutra Studio", codestudio_draw, codestudio_kbd, codestudio_click);
-    w_set  = create_window(400, 120, 360, 300, "Settings", settings_draw, 0, settings_click);
+    w_set  = create_window(400, 120, 360, 480, "Settings", settings_draw, 0, settings_click);
     w_cap  = create_window(300, 120, 450, 320, "Capabilities", cap_draw, 0, 0);
     w_ai   = create_window(demo_chat_x, 70, demo_chat_w, 520, "Chats", ai_draw, ai_kbd, ai_click);
     w_apps = create_window(330, 120, 360, 300, "Apps", apps_draw, 0, apps_click);

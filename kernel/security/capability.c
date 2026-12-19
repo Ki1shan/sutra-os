@@ -53,6 +53,8 @@ uint64_t cap_required_for_syscall(uint64_t sysno)
     case 49: return CAP_FS_WRITE;  /* SYS_UNLINK (remove file/empty dir) */
     case 50: return CAP_FS_WRITE;  /* SYS_RENAME (relink / move)      */
     case 52: return CAP_FB;        /* SYS_DISPLAY_POLL (resize display) */
+    case 53: return CAP_FB;        /* SYS_DISPLAY_SET_MODE (explicit mode) */
+    case 54: return CAP_FB;        /* SYS_DISPLAY_MODES (negotiated list) */
     /* v0.8 Milestone 2: network egress. The net syscalls were previously ungated
      * (fell to default:0), so any process could open a socket — the same laxity
      * CAP_AI/CAP_FS_WRITE do not permit. CAP_NET closes that: egress is now an
@@ -89,6 +91,11 @@ static const struct { const char *path; uint64_t caps; } g_policy[] = {
     /* A policy-trusted helper: allowed to manage processes (spawn/wait) on top of
      * the baseline. Demonstrates per-path elevation is real, not decorative. */
     { "/PRIV.ELF", CAP_BASELINE | CAP_PROC },
+    /* Phase 4.4 display-negotiation proof payload (see
+     * tests/integration/display_modes_qemu_test.py). CAP_FB so it can query the
+     * negotiated mode list and apply a mode over the ring-3 syscalls; nothing
+     * more. Still intersected with the spawner's own caps, as always. */
+    { "/DISPLAY.ELF", CAP_BASELINE | CAP_FB },
     /*
      * The AI service (Phase 7). It needs the bridge (CAP_AI); it needs to
      * actually PERFORM the tools it dispatches — writing files, spawning builds

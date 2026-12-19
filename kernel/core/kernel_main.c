@@ -2483,6 +2483,13 @@ void kernel_main(void)
     extern void vbox_hgsmi_init(void);
     vbox_hgsmi_init();
 
+    /* Phase 4.4 boot proof: apply a negotiated mode, watch an over-max mode
+     * get rejected by the readback gate, and restore the boot mode — all on
+     * the real display, before the final boot paint (the restore makes the
+     * repaint safe). Serial-logged as [display] selftest for the QEMU gate. */
+    extern void display_selftest(void);
+    display_selftest();
+
     /* VMMDev absolute-mouse handshake: ask the host for absolute pointing so it
      * composites the (just-uploaded) hardware cursor. Present under both
      * VBoxVGA and VMSVGA; no-op on QEMU where 80EE:CAFE is absent. */

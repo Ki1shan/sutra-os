@@ -509,6 +509,13 @@ def main(argv):
         subprocess.run(["mcopy", "-i", mimg(out), "user/child.elf", "::/CHILD.ELF"], check=True)
         files["CHILD.ELF"] = open("user/child.elf", "rb").read()
 
+    # DISPLAY.ELF: Phase 4.4 display-negotiation proof payload (spawned over the
+    # AI bridge by tests/integration/display_modes_qemu_test.py; policy row
+    # CAP_BASELINE | CAP_FB in capability.c). Freestanding, self-terminating.
+    if os.path.exists("user/display_test.elf") and not model:
+        subprocess.run(["mcopy", "-i", mimg(out), "user/display_test.elf", "::/DISPLAY.ELF"], check=True)
+        files["DISPLAY.ELF"] = open("user/display_test.elf", "rb").read()
+
     # /APPS: the dynamic-launcher install dir. The desktop "Apps" drawer scans
     # this folder (sys_dir_list) and launches whatever real ELFs it finds via
     # tool_exec("/APPS/<NAME>"). Seed it with one genuine, self-terminating ELF

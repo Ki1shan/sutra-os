@@ -669,12 +669,23 @@ The following are the major gaps that prevent a production-grade claim:
 - Guest model integrity activation is not yet a complete signed trust system.
 - Local .SUTRA packages (Phase 4.3) have no network distribution path until a
   TCP stack exists; the web.* tool rows remain honestly unimplemented.
+- Display resolution (Phase 4.4) is negotiated from the hardware, not a
+  hardcoded table: at boot the kernel probes the VBE Dispi interface (QEMU std
+  VGA and VBoxVGA share it), offers only modes the hardware verified by
+  readback, and exposes SYS_DISPLAY_SET_MODE (53) / SYS_DISPLAY_MODES (54)
+  under CAP_FB. The desktop Settings window lists the negotiated modes and
+  applies them live (kernel readback gate refuses what the hardware clamps;
+  the caller's framebuffer mapping is grown, or the previous mode restored).
+  Proven in QEMU by tests/integration/display_modes_qemu_test.py (boot
+  negotiation, kernel self-test apply/reject/restore, and a ring-3 payload
+  driving the same syscalls process.spawn'd over the bridge).
 
 ## 9. Recommended next-session order
 
 1. Preserve this handoff and inspect the full worktree diff.
-2. Phase 4 remaining: framebuffer negotiated resolution (QEMU VBE dispi +
-   Settings integration), then a Phase 4 acceptance sweep.
+2. Phase 4 acceptance sweep: 4.1 (shell), 4.2 (disk), 4.3 (packages) and
+   4.4 (display) are each proven by their own focused QEMU gate; a final
+   from-clean rerun of all gates is the remaining sweep.
 3. Refresh the stale handoff sections as each Phase 4 task lands (this
    document's sections 8-10 were rewritten at the Phase 4 kickoff).
 4. Phase 5 (release): Apache 2.0 license, CONTRIBUTING.md, CI, GitHub push —

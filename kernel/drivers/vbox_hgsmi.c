@@ -42,6 +42,32 @@ extern int vmm_map(uint64_t *, uint64_t, uint64_t, uint64_t);
 
 static int g_vbe_present;
 
+/* ---- Phase 4.4: generic VBE Dispi probe + negotiated mode list -------------
+ * The Bochs/QEMU Dispi interface (ports 0x1CE/0x1CF) is NOT VBox-specific:
+ * QEMU's std VGA implements the very same registers the VBoxVGA driver uses.
+ * Until now g_vbe_present was set only on the VBoxVGA PCI match, so on QEMU
+ * every mode-set was refused and the guest was pinned to Limine's boot mode.
+ * The probe below detects the interface itself, so negotiation works on both
+ * hypervisors.
+ *
+ * Negotiation is honest, not a hardcoded table: each candidate is written to
+ * the (disabled) hardware and read BACK — QEMU/VBox clamp over-max writes to
+ * their real maximum, so a readback mismatch means "this hardware cannot do
+ * this mode" and the mode is not offered. The current mode is restored after,
+ * so probing costs one brief blank at boot and nothing else. */
+static int g_dispi_present;
+static uint16_t g_dispi_id;
+static uint32_t g_mode_w[10];
+static uint32_t g_mode_h[10];
+static uint32_t g_mode_count;
+
+static void vbe_write(uint16_t index, uint16_t val);
+static uint16_t vbe_read(uint16_t index);
+static int vbe_set_mode(uint32_t width, uint32_t height);
+static int display_apply_mode(uint32_t width, uint32_t height);
+static void display_dispi_probe(void);
+static void display_modes_probe(void);
+
 /* Arrow cursor, byte-for-byte the arrow[19] in user/init.c's draw_cursor():
  * 'X' = black outline, 'O' = white fill, everything else transparent. Hotspot
  * top-left (0,0). 12 wide, 19 tall. */
@@ -55,6 +81,15 @@ static const char *const arrow[CUR_H] = {
 
 void vbox_hgsmi_init(void)
 {
+    /* Phase 4.4: detect the Dispi interface FIRST (QEMU std VGA has it too),
+     * then negotiate the real mode list — before anything display-related
+     * decides what it can and cannot do. The VBoxVGA PCI check below gates
+     * only the HGSMI hardware-cursor path, which IS VBox-specific. */
+    display_dispi_probe();
+    if (g_dispi_present) {
+        display_modes_probe();
+    }
+
     struct pci_device dev;
     if (!pci_find_device(VBOX_VGA_VENDOR, VBOX_VGA_DEVICE, &dev)) {
         serial_write("[hgsmi] VBoxVGA (80EE:BEEF) not present - HW cursor skipped\n");
@@ -167,6 +202,168 @@ static int vbe_set_mode(uint32_t width, uint32_t height)
             (VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED)) ==
            (VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED);
 }
+
+/* Detect the Dispi interface itself. The ID register is the standard probe:
+ * write the highest version we know, read back — hardware that supports less
+ * clamps or ignores the write, so readback != written means "try lower".
+ * A legacy VGA with no dispi returns garbage (typically 0xFFFF) and the
+ * ladder bottoms out: display mode-setting then stays honestly unavailable. */
+static void display_dispi_probe(void)
+{
+    static const uint16_t ids[] = { 0xB0C5u, 0xB0C4u, 0xB0C3u,
+                                    0xB0C2u, 0xB0C1u, 0xB0C0u };
+    g_dispi_present = 0;
+    for (uint32_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        vbe_write(VBE_DISPI_INDEX_ID, ids[i]);
+        if (vbe_read(VBE_DISPI_INDEX_ID) == ids[i]) {
+            g_dispi_present = 1;
+            g_dispi_id = ids[i];
+            g_vbe_present = 1;   /* display_apply_mode() gates on this */
+            serial_write("[display] dispi present id=0x");
+            serial_write_hex64(g_dispi_id);
+            serial_write("\n");
+            return;
+        }
+    }
+    serial_write("[display] no VBE dispi interface - mode-setting unavailable\n");
+}
+
+/* Ask the hardware which modes it really supports. Every candidate is written
+ * while the display is DISABLED and read back; only exact round-trips are
+ * offered. The current mode is re-applied afterwards, so the console geometry
+ * (and everything derived from it) is untouched. Runs once, at boot. */
+static void display_modes_probe(void)
+{
+    static const uint32_t cand[][2] = {
+        { 800, 600 },  { 1024, 768 },  { 1280, 720 }, { 1280, 800 },
+        { 1366, 768 }, { 1440, 900 },  { 1600, 1200 }, { 1920, 1080 },
+    };
+    if (!g_dispi_present) return;
+
+    uint64_t phys = 0, cw = 0, ch = 0, pt = 0, bp = 0;
+    extern void vga_console_get_framebuffer(uint64_t *, uint64_t *, uint64_t *,
+                                            uint64_t *, uint64_t *);
+    vga_console_get_framebuffer(&phys, &cw, &ch, &pt, &bp);
+    if (!phys || bp != 32u) {
+        serial_write("[display] modes: no usable current fb - probe skipped\n");
+        return;
+    }
+
+    g_mode_count = 0;
+    vbe_write(VBE_DISPI_INDEX_ENABLE, 0);
+    for (uint32_t i = 0; i < sizeof(cand) / sizeof(cand[0]); i++) {
+        vbe_write(VBE_DISPI_INDEX_XRES, (uint16_t)cand[i][0]);
+        vbe_write(VBE_DISPI_INDEX_YRES, (uint16_t)cand[i][1]);
+        vbe_write(VBE_DISPI_INDEX_BPP, 32);
+        if (vbe_read(VBE_DISPI_INDEX_XRES) == cand[i][0] &&
+            vbe_read(VBE_DISPI_INDEX_YRES) == cand[i][1] &&
+            vbe_read(VBE_DISPI_INDEX_BPP) == 32 &&
+            g_mode_count < 10u) {
+            g_mode_w[g_mode_count] = cand[i][0];
+            g_mode_h[g_mode_count] = cand[i][1];
+            g_mode_count++;
+        }
+    }
+    /* Restore the boot mode so the console keeps the geometry everything
+     * (splash, boot bar, INIT's first layout) was computed against. */
+    if (!vbe_set_mode((uint32_t)cw, (uint32_t)ch)) {
+        serial_write("[display] ERROR: boot mode could not be restored after probe\n");
+    }
+
+    serial_write("[display] negotiated modes:");
+    for (uint32_t i = 0; i < g_mode_count; i++) {
+        serial_write(" ");
+        serial_write_dec64(g_mode_w[i]);
+        serial_write("x");
+        serial_write_dec64(g_mode_h[i]);
+    }
+    serial_write("\n");
+}
+
+/* For SYS_DISPLAY_MODES: copy the negotiated list + current mode. Returns the
+ * count (0 with dispi absent — honest, not an error). */
+uint32_t display_modes_get(uint32_t *out_w, uint32_t *out_h, uint32_t cap)
+{
+    uint64_t phys = 0, cw = 0, ch = 0, pt = 0, bp = 0;
+    extern void vga_console_get_framebuffer(uint64_t *, uint64_t *, uint64_t *,
+                                            uint64_t *, uint64_t *);
+    vga_console_get_framebuffer(&phys, &cw, &ch, &pt, &bp);
+    if (out_w && out_h) {
+        if (cap > 10u) cap = 10u;
+        for (uint32_t i = 0; i < g_mode_count && i < cap; i++) {
+            out_w[i] = g_mode_w[i];
+            out_h[i] = g_mode_h[i];
+        }
+    }
+    (void)cw; (void)ch;
+    return g_mode_count;
+}
+
+/* Phase 4.4 boot proof, kernel-side (the ring-3 side is user/display_test.c
+ * driven over the AI bridge). Proves, on the REAL hardware, in order:
+ *   1. a negotiated mode can be applied and get_fb reports it,
+ *   2. an over-max mode is REJECTED by readback mismatch and the running
+ *      mode survives untouched,
+ *   3. the boot mode is restored exactly.
+ * Runs before the final boot paint, after which the restored geometry makes
+ * the repaint safe. */
+void display_selftest(void)
+{
+    if (!g_dispi_present) {
+        serial_write("[display] selftest skipped: no dispi (honest)\n");
+        return;
+    }
+    uint64_t phys = 0, ow = 0, oh = 0, op = 0, ob = 0;
+    extern void vga_console_get_framebuffer(uint64_t *, uint64_t *, uint64_t *,
+                                            uint64_t *, uint64_t *);
+    vga_console_get_framebuffer(&phys, &ow, &oh, &op, &ob);
+
+    /* 1. apply a negotiated mode (one different from the boot mode if the
+     *    boot mode happens to already be 1280x720). */
+    uint32_t tw = (ow == 1280 && oh == 720) ? 1024u : 1280u;
+    uint32_t th = (tw == 1280) ? 720u : 768u;
+    int rc = display_apply_mode(tw, th);
+    uint64_t w1 = 0, h1 = 0, p1 = 0, b1 = 0;
+    vga_console_get_framebuffer(&phys, &w1, &h1, &p1, &b1);
+    if (rc > 0 && w1 == tw && h1 == th && p1 == tw * 4u) {
+        serial_write("[display] selftest: set mode applied and reported: ");
+        serial_write_dec64(w1); serial_write("x"); serial_write_dec64(h1);
+        serial_write(" pitch "); serial_write_dec64(p1);
+        serial_write("\n");
+    } else {
+        serial_write("[display] selftest FAIL: set mode rc=");
+        serial_write_dec64(rc);
+        serial_write("\n");
+    }
+
+    /* 2. an over-max mode must be rejected by the readback gate, with the
+     *    running mode surviving. */
+    int rc2 = display_apply_mode(3000, 1600);
+    uint64_t w2 = 0, h2 = 0, p2 = 0, b2 = 0;
+    vga_console_get_framebuffer(&phys, &w2, &h2, &p2, &b2);
+    if (rc2 < 0 && w2 == w1 && h2 == h1) {
+        serial_write("[display] selftest: over-max 3000x1600 rejected by hardware, mode intact\n");
+    } else {
+        serial_write("[display] selftest FAIL: over-max mode rc=");
+        serial_write_dec64(rc2);
+        serial_write("\n");
+    }
+
+    /* 3. restore the boot mode exactly. */
+    int rc3 = display_apply_mode((uint32_t)ow, (uint32_t)oh);
+    uint64_t w3 = 0, h3 = 0, p3 = 0, b3 = 0;
+    vga_console_get_framebuffer(&phys, &w3, &h3, &p3, &b3);
+    if (rc3 >= 0 && w3 == ow && h3 == oh) {
+        serial_write("[display] selftest: boot mode restored: ");
+        serial_write_dec64(w3); serial_write("x"); serial_write_dec64(h3);
+        serial_write("\n");
+    } else {
+        serial_write("[display] selftest FAIL: restore rc=");
+        serial_write_dec64(rc3);
+        serial_write("\n");
+    }
+}
+
 
 static int display_apply_mode(uint32_t width, uint32_t height)
 {

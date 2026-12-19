@@ -163,7 +163,7 @@ USER_ELVES_ALL := user/init.elf user/child.elf user/sutra_test.elf \
 	user/sutra_observer.elf user/ipc_recv.elf user/ipc_init.elf user/ai_ipc_init.elf \
 	user/cap_child.elf user/cap_init.elf user/ai_loop.elf user/ai_svc.elf \
 	user/ai_init.elf user/qwen_infer.elf user/net_test.elf user/ai_dump.elf \
-	user/ai_chat_probe.elf
+	user/ai_chat_probe.elf user/display_test.elf
 $(USER_ELVES_ALL): $(USER_HEADERS) check-target-toolchain
 
 KERNEL_ELF := $(BUILD_DIR)/kernel.elf
@@ -606,6 +606,13 @@ user/sutra_observer.elf: user/sutra_observer.c user/sutra.c
 # wallpaper/libc dependency. A clean checkout must be able to rebuild this from
 # source rather than relying on the committed binary (release-engineering rule).
 user/child.elf: user/child.c
+	$(TARGET_CC) $(USER_CFLAGS) -o $@ $<
+
+# display_test.elf — Phase 4.4 display-negotiation proof payload (see
+# tests/integration/display_modes_qemu_test.py). Spawned as /DISPLAY.ELF over
+# the AI bridge; holds CAP_BASELINE | CAP_FB (policy row in capability.c).
+# Freestanding, standalone, like child.elf.
+user/display_test.elf: user/display_test.c
 	$(TARGET_CC) $(USER_CFLAGS) -o $@ $<
 
 # Phase 3 IPC block/resume exit-criterion payloads (see tests/integration/

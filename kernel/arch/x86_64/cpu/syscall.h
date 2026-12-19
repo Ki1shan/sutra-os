@@ -332,3 +332,17 @@ extern const uint8_t up_bad_write_kernel_end[];
  * into the calling process. Requires CAP_FB. Returns 1 if resized, 0 if unchanged
  * or unavailable, and a negative error if the request or mapping failed. */
 #define SYS_DISPLAY_POLL 52ULL
+
+/* SYS_DISPLAY_SET_MODE (53): rdi=width, rsi=height (32bpp only). Applies an
+ * explicit VBE Dispi mode — the same write-verify-readback path the boot
+ * negotiation uses, so a mode the hardware clamps is refused, not half-applied,
+ * and the previous mode is restored. On success the caller's fixed framebuffer
+ * mapping is grown to the new geometry. Requires CAP_FB. Returns 1 if applied,
+ * 0 if already that mode, negative if refused (policy or hardware). */
+#define SYS_DISPLAY_SET_MODE 53ULL
+
+/* SYS_DISPLAY_MODES (54): rdi = user buffer for struct display_modes
+ * { u32 count; u32 current_w, current_h; u32 w[10]; u32 h[10]; } — the modes
+ * the HARDWARE verified by readback at boot (not a hardcoded list), plus the
+ * current mode. count == 0 honestly means no dispi interface. Requires CAP_FB. */
+#define SYS_DISPLAY_MODES 54ULL
