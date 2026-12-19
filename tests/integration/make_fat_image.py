@@ -65,6 +65,8 @@ MAGIC_DATA = b"BUDDYFAT"                                   # 8 bytes
 
 BIG_NAME = "BIG.DAT"
 BIG_LEN  = 10000                                           # forces a multi-cluster chain
+BIG64_NAME = "BIG64.DAT"
+BIG64_LEN  = 200000                                        # 4 clusters at 64 KB (3 full + partial)
 
 # ---- G-E write fixture content (the contract; mirrored in the kernel + tests) ----
 # Pre-existing files the generator writes; the kernel must find SCRATCH.TAG (its
@@ -233,6 +235,25 @@ def build_image(out_path, size_mib=16, cluster_sectors=None):
     }, dirs=SUBDIR_FILES, cluster_sectors=cluster_sectors)
 
 
+def big64_bytes():
+    """BIG64.DAT content: byte[i] = (i*29 + 5) & 0xFF. BIG64_LEN spans four
+    64 KB clusters (three full + one partial), so a correct read-back proves
+    cluster-chain following AND partial-cluster reads at the Phase 4
+    'bigger disk' cluster size (-c 128)."""
+    return bytes((i * 29 + 5) & 0xFF for i in range(BIG64_LEN))
+
+
+def build_fat64_image(out_path, size_mib=300):
+    """Phase 4 'bigger disk' read fixture: 64 KB clusters (mformat -c 128),
+    one multi-cluster file. 300 MiB keeps the volume in the FAT16 band
+    (4085..65524 clusters -> ~254..~3906 MiB at 64 KB clusters). Consumed by
+    tests/kernel/test_fat64.c with the pure parsers only — like test_fat.c,
+    the block_read mechanism is proven in QEMU, not here."""
+    return _author(out_path, size_mib, {
+        BIG64_NAME: big64_bytes(),
+    }, cluster_sectors=128)
+
+
 def build_scratch_image(out_path, size_mib=16, cluster_sectors=None):
     """G-E write fixture: the SCRATCH.TAG authorization marker + a pre-existing
     KEEP.TXT. The kernel creates WHELLO.TXT/WROTE.DAT into the free space at boot.
@@ -366,6 +387,7 @@ def main(argv):
     qwen = "--qwen-fixture" in argv
     ai_service_fixture = "--ai-service-fixture" in argv
     bootable = "--bootable" in argv
+    fat64 = "--fat64-fixture" in argv
     # --clusters=N: sectors-per-cluster passed to mformat -c (Phase 4). Only the
     # shipped/deployment disk uses it (32 KB clusters → tens-of-MB files); the
     # host fixtures and the vfs_test small-cluster image omit it and stay 1-sector.
@@ -373,6 +395,26 @@ def main(argv):
     for a in argv[1:]:
         if a.startswith("--clusters="):
             cluster_sectors = int(a.split("=", 1)[1])
+    if cluster_sectors is not None:
+        # FAT16 requires 4085..65524 clusters. With fixed 512-byte sectors the
+        # data region dominates, so the feasible size window per cluster size is
+        # computable up front: refuse a volume that mformat would render FAT12
+        # (too small) or that cannot be FAT16 (too large) BEFORE authoring it.
+        #   -c 64  (32 KB clusters): ~133 .. ~2040 MiB
+        #   -c 128 (64 KB clusters): ~254 .. ~3906 MiB  (needs fat.c g_data_run
+        #                             >= 64 KiB, true since Phase 4)
+        bounds = {64: (133, 2040), 128: (254, 3906)}
+        if cluster_sectors in bounds:
+            lo, hi = bounds[cluster_sectors]
+            size_guess = int(pos[1]) if len(pos) > 1 else (1536 if model else 16)
+            if not lo <= size_guess <= hi:
+                raise SystemExit(
+                    "--clusters=%d with %d MiB falls outside the FAT16 "
+                    "cluster-count range (need %d..%d MiB)"
+                    % (cluster_sectors, size_guess, lo, hi))
+        elif cluster_sectors not in (1, 2, 4, 8, 16, 32):
+            raise SystemExit("unsupported --clusters=%d (use 1..64 or 128)"
+                             % cluster_sectors)
     if ai_service_fixture and not qwen:
         raise SystemExit("--ai-service-fixture requires --qwen-fixture")
     pos = [a for a in argv[1:] if not a.startswith("--")]
@@ -385,8 +427,12 @@ def main(argv):
         _PART_OFFSET_MIB = 1
         _MIMG = out + "@@1M"
     size = int(pos[1]) if len(pos) > 1 else (1536 if model else 16)
-    files = (build_scratch_image(out, size, cluster_sectors) if scratch
-             else build_image(out, size, cluster_sectors))
+    if fat64:
+        files = build_fat64_image(out, size if len(pos) > 1 else 300)
+    elif scratch:
+        files = build_scratch_image(out, size, cluster_sectors)
+    else:
+        files = build_image(out, size, cluster_sectors)
     if qwen:
         import json, struct
         header = json.dumps({

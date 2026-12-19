@@ -33,7 +33,18 @@ elif [[ "${2:-}" == "--check" ]]; then
     MODE="check"
 fi
 DISK="${SUTRA_MODEL_DISK:-build/model-disk.img}"
-DISK_MB="${SUTRA_MODEL_DISK_MB:-1536}"
+# Phase 4 "bigger disk": 1536 MiB held the 1.19 GB model with ~300 MiB of
+# workspace left over. 2000 MiB is the FAT16 ceiling at 32 KB clusters
+# (65524 clusters max); above that the provisioner switches to 64 KB
+# clusters (kernel fs/fat.c g_data_run was grown for exactly this), which
+# stretches a single FAT16 volume to ~3.9 GB. Note the honest trade: a
+# 64 KB-cluster FAT16 volume is readable by SUTRA OS and mtools, NOT by
+# Windows/Linux vfat mounts.
+DISK_MB="${SUTRA_MODEL_DISK_MB:-2000}"
+DISK_CLUSTERS=64
+if [[ "$DISK_MB" -gt 2040 ]]; then
+    DISK_CLUSTERS=128
+fi
 VM_NAME="${SUTRA_MODEL_VM:-sutra-os-model-${TARGET#vbox-}}"
 SERIAL="${SUTRA_MODEL_SERIAL:-build/${VM_NAME}-serial.log}"
 NATIVE_PORT="${SUTRA_NATIVE_PORT:-45573}"
@@ -68,8 +79,8 @@ need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required but is not insta
     die "SUTRA_PROFILE_INFERENCE must be 0 or 1"
 [[ "$RAM_MB" =~ ^[0-9]+$ && "$RAM_MB" -ge 1024 ]] ||
     die "SUTRA_MODEL_RAM_MB must be an integer of at least 1024"
-[[ "$DISK_MB" =~ ^[0-9]+$ && "$DISK_MB" -ge 1536 ]] ||
-    die "SUTRA_MODEL_DISK_MB must be an integer of at least 1536"
+[[ "$DISK_MB" =~ ^[0-9]+$ && "$DISK_MB" -ge 1536 && "$DISK_MB" -le 3900 ]] ||
+    die "SUTRA_MODEL_DISK_MB must be an integer from 1536 to 3900 (FAT16 range)"
 [[ "$MODEL_CPUS" =~ ^[1-4]$ ]] ||
     die "SUTRA_MODEL_CPUS must be an integer from 1 to 4"
 if [[ "$TARGET" == qemu && "$MODEL_CPUS" != 1 ]]; then
@@ -163,7 +174,7 @@ else
     make iso TARGET_TOOLCHAIN="${TARGET_TOOLCHAIN:-host}" \
         EXTRA_USER_CFLAGS="-DQWEN_ENABLE_FULL_RESIDENT=1${PROFILE_CFLAGS}${SUTRA_EXTRA_USER_CFLAGS:+ $SUTRA_EXTRA_USER_CFLAGS}"
 fi
-python3 tests/integration/make_fat_image.py "$DISK" "$DISK_MB" --scratch --model ||
+python3 tests/integration/make_fat_image.py "$DISK" "$DISK_MB" --scratch --model --clusters=$DISK_CLUSTERS ||
     die "could not provision model disk (check mtools and ai/model package)"
 [[ -f build/buddy-os.iso && -f "$DISK" ]] ||
     die "build did not produce the ISO and model disk"

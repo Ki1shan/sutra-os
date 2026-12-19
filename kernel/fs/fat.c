@@ -43,7 +43,14 @@ static void fat_copy(void *dst, const void *src, uint32_t len)
 static uint8_t g_dir_sec[512];
 static uint8_t g_fat_sec[512];
 static uint8_t g_data_sec[512];
-static uint8_t g_data_run[32768];
+/* One full cluster, worst case: 128 sectors x 512 bytes = 64 KiB. Sized for
+ * 64 KB clusters (Phase 4 "bigger disk") so a single volume can reach ~3.9 GB
+ * (65524-cluster FAT16 ceiling). The read path below guards
+ * `cluster_bytes > sizeof(g_data_run)` and fails cleanly (-4), so an even
+ * larger BPB is rejected, never mis-read. Note 64 KB-cluster FAT16 is
+ * readable by this OS and mtools but NOT by Windows/Linux vfat mounts —
+ * a deliberate, documented trade for capacity on a guest-owned disk. */
+static uint8_t g_data_run[65536];
 static struct fat_fs *g_data_cache_fs;
 static uint32_t g_data_cache_cluster;
 static int g_data_cache_valid;

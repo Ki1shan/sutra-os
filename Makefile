@@ -512,6 +512,10 @@ test: check-host-toolchain validate-model-package
 	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_fat \
 		tests/kernel/test_fat.c
 	$(BUILD_DIR)/test_fat $(BUILD_DIR)/fat16_fixture.img
+	python3 tests/integration/make_fat_image.py $(BUILD_DIR)/fat64_fixture.img 300 --fat64-fixture
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_fat64 \
+		tests/kernel/test_fat64.c
+	$(BUILD_DIR)/test_fat64 $(BUILD_DIR)/fat64_fixture.img
 	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_fat_write \
 		tests/kernel/test_fat_write.c
 	$(BUILD_DIR)/test_fat_write $(BUILD_DIR)/fat16_fixture.img
