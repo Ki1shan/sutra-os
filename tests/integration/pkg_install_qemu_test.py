@@ -57,6 +57,10 @@ APPROVAL_KEY = os.urandom(32)
 os.environ['SUTRA_APPROVAL_KEY_HEX'] = APPROVAL_KEY.hex()
 
 BRIDGE_PORT = int(os.environ.get('SUTRA_PKG_TEST_PORT', '45581'))
+# GitHub shared runners boot the guest much slower than a workstation under
+# TCG; a fixed 90 s frame timeout starved the handshake there. Generous and
+# tunable by default.
+_FRAME_TIMEOUT = int(os.environ.get('SUTRA_GATE_FRAME_TIMEOUT', '240'))
 
 # ---- wire schema (ai/schema/sutra_ast_v1.md), restated on purpose ----
 AI_MAGIC, AI_HDR_SIZE, AI_VER = b'SUTA', 20, 1
@@ -121,7 +125,7 @@ def parse(buf):
 class Bridge:
     """The host end of COM2. QEMU listens; this script connects."""
 
-    def __init__(self, port, connect_timeout=90):
+    def __init__(self, port, connect_timeout=_FRAME_TIMEOUT):
         deadline = time.time() + connect_timeout
         self.sock = None
         while time.time() < deadline:
@@ -141,7 +145,7 @@ class Bridge:
         self.sock.sendall(data)
         self.tx += 1
 
-    def next_frame(self, timeout=90):
+    def next_frame(self, timeout=_FRAME_TIMEOUT):
         deadline = time.time() + timeout
         while True:
             if len(self.buf) >= AI_HDR_SIZE:
