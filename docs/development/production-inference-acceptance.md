@@ -33,8 +33,8 @@ The service readiness check requires the `HELLO` tool count to match the
 `published N of N` count; that count is not fixed across service versions.
 
 The harness opens the guest COM2 socket and sends an `SUTN` v1 request inside
-the normal `SUTA` transport envelope (one production token ID, one to eight
-generated tokens). It independently decodes the raw native response stream.
+the normal `SUTA` transport envelope (one production token ID, a positive
+generated-token count). It independently decodes the raw native response stream.
 A native pass requires `NATIVE INFERENCE START`, a matching DONE response with
 status `ok`, `NATIVE INFERENCE PASS`, and either a matching `NATIVE TOKEN`
 response or an explicit EOS result. Token responses are emitted by the runtime

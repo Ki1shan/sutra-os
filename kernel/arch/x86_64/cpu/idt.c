@@ -31,6 +31,7 @@
 #include "preempt.h"
 #include "../../../drivers/serial.h"
 #include "../../../include/kernel.h"
+#include "../../../include/fpu.h"
 #include "../mm/vmm.h"
 #include "syscall.h"
 #include <stdint.h>
@@ -220,7 +221,26 @@ DEFINE_EXC_HANDLER_NOERR(3)
 DEFINE_EXC_HANDLER_NOERR(4)
 DEFINE_EXC_HANDLER_NOERR(5)
 DEFINE_EXC_HANDLER_NOERR(6)
-DEFINE_EXC_HANDLER_NOERR(7)
+
+/*
+ * Vector 7 (#NM, Device Not Available) is the second exception this kernel
+ * RESOLVES rather than halts on (vector 14/#PF was the first). With lazy
+ * FPU (Phase 3, ADR-0010 revisit; see include/fpu.h), CR0.TS is set at
+ * every context switch, so a thread's FIRST x87/SSE instruction traps
+ * here. fpu_handle_nm() saves the previous owner's state, restores this
+ * thread's state (fninit on first use), publishes the new owner, clears
+ * TS, and returns — the iretq below re-executes the faulting instruction
+ * against the now-valid state. Like #PF, recovery is the designed path,
+ * not a weakening: every other unexpected #NM (e.g. one with no current
+ * thread) is loudly fatal inside fpu_handle_nm().
+ */
+__attribute__((interrupt))
+static void exception_handler_7(struct interrupt_frame *frame)
+{
+    (void)frame;
+    fpu_handle_nm();
+}
+
 DEFINE_EXC_HANDLER_ERR(8)
 DEFINE_EXC_HANDLER_NOERR(9)
 DEFINE_EXC_HANDLER_ERR(10)

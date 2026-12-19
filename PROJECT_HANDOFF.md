@@ -10,13 +10,15 @@ The current engineering estimate is:
 
 | View | Completion |
 |---|---:|
-| Platform and virtualization work excluding native model inference | **about 91%** |
-| Overall project, including Phase 3 native inference and public release work | **about 86%** |
+| Platform and virtualization work excluding native model inference | **about 93%** |
+| Overall project, including Phase 3 native inference and public release work | **about 90%** |
 
 The percentage is an engineering planning estimate, not a test score. The
-project is not release-complete while the cross-toolchain, native inference,
-userspace networking API, release licensing, and final packaging gates remain
-open.
+project is not release-complete while VirtualBox production acceptance,
+userspace networking API polish, release licensing, and final packaging
+gates remain open. Native inference itself IS proven end-to-end in QEMU
+(see the Phase 3 status update under "Phase 3 - Complete the model
+architecture").
 
 ### Verified strengths
 
@@ -320,6 +322,66 @@ Still required for genuine native inference:
 - Host-reference comparison tests for numerical stages.
 - Model version/hash verification inside the guest or an explicit signed-image
   trust model.
+
+**Phase 3 status update (2026-12-19): native inference is PROVEN in QEMU.**
+
+- Root cause of the earlier "timeout": the 2048 MiB default profile runs the
+  chunked resident loader, which re-reads ~1.5 GB of weights (28 layers plus
+  the full-vocab logits pass) through 64 KiB IDE windows per generated token.
+  The guest was never hung; a bounded `--cancel-after 60` probe showed it
+  completing 18 of 28 prefill layers (~3.1 s/layer) and cleanly answering the
+  CANCEL. The fix is the already-designed full-resident profile:
+  `SUTRA_MODEL_RAM_MB=4096` builds with `-DQWEN_ENABLE_FULL_RESIDENT=1`
+  (weights load once at boot; per-token work is compute only).
+- `tests/integration/production_inference_acceptance_test.py` now accepts
+  `--max-new-tokens` (the guest runtime bound is
+  `QWEN_RUNTIME_MAX_GENERATED_TOKENS`; the stale "one to eight" message is
+  fixed). Measured results under QEMU (4 GiB guest RAM, full-resident):
+  prefill 14.8-31.0 s (disk-cache dependent), full-vocab logits scan
+  2.6-5.1 s, decode ~7.7 s/token. A 32-token request completed end to end:
+  `NATIVE INFERENCE PASS generated_tokens=32`, ~10.6 s per token, no
+  timeout, and the 32 decoded token IDs form real English text (host-side
+  decode with the reference tokenizer: "(*) This file is part of the
+  JMonkeyForge coding editor. ...").
+- Numerical gate: `tests/integration/phase3_numerical_compare.py` runs the
+  host 28-layer oracle (`ai/native/reference.py`) for the golden input token
+  151644 and compares the guest's dumped 1024-element post-final-norm
+  `hidden_q16` and its top logits. Result: guest full-vocabulary argmax
+  126591 EQUALS the host greedy token; max hidden drift 149,496 q16
+  (10.975% of peak magnitude; RMS error 9,346), max top-16 logit drift
+  31,298 q16 (6.690% of peak logit). Tolerances (20% hidden / 10% logit of
+  peak scale) are documented in the gate and calibrated for 28 accumulated
+  fixed-point layers, not the one-layer 8192-q16 gate.
+- Guest-side observability: `-DQWEN_GUEST_HIDDEN_DUMP=1` (pass it via
+  `SUTRA_EXTRA_USER_CFLAGS` through `scripts/run_model.sh`) prints the
+  post-final-norm hidden Q16 vector and the top-16 logit candidates for
+  token 151644.
+- ADR-0010 revisit: the kernel now provides lazy FPU/SSE context management
+  (`kernel/arch/x86_64/cpu/fpu.c` + `include/fpu.h`): per-CPU CR0/CR4
+  bring-up (MP=1, EM=0, TS=1, OSFXSR/OSXMMEXCPT), eager `fxsave` of the
+  outgoing owner on every switch (`arch_thread_switch` funnels all
+  cooperative and preemptive switch paths), and a resumable #NM (vector 7)
+  handler that restores the incoming thread's state (`fninit` on first
+  use). `struct thread` carries a 512-byte aligned `fpu_area` plus a
+  `fpu_used` guard; `process_teardown` clears stale per-CPU owners before
+  freeing a thread-struct page. User ELFs build with `-msse2`; the kernel
+  itself remains `-mno-sse` and never touches an FPU register by compiler
+  decision. The full kernel host suite passes after these changes
+  (1615 PASS, 0 failures).
+- The QEMU→VirtualBox carryover question remains: no architectural reason
+  for failure (same x86_64 code, same syscalls, no hypervisor-specific
+  dependencies), but VirtualBox production inference is still UNPROVEN —
+  `VBoxManage` is unavailable in this environment. The acceptance test
+  already contains the VirtualBox preflight and evidence checks; they run
+  the moment a VBoxManage-equipped host is available.
+
+The earlier "model loader is not an inference engine" statement is now
+OBSOLETE: the userspace runtime loads all 310 tensors, executes the real
+28-layer Qwen3 graph in a freestanding guest, and generates tokens that
+decode to real text. What remains open: VirtualBox production acceptance
+(the acceptance harness is ready and runs the moment a VBoxManage-equipped
+host is available), and in-guest tokenizer/performance work for real-time
+interactive use.
 
 The current host reference is a correctness scaffold. It does not load all 310
 model tensors, does not execute the real 28-layer Qwen3 graph, and does not

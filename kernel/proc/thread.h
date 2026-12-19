@@ -160,6 +160,24 @@ struct thread {
      * apart from a thread blocked in sys_wait or on an IPC channel.
      */
     int parked;
+
+    /*
+     * Phase 3 (ADR-0010 revisit): lazy FPU/SSE save area — 512 bytes, the
+     * FXSAVE/FXRSTOR format in 64-bit mode (x87 + MXCSR + XMM0..15). See
+     * include/fpu.h for the full ownership protocol; the short version is
+     * that fpu_on_switch() eagerly saves whichever thread's state is live
+     * in this CPU's registers into ITS area before leaving it, and the #NM
+     * handler restores the incoming thread's area (or fninit on first use,
+     * tracked by fpu_used) before that thread's first FPU instruction
+     * resumes. 16-byte alignment is an architectural FXSAVE requirement.
+     *
+     * fpu_used is 0 until this thread's first #NM: a fresh thread's
+     * fpu_area is unvalidated (its PMM page may hold prior contents), so
+     * fxrstor must never run against it — fninit + a documented MXCSR
+     * reset value is the first-use path instead.
+     */
+    __attribute__((aligned(16))) uint64_t fpu_area[64];
+    int fpu_used;
 };
 
 /*

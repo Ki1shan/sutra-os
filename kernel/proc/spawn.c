@@ -3,6 +3,7 @@
 #include "scheduler.h"
 #include "elf.h"
 #include "../arch/x86_64/mm/vmm.h"
+#include "../include/fpu.h"
 #include "../mm/pmm.h"
 #include <stddef.h>
 
@@ -120,6 +121,14 @@ void process_teardown(struct process *p)
     while (t) {
         struct thread *next = t->proc_next; /* save before t's page is freed */
         thread_destroy(t);                  /* frees t->stack_base (its kernel stack) */
+        /*
+         * Phase 3: before the thread-struct page is freed, clear any
+         * per-CPU fpu_owner pointer that still names it — otherwise the
+         * next #NM would fxsave into freed PMM memory. The reaper's own
+         * contract guarantees the thread is off-CPU (not running), so the
+         * clear cannot race a live owner pointer on the thread's own CPU.
+         */
+        fpu_thread_reaped(t);
         physical_page_free((void *)(uintptr_t)pmm_virt_to_phys(t)); /* the thread-struct page */
         t = next;
     }

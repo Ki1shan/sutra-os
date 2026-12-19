@@ -385,6 +385,15 @@ void ap_main(struct cpu_local *local)
     }
     local->tss_rsp0 = my_rsp0;
 
+    /*
+     * Phase 3 (ADR-0010 revisit): this CPU's own CR0/CR4 FPU state. GS_BASE
+     * is live (step 3), so get_cpu_local() inside fpu_init_cpu() is valid.
+     * Must happen before this CPU schedules any thread — with lazy FPU the
+     * invariant is TS set and no owner, exactly what fpu_init_cpu leaves.
+     */
+    extern void fpu_init_cpu(void);
+    fpu_init_cpu();
+
     /* 4. Interrupts: load the (global) IDT this CPU will use. idt_load(), not
      *    idt_init() — the descriptor table is shared and already built; only the
      *    IDTR is per-CPU. Re-running idt_init() here would rewrite live gates

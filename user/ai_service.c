@@ -980,7 +980,7 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
         request.token_ids[0] >= QWEN_RUNTIME_MAX_VOCAB_ROWS) {
         (void)native_send_response(request.request_id, AI_NATIVE_ERROR,
                                    AI_NATIVE_STATUS_INVALID, 0u,
-                                   "one token input, vocabulary token ID, and one to eight generated tokens required");
+                                   "one token input, vocabulary token ID, and a positive generated token count required");
         g_native_active_request = 0u;
         return g_native_transport_failed ? 0 : 1;
     }
@@ -1125,6 +1125,27 @@ static int handle_native_frame(const uint8_t *packet, uint32_t len)
         print("[ai-svc] NATIVE FULL LOGITS rows=");
         print_i64((int64_t)logits.seen);
         print("\n");
+#if defined(QWEN_GUEST_HIDDEN_DUMP)
+        {
+            /* Same gate as dump_guest_hidden_q16: the host numerical gate
+             * (QWEN3_GUEST_OBSERVATION) needs the guest's top candidates for
+             * the golden input token to compare against the host oracle's
+             * argmax. The context keeps at most 256 sorted candidates. */
+            if (request.token_ids[0] == 151644u) {
+                uint32_t dump_count = logits.seen < 16u ? logits.seen : 16u;
+                print("[diagnostic] top_logits=");
+                for (uint32_t i = 0u; i < dump_count; i++) {
+                    if (i != 0u) print(",");
+                    print("[");
+                    print_i64((int64_t)logits.candidate_ids[i]);
+                    print(",");
+                    print_i64((int64_t)logits.candidate_logits[i]);
+                    print("]");
+                }
+                print("\n[diagnostic] top_logits_end\n");
+            }
+        }
+#endif
         print("[ai-svc] native_logits_ms=");
         print_i64((int64_t)(sys_uptime_ms() - logits_start));
         print("\n");

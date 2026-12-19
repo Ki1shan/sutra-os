@@ -48,10 +48,13 @@ ISO_ROOT    := $(BUILD_DIR)/iso_root
 # -mno-sse/-mno-sse2/-mno-mmx/-mno-80387: permanent, load-bearing —
 # see ADR-0010. Without these, GCC's auto-vectorizer is free to emit
 # SSE2 instructions for innocuous-looking code (it did, for pmm.c's
-# bitmap-fill loop), and this kernel has never enabled SSE at the CPU
-# level (CR0/CR4), so any such instruction faults. Do not remove these
-# flags without also implementing real FPU/SSE context management,
-# which is out of scope until a future milestone actually needs it.
+# bitmap-fill loop). Phase 3 added real FPU/SSE context management for
+# USERSPACE (kernel/arch/x86_64/cpu/fpu.c — lazy FXSAVE/FXRSTOR on #NM,
+# eager save on switch-out), and user ELFs are now built with -msse2
+# (see USER_CFLAGS below) — but the KERNEL itself still never touches an
+# SSE register by compiler decision, so these flags stay: the only FPU
+# instructions in kernel code live in fpu.c's inline asm. Do not remove
+# these flags, ever, while the kernel remains -mno-sse by design.
 # -MMD -MP: permanent and load-bearing, for the same class of reason as the
 # -mno-sse flags above. Without header dependencies, editing a .h recompiled
 # NOTHING, and this kernel links objects that share struct layouts across
@@ -104,6 +107,7 @@ C_SOURCES := kernel/core/kernel_main.c \
              kernel/arch/x86_64/cpu/pic.c \
              kernel/arch/x86_64/cpu/timer.c \
              kernel/arch/x86_64/cpu/timer_preempt.c \
+             kernel/arch/x86_64/cpu/fpu.c \
              kernel/arch/x86_64/acpi/acpi.c \
              kernel/arch/x86_64/cpu/lapic.c \
              kernel/arch/x86_64/cpu/ioapic.c \
@@ -286,7 +290,15 @@ $(KERNEL_ELF): check-target-toolchain $(OBJECTS) kernel/arch/x86_64/linker.ld
 # Header dependencies for these are declared as explicit prerequisites near
 # USER_ELVES_ALL above, not with -MMD: see the comment there for why a one-step
 # source-to-ELF compile cannot use a dependency file.
-USER_CFLAGS = -nostdlib -ffreestanding -O2 -Wall -Wextra -static -fno-pic -fno-pie -mno-red-zone -mcmodel=large -mno-sse -mno-sse2 -mno-mmx -msoft-float
+# Phase 3 (ADR-0010 revisit): user programs may use SSE. The kernel now
+# provides lazy FPU/SSE save-restore (kernel/arch/x86_64/cpu/fpu.c), so
+# -mno-sse/-msoft-float are replaced by -msse2: the compiler can use SSE for
+# memory ops, float math, and auto-vectorization. The KERNEL keeps
+# -mno-sse (see KERNEL CFLAGS below and context_switch.asm's comment) — only
+# userspace is allowed to touch the FPU, and only through the #NM lazy-restore
+# path. SSE2 is the baseline ISA extension every x86-64 CPU (and QEMU's
+# default qemu64 model) implements; nothing above SSE2 is assumed.
+USER_CFLAGS = -nostdlib -ffreestanding -O2 -Wall -Wextra -static -fno-pic -fno-pie -mno-red-zone -mcmodel=large -msse2
 # Deploy-image builds append extra user-space defines here (run_model.sh sets
 # -DQWEN_ENABLE_FULL_RESIDENT=1 for the >=4 GiB model target so weights load
 # once into RAM; empty for ordinary/low-RAM dev builds, which stay chunked).

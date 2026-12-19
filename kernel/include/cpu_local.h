@@ -55,6 +55,13 @@ struct cpu_local {
     /* 0x50 / 0x54: 1 on the boot CPU only, and this CPU's dense 0..n-1 index. */
     uint32_t is_bsp;
     uint32_t cpu_index;
+
+    /* 0x58: the thread whose FPU/SSE state is live in THIS CPU's x87/XMM
+     * registers (lazy FPU, include/fpu.h). NULL means the registers hold no
+     * task's state — the next SSE instruction from any thread traps #NM and
+     * establishes ownership. Appended per this struct's own comment rule:
+     * offsets above 0x58 are referenced only by C code. */
+    struct thread *fpu_owner;
 } __attribute__((packed));
 
 #ifdef HOST_TEST

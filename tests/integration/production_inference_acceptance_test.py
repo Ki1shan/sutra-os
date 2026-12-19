@@ -458,11 +458,12 @@ def run(args):
             if native is not None and not native_sent:
                 native.sock.sendall(transport_frame(
                     native_packet(1, token_id=args.token_id,
+                                  max_new_tokens=args.max_new_tokens,
                                   timeout_ms=native_timeout_ms)))
                 native_sent = True
                 print("native request sent: request_id=1 token_id=%d "
-                      "max_new_tokens=1 timeout_ms=%d" %
-                      (args.token_id, native_timeout_ms))
+                      "max_new_tokens=%d timeout_ms=%d" %
+                      (args.token_id, args.max_new_tokens, native_timeout_ms))
             if native is not None:
                 for response in native.read_responses():
                     if response["request_id"] != 1:
@@ -645,6 +646,8 @@ def main():
                         help="guest native request deadline (default: proof timeout minus 5 seconds)")
     parser.add_argument("--token-id", type=int, default=0,
                         help="input token ID for the bounded native inference request")
+    parser.add_argument("--max-new-tokens", type=int, default=1,
+                        help="generated tokens to request from the guest runtime")
     parser.add_argument("--native-port", type=int, default=45573,
                         help="QEMU/VirtualBox COM2 localhost port (must be free)")
     parser.add_argument("--native-host", default=None,
@@ -661,6 +664,8 @@ def main():
         args.ram_mb = int(os.environ.get("SUTRA_MODEL_RAM_MB", default_ram))
     if not 0 <= args.token_id < 151936:
         parser.error("--token-id must be between 0 and 151935")
+    if not 1 <= args.max_new_tokens <= 32768:
+        parser.error("--max-new-tokens must be between 1 and 32768")
     if args.timeout <= 5:
         parser.error("--timeout must be greater than 5 seconds")
     return run(args)

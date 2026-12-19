@@ -2150,6 +2150,7 @@ __attribute__((unused)) static void keyboard_demo(void)
 }
 
 #include "../include/cpu_local.h"
+#include "../include/fpu.h"
 #include "../arch/x86_64/cpu/msr.h"
 void kernel_main(void)
 {
@@ -2174,6 +2175,17 @@ void kernel_main(void)
     wrmsr(0xC0000102, (uint64_t)&bsp_local);
 
     serial_write("[smp] BSP GS_BASE initialized\n");
+
+    /*
+     * Phase 3 (ADR-0010 revisit): make x87/SSE usable and arm lazy-FPU on
+     * the BSP. This CPU's CR0/CR4 state is this CPU's own; each AP does
+     * the same in ap_main() before it schedules anything. With CR0.TS set,
+     * the first SSE instruction of any thread traps #NM and establishes
+     * ownership — a thread that never uses the FPU pays one CR0 store per
+     * switch and nothing else.
+     */
+    fpu_init_cpu();
+    serial_write("[fpu] lazy FPU/SSE initialized (CR0.MP=1, EM=0, TS=1)\n");
 
     /*
      * Serial first, deliberately (handoff doc's recommended cleanup):

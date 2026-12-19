@@ -14,6 +14,7 @@
 #include "../../../proc/thread.h"
 #include "../../../proc/process.h"
 #include "../../../include/cpu_local.h" /* v0.8 SMP: the active address space is PER-CPU */
+#include "../../../include/fpu.h"       /* Phase 3: lazy FPU on every switch */
 #include "../cpu/gdt.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -294,6 +295,17 @@ void vmm_cpu_init(void)
 
 void arch_thread_switch(struct thread *next)
 {
+    /*
+     * Phase 3 (ADR-0010 revisit): every switch path funnels through here,
+     * so this is the one place lazy-FPU bookkeeping belongs. If this CPU's
+     * FPU/SSE registers still hold a task's state, save it into that
+     * task's fpu_area NOW — while it is unambiguously the live state —
+     * and clear the ownership. The next FPU instruction from any thread
+     * then traps #NM and restores from the areas, which are guaranteed
+     * current. See include/fpu.h.
+     */
+    fpu_on_switch();
+
     if (next && next->owner) {
         /* Compare against THIS CPU's CR3. Against a global, CPU B switching
          * to process P would leave CPU A believing it had also switched, and

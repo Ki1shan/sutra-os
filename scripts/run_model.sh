@@ -157,10 +157,11 @@ fi
 if [[ "${SUTRA_CHUNKED:-0}" == "1" || "$RAM_MB" -lt 4096 ]]; then
     # Use chunked reads when requested or when configured RAM is below the
     # full-resident profile's approximate minimum.
-    make iso TARGET_TOOLCHAIN="${TARGET_TOOLCHAIN:-host}"
+    make iso TARGET_TOOLCHAIN="${TARGET_TOOLCHAIN:-host}" \
+        EXTRA_USER_CFLAGS="${SUTRA_EXTRA_USER_CFLAGS:-}"
 else
     make iso TARGET_TOOLCHAIN="${TARGET_TOOLCHAIN:-host}" \
-        EXTRA_USER_CFLAGS="-DQWEN_ENABLE_FULL_RESIDENT=1${PROFILE_CFLAGS}"
+        EXTRA_USER_CFLAGS="-DQWEN_ENABLE_FULL_RESIDENT=1${PROFILE_CFLAGS}${SUTRA_EXTRA_USER_CFLAGS:+ $SUTRA_EXTRA_USER_CFLAGS}"
 fi
 python3 tests/integration/make_fat_image.py "$DISK" "$DISK_MB" --scratch --model ||
     die "could not provision model disk (check mtools and ai/model package)"

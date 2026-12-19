@@ -29,6 +29,13 @@ void thread_init(struct thread *t, struct process *owner,
     t->ticks = 0;  /* v0.8 Phase 7: real CPU accounting starts at a measured zero */
     t->parked = 0;
 
+    /* Phase 3: lazy FPU starts unowned and unused — the first SSE/x87
+     * instruction this thread runs traps #NM and fninit-initializes the
+     * state (see include/fpu.h). The area itself is deliberately NOT
+     * zeroed here: fpu_used==0 is the guard that keeps fxrstor away from
+     * whatever prior contents this PMM page held. */
+    t->fpu_used = 0;
+
     /*
      * rsp starts at the top of the stack (stacks grow downward on
      * x86_64), 16-byte aligned per the System V ABI's stack-alignment
