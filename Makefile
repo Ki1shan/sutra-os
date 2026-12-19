@@ -298,7 +298,14 @@ $(KERNEL_ELF): check-target-toolchain $(OBJECTS) kernel/arch/x86_64/linker.ld
 # userspace is allowed to touch the FPU, and only through the #NM lazy-restore
 # path. SSE2 is the baseline ISA extension every x86-64 CPU (and QEMU's
 # default qemu64 model) implements; nothing above SSE2 is assumed.
-USER_CFLAGS = -nostdlib -ffreestanding -O2 -Wall -Wextra -static -fno-pic -fno-pie -mno-red-zone -mcmodel=large -msse2
+# ENFORCED, not assumed (CI forensics: ring-3 #UD at RIP 0x40856f in
+# ai_svc.elf under the package gate). Debian's gcc defaults to the x86-64
+# baseline, but Ubuntu's gcc 15.2 emits AVX (ymm) at its default -march,
+# and the kernel deliberately enables only CR4.OSFXSR — never OSXSAVE/XCR0 —
+# so ANY AVX instruction in ring 3 faults (#UD) on every host regardless of
+# CPU features. -march=x86-64 resets the compiler to SSE2; -mno-avx is
+# belt-and-braces against future flag injection.
+USER_CFLAGS = -nostdlib -ffreestanding -O2 -Wall -Wextra -static -fno-pic -fno-pie -mno-red-zone -mcmodel=large -march=x86-64 -mno-avx -msse2
 # Deploy-image builds append extra user-space defines here (run_model.sh sets
 # -DQWEN_ENABLE_FULL_RESIDENT=1 for the >=4 GiB model target so weights load
 # once into RAM; empty for ordinary/low-RAM dev builds, which stay chunked).
