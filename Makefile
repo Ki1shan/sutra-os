@@ -355,7 +355,11 @@ test-native-model:
 # Every file under test (pmm.c, process.c, thread.c, scheduler.c) has
 # zero hardware dependency by design — see ADR-0008 and each file's
 # header comment.
-test: check-host-toolchain validate-model-package
+# The pkg fixture below consumes user/child.elf as its payload, so it must be
+# a real prerequisite: after `make clean` (which removes user/*.elf) a test
+# run without this rebuilt nothing and make_sutra_pkg.py failed on a missing
+# file. Found by the Phase 4 from-clean acceptance sweep.
+test: check-host-toolchain validate-model-package user/child.elf
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_CC) -Wall -Wextra -DHOST_TEST -Ikernel/include -o $(BUILD_DIR)/test_pmm \
 		tests/kernel/test_pmm.c kernel/mm/pmm.c tests/kernel/mock_spinlock.c
