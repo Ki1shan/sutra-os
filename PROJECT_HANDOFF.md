@@ -714,7 +714,9 @@ clean release acceptance sweep was rerun from `make clean`:
   earlier same-day run); it was rerun with no cap and passed. This is a
   harness-environment note, not a guest failure.
 
-Remaining for Phase 5: GitHub push (all commits still LOCAL), and the
+Remaining for Phase 5: GitHub push (all commits still LOCAL; decision
+recorded — push deferred by the owner, the repository will be PUBLIC under
+GPL-3.0-or-later when it happens), and the
 VirtualBox acceptance runs on a host with VBoxManage.
 
 ## 10. Final statement
