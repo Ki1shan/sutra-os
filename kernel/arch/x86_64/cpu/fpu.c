@@ -110,6 +110,22 @@ void fpu_handle_nm(void)
         return;
     }
 
+    /*
+     * CR0.TS must be cleared BEFORE the first x87/SSE instruction of this
+     * handler runs. Only FXSAVE/FXRSTOR are architecturally exempt from
+     * #NM when TS is set; fninit, ldmxcsr, and fxrstor's siblings are
+     * not — executing fninit with TS still set would re-fault here and
+     * recurse forever. This handler runs on an interrupt gate with
+     * interrupts disabled and no switch can occur mid-handler, so
+     * clearing TS first is race-free: it stays clear until the next
+     * arch_thread_switch() re-arms it.
+     */
+    {
+        uint64_t cr0;
+        fpu_read_cr0(&cr0);
+        fpu_write_cr0(cr0 & ~(uint64_t)CR0_TS);
+    }
+
     if (!current->fpu_used) {
         /* First use by this thread: architecturally clean init state.
          * fninit clears x87 state and exception flags; MXCSR gets the
@@ -122,11 +138,11 @@ void fpu_handle_nm(void)
         __asm__ volatile ("fxrstorq %0" : : "m"(*current->fpu_area) : "memory");
     }
 
+    /* Owner already saved its state eagerly on switch-out (fpu_on_switch),
+     * so at #NM time this CPU's registers hold no live task state and the
+     * only work is restoring THIS thread's. Publish the new owner; TS was
+     * cleared at handler entry above. */
     cpu->fpu_owner = current;
-
-    uint64_t cr0;
-    fpu_read_cr0(&cr0);
-    fpu_write_cr0(cr0 & ~(uint64_t)CR0_TS);
 }
 
 void fpu_thread_reaped(struct thread *t)

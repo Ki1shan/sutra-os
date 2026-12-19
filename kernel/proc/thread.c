@@ -213,6 +213,28 @@ void thread_prepare_preemptive_entry(struct thread *t, void (*entry)(void))
 
 void thread_prepare_user_entry(struct thread *t)
 {
+    /*
+     * Phase 3 (SSE enablement): seed the initial USER RSP 8 bytes below
+     * the user stack top, exactly like the kernel-thread path above.
+     * These freestanding user programs are compiled by GCC as ORDINARY
+     * functions: their _start prologues account for a return address
+     * that was never pushed, expecting RSP = 8 (mod 16) at entry. With
+     * the old RSP = user_stack_top (0 mod 16), every derived stack
+     * offset was misaligned by 8 — invisible while userspace was
+     * -mno-sse, but a guaranteed #GP the moment -msse2 code executed
+     * `movdqa`/`movaps` against a stack buffer (observed live:
+     * init.elf's term_print, vectorized 16-byte copy, #GP(0) at
+     * 0x40816b). Emulating the call that never happened restores the
+     * ABI invariant the compiler was compiled to assume. The 8-byte
+     * slot above RSP holds no data — user pushes land strictly below
+     * RSP — and nothing reads [rsp] at entry (no argc/argv convention
+     * exists in these freestanding programs).
+     *
+     * NOTE the two stacks: the synthetic preempt_frame itself lives on
+     * the thread's KERNEL stack (stack_top below = t->stack_base +
+     * t->stack_size — context_switch pops it in ring 0); only
+     * frame->rsp points into the USER stack (t->user_stack).
+     */
     uint64_t stack_top = (uint64_t)(uintptr_t)t->stack_base + t->stack_size;
     stack_top &= ~(uint64_t)0xF;
 
@@ -238,8 +260,11 @@ void thread_prepare_user_entry(struct thread *t)
     frame->rip = t->user_entry;
     frame->cs  = 0x20 | 3; /* GDT_SEL_UCODE | 3 */
     frame->rflags = 0x202; /* IF=1 */
-    frame->rsp = t->user_stack;
+    /* USER stack, 8 bytes down: see the ABI comment above. t->user_stack is
+     * page-aligned (0x00007FFFFFFFF000), so -8 yields the required 8-mod-16
+     * "as-if-called" RSP for GCC-compiled _start. */
+    frame->rsp = t->user_stack - 8;
     frame->ss  = 0x18 | 3; /* GDT_SEL_UDATA | 3 */
-    
+
     t->preempt_rsp = (uint64_t)(uintptr_t)frame;
 }

@@ -22,17 +22,19 @@
  *      but that one CR0 store per switch.
  *
  *   3. The #NM (Device Not Available, vector 7) handler — previously a
- *      halt-and-panic stub — is now the lazy restore point. When the
- *      faulting thread's first SSE/x87 instruction fires:
- *        a. fxsave the PREVIOUS owner's live state into ITS fpu_area
- *           (fxsave/fxrstor are architecturally immune to CR0.TS, so this
- *           runs with TS still set),
- *        b. clear CR0.TS, then restore the CURRENT thread's state: fxrstor
- *           from its fpu_area if it used the FPU before, otherwise fninit +
- *           a default MXCSR (0x1F80) for a first use,
+ *      halt-and-panic stub — is now the lazy restore point. Because
+ *      fpu_on_switch() already saved the outgoing owner's state, the
+ *      registers hold NO live task state when a #NM arrives (the owner
+ *      pointer is NULL), so the handler only restores the CURRENT
+ *      thread's state:
+ *        a. clear CR0.TS FIRST — only fxsave/fxrstor are architecturally
+ *           exempt from #NM while TS is set, so fninit/ldmxcsr/fxrstor
+ *           below would otherwise re-fault recursively,
+ *        b. fxrstor the current thread's fpu_area if it used the FPU
+ *           before, otherwise fninit + ldmxcsr(0x1F80) for a first use,
  *        c. record this CPU's owner as the current thread and resume via
- *           the normal iretq — the CPU re-executes the faulting instruction
- *           against the now-valid state.
+ *           the normal iretq — the CPU re-executes the faulting
+ *           instruction against the now-valid state.
  *
  *   Per-CPU ownership: `cpu_local.fpu_owner` (appended at the end of the
  *   struct, per its own comment rule) names the thread whose FPU state is
