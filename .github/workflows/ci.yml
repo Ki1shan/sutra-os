@@ -64,3 +64,13 @@ jobs:
 
       - name: Display gate (negotiated resolution, boot self-test + ring 3)
         run: python3 tests/integration/display_modes_qemu_test.py
+
+      - name: Upload gate diagnostics (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-gate-logs
+          path: |
+            /tmp/serial_pkg_install.log
+            /tmp/serial_display_modes.log
+          if-no-files-found: ignore

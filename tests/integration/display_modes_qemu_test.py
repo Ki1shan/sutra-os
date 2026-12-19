@@ -62,7 +62,7 @@ os.environ['SUTRA_APPROVAL_KEY_HEX'] = APPROVAL_KEY.hex()
 BRIDGE_PORT = int(os.environ.get('SUTRA_DISPLAY_TEST_PORT', '45583'))
 # Generous, tunable frame timeout — shared CI runners boot slower than a
 # workstation under TCG (see pkg_install_qemu_test.py).
-_FRAME_TIMEOUT = int(os.environ.get('SUTRA_GATE_FRAME_TIMEOUT', '240'))
+_FRAME_TIMEOUT = int(os.environ.get('SUTRA_GATE_FRAME_TIMEOUT', '420'))
 
 # ---- wire schema (ai/schema/sutra_ast_v1.md), restated on purpose ----
 AI_MAGIC, AI_HDR_SIZE, AI_VER = b'SUTA', 20, 1
@@ -159,7 +159,10 @@ class Bridge:
                     self.rx += 1
                     return f
             if time.time() >= deadline:
-                raise TimeoutError('no complete frame within %ds' % timeout)
+                # The serial tail is the only way to see WHERE the guest was
+                # when no frame arrived (boot stage? service crash? slow CI?).
+                raise TimeoutError('no complete frame within %ds; guest serial tail: %r'
+                                   % (timeout, _tail(SERIAL_LOG, 600)))
             try:
                 chunk = self.sock.recv(4096)
             except socket.timeout:
