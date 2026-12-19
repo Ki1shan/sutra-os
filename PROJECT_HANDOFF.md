@@ -368,6 +368,22 @@ Still required for genuine native inference:
   itself remains `-mno-sse` and never touches an FPU register by compiler
   decision. The full kernel host suite passes after these changes
   (1615 PASS, 0 failures).
+- SSE enablement is PROVEN in QEMU (commit 4650a2cc0): the first live
+  exercise of the FPU kernel caught two real bugs — (1) the #NM handler
+  cleared CR0.TS AFTER fninit/ldmxcsr (only fxsave/fxrstor are TS-exempt;
+  the old order would have recursed forever on first use), fixed by
+  clearing TS at handler entry; (2) the initial user RSP was 0 mod 16
+  while GCC-compiled freestanding `_start`s assume the as-if-called 8
+  mod 16 convention — invisible while userspace was -mno-sse, then a
+  live ring-3 #GP(0) from a vectorized `movdqa` in init.elf's
+  `term_print`. Fixed in `thread_prepare_user_entry` (user RSP 8 below
+  the user stack top; the synthetic frame stays on the kernel stack).
+  With both fixes: boot shows `[fpu] lazy FPU/SSE initialized`, SSE2
+  binaries run to completion, `NATIVE INFERENCE PASS` with argmax
+  126591, and the numerical gate is BIT-IDENTICAL to the pre-SSE run
+  (max hidden drift 149,496 q16 / 10.975%, max top-16 logit drift
+  31,298 q16 / 6.690%) — the -msse2 recompile vectorized memory ops
+  only and changed no arithmetic result.
 - The QEMU→VirtualBox carryover question remains: no architectural reason
   for failure (same x86_64 code, same syscalls, no hypervisor-specific
   dependencies), but VirtualBox production inference is still UNPROVEN —
