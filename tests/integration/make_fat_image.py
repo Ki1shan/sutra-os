@@ -395,6 +395,8 @@ def main(argv):
     for a in argv[1:]:
         if a.startswith("--clusters="):
             cluster_sectors = int(a.split("=", 1)[1])
+    pos = [a for a in argv[1:] if not a.startswith("--")]
+    out = pos[0]
     if cluster_sectors is not None:
         # FAT16 requires 4085..65524 clusters. With fixed 512-byte sectors the
         # data region dominates, so the feasible size window per cluster size is
@@ -417,8 +419,6 @@ def main(argv):
                              % cluster_sectors)
     if ai_service_fixture and not qwen:
         raise SystemExit("--ai-service-fixture requires --qwen-fixture")
-    pos = [a for a in argv[1:] if not a.startswith("--")]
-    out = pos[0]
     # Combined bootable disk: author the whole FS inside partition 1 at 1 MiB, so
     # every mtools call below targets `out@@1M`. LBA0 stays zeroed until
     # make_bootable() writes the MBR + installs Limine (see mimg / make_bootable).
