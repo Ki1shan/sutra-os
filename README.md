@@ -8,16 +8,17 @@ they can touch the system, and mutating tools require operator approval.
 
 ## Watch it run
 
-https://github.com/user-attachments/assets/0561d4cd-2712-4a24-b265-d4155e3b0ec1
+https://github.com/user-attachments/assets/d244e073-8a0a-4063-ade7-752c816dd4f5
 
 *One real take, captured from the QEMU framebuffer (no mockups): the Chats
 panel answers `what is 2+2?` with `2+2 is 4.`, then `sutra-shell` receives
 `create /HOME/Desktop/HELLO.PY with print("hello world")`. The ring-3 model
 proposes `fs.write|/HOME/Desktop/HELLO.PY|print("hello world")`; a real
 hardware-mouse click on **Yes** approves it, the write is verified by re-read,
-and `cat` prints the file back. Long inference waits are burned in as labelled
-timelapses (×6 / ×5 / ×36); typing, the approval click, and the answers are
-real time.*
+and a plain-English request — `show me whats there in that hello.py file` —
+reads the file straight back from the VFS (no shell syntax needed). Long
+inference waits are burned in as labelled timelapses (×6 / ×5 / ×48); typing,
+the approval click, and the answers are real time.*
 
 The full pipeline is external and unfakeable — typed bytes → emulated 8042 →
 kernel → focused-window dispatch → IPC frame → ring-3 inference → streamed
