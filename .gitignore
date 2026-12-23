@@ -38,3 +38,4 @@ ai/model/*
 
 # Local AI-assistant editor config (empty by default; personal, not project)
 opencode.jsonc
+.claude/settings.local.json
