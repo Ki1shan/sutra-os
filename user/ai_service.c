@@ -62,7 +62,11 @@
 #define APPROVAL_KEY_BYTES 32u
 #define LOCAL_FIXTURE_MARKER "/AI.LOC"
 #define LOCAL_FIXTURE_VALUE "LOCAL-FIXTURE-V1\n"
-#define NATIVE_TIMEOUT_MAX_MS 3600000u
+/* Upper bound for one native inference round-trip. A full-resident prefill on
+ * a loaded CPU-only host runs well past 1h of guest uptime (the guest clock
+ * advances faster than wall time under WHPX); keep a bounded 2h ceiling so a
+ * slow-but-progressing prefill is not turned into a spurious timeout. */
+#define NATIVE_TIMEOUT_MAX_MS 7200000u
 #define GEN_TOP_K 20u
 #define GEN_TEMP_Q16 39322  /* 0.6, matching the packaged generation config */
 
@@ -2058,6 +2062,19 @@ static int run_agentic(const char *prompt, uint32_t seq, uint16_t opcode)
                 "OS tools were not enabled for this message; restate the request as an OS action");
             return AI_E_DENIED;
         }
+        /* Serial audit of the raw model-emitted directive (escaped onto one
+         * line) BEFORE any argc/capability/dispatch check runs, so an operator
+         * can see exactly what the model proposed and why a refusal happened. */
+        print("[ai-svc] model tool directive: ");
+        for (uint32_t di = 0u; di < cnl; di++) {
+            char dc = cnt[di];
+            if (dc == '\n') print("\\n");
+            else if (dc == '\r') print("\\r");
+            else if (dc == '\\') print("\\\\");
+            else if (dc >= 0x20 && dc <= 0x7e) { char one[2]; one[0] = dc; one[1] = 0; print(one); }
+            else print("?");
+        }
+        print("\n");
         /* record the assistant turn faithfully (through the close tag), with the
          * same <think></think> prefix the turn was primed with (line 1395) so
          * multi-step history matches every primed turn — no formatting drift. */

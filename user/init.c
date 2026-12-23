@@ -826,9 +826,18 @@ static int fetch_parse(const char *in, char *host, int host_cap, char *path, int
         const char *s = in;
         while (*s) {
             while (*s==' '||*s=='\t') s++;
-            const char *tok = s; int lastdot = -1, len = 0;
-            while (tok[len] && tok[len]!=' ' && tok[len]!='\t' && tok[len]!='/') { if (tok[len]=='.') lastdot=len; len++; }
-            if (lastdot > 0 && fetch_is_tld(tok, lastdot, len)) { p = tok; break; }
+            if (!*s) break;
+            const char *tok = s; int len = 0;
+            while (tok[len] && tok[len]!=' ' && tok[len]!='\t') len++;
+            /* The host ends at '/', but the cursor must advance past the whole
+             * token: stopping the scan at '/' parked s on that slash forever
+             * for paths like "/HOME/Desktop/HELLO.PY" (an infinite loop). */
+            int hlen = 0, lastdot = -1;
+            while (hlen < len && tok[hlen] != '/') {
+                if (tok[hlen] == '.') lastdot = hlen;
+                hlen++;
+            }
+            if (lastdot > 0 && fetch_is_tld(tok, lastdot, hlen)) { p = tok; break; }
             s = tok + len;
         }
         if (!p) return 0;
