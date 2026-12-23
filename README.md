@@ -6,6 +6,26 @@ inference. The model executes **in ring 3, never in the kernel**; AI-originated
 actions cross a typed registry, a capability check, and an audit log before
 they can touch the system, and mutating tools require operator approval.
 
+## Watch it run
+
+https://github.com/user-attachments/assets/0561d4cd-2712-4a24-b265-d4155e3b0ec1
+
+*One real take, captured from the QEMU framebuffer (no mockups): the Chats
+panel answers `what is 2+2?` with `2+2 is 4.`, then `sutra-shell` receives
+`create /HOME/Desktop/HELLO.PY with print("hello world")`. The ring-3 model
+proposes `fs.write|/HOME/Desktop/HELLO.PY|print("hello world")`; a real
+hardware-mouse click on **Yes** approves it, the write is verified by re-read,
+and `cat` prints the file back. Long inference waits are burned in as labelled
+timelapses (×6 / ×5 / ×36); typing, the approval click, and the answers are
+real time.*
+
+The full pipeline is external and unfakeable — typed bytes → emulated 8042 →
+kernel → focused-window dispatch → IPC frame → ring-3 inference → streamed
+reply frames → rendered pixels, with the service logging the exact prompt and
+the generated-token count to its own serial output.
+
+## First boot
+
 ![SUTRA OS desktop on first boot](docs/screenshots/desktop-first-boot.png)
 
 *First load, real framebuffer capture (no mockup): the desktop with
@@ -27,22 +47,6 @@ they are the honesty feature working:
 A boot without the model package is a valid SUTRA boot: the desktop, shell,
 filesystem, and networking all work, and the AI surfaces tell you exactly
 what is missing. Nothing half-pretends.
-
-## The real thing answering
-
-With the model package installed and the approval key provisioned, the same
-two surfaces stream real 28-layer Qwen3-0.6B replies — captured live the same
-way (QEMU framebuffer, typed through the emulated keyboard):
-
-| Natural-language terminal | Chats panel |
-|---|---|
-| ![sutra-shell answering a typed natural-language prompt with the resident model](docs/screenshots/terminal-model-reply.png) | ![Chats panel answering a typed prompt with the resident model](docs/screenshots/chat-model-reply.png) |
-
-The prompt is the same arithmetic question on both surfaces, on purpose: the
-answer proves *understanding*, not echo. The full pipeline is external and unfakeable — typed bytes →
-emulated 8042 → kernel → focused-window dispatch → IPC frame → ring-3
-inference → streamed reply frames → rendered pixels, with the service logging
-the exact prompt and the generated-token count to its own serial output.
 
 ## Why this exists
 
