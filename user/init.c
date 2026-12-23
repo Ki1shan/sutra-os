@@ -12,6 +12,7 @@
 #include "ai_ast.h"     /* real AST encode/decode — same code the service uses */
 #include "ai_tools.h"   /* stable opcode names for approval descriptions       */
 #include "ai_ipc.h"     /* chunked desktop<->service IPC transport             */
+#include "nl_read.h"    /* deterministic natural-language file-view parser    */
 #include "sutra.c"
 
 #define MAX_WINDOWS 16
@@ -936,6 +937,55 @@ static int fetch_handle(const char *input, void (*sink)(const char *)) {
 }
 
 
+/* ---- natural-language file view -------------------------------------------
+ * A clear read request naming a file ("show me HELLO.PY", "what is in
+ * /HOME/Desktop/WELCOME.TXT") is served straight from the VFS with the same
+ * output framing as cat. This is the natural-language surface for reading a
+ * file; ordinary prose still falls through to ai_send_prompt() untouched. */
+static void term_print_file_lines(const char *fbuf, int len) {
+    if (len == 0) {
+        term_print("   (empty file)");
+        return;
+    }
+    char line[80] = "   "; int li = 3;
+    for (int fi = 0; fi < len && fi < 200; fi++) {
+        if (fbuf[fi] == '\n') {
+            line[li] = 0; term_print(line);
+            li = 0; line[li++] = ' '; line[li++] = ' '; line[li++] = ' ';
+        } else if (li < 75) {
+            line[li++] = fbuf[fi];
+        }
+    }
+    if (li > 3) { line[li] = 0; term_print(line); }
+}
+
+static int nl_read_handle(const char *input) {
+    char token[160];
+    if (!nl_read_parse(input, token, (int)sizeof(token))) return 0;
+    /* A URL in the line ("show example.com") belongs to fetch_handle, not us. */
+    char host[128], fpath[160];
+    if (fetch_parse(input, host, (int)sizeof(host),
+                    fpath, (int)sizeof(fpath)) != 0) return 0;
+
+    char fbuf[256];
+    char cand[192];
+    for (int i = 0; i < NL_READ_MAX_PATHS; i++) {
+        if (!nl_read_candidate(token, i, cand, (int)sizeof(cand))) break;
+        int64_t ret = tool_read_file(cand, fbuf, sizeof(fbuf) - 1);
+        if (ret >= 0) {
+            fbuf[ret] = 0;
+            term_print_file_lines(fbuf, (int)ret);
+            return 1;
+        }
+    }
+    char msg[128] = "   file not found: ";
+    int m = 19;
+    for (int i = 0; token[i] && m < 120; i++) msg[m++] = token[i];
+    msg[m] = 0;
+    term_print(msg);
+    return 1;
+}
+
 static void terminal_draw(window_t *win, uint32_t *buf, int pitch) {
     (void)buf; (void)pitch;
     draw_window_frame(win);
@@ -1001,8 +1051,10 @@ static void terminal_kbd(window_t *win, char c) {
 
             char *input = win->text_buf;
 
-            if (str_contains(input, "help")) {
-                term_print("Built-in: ls, cat <f>, run <f>, status, clear");
+            if (nl_read_handle(input)) {
+                /* Natural-language file view handled deterministically. */
+            } else if (str_contains(input, "help")) {
+                term_print("Built-in: ls, cat <f>, run <f>, status, clear | show <file>");
             } else if (str_contains(input, "clear")) {
                 term_num_lines = 0;
             } else if (str_contains(input, "status")) {
@@ -1040,15 +1092,9 @@ static void terminal_kbd(window_t *win, char c) {
                 while (*path && *path != ' ') path++;
                 if (*path == ' ') path++;
                 char fbuf[256]; int64_t ret = tool_read_file(path, fbuf, sizeof(fbuf) - 1);
-                if (ret > 0) {
+                if (ret >= 0) {
                     fbuf[ret] = 0;
-                    /* Print first few lines */
-                    char line[80] = "   "; int li = 3;
-                    for (int fi = 0; fi < ret && fi < 200; fi++) {
-                        if (fbuf[fi] == '\n') { line[li] = 0; term_print(line); li = 0; line[li++] = ' '; line[li++] = ' '; line[li++] = ' '; }
-                        else if (li < 75) line[li++] = fbuf[fi];
-                    }
-                    if (li > 3) { line[li] = 0; term_print(line); }
+                    term_print_file_lines(fbuf, (int)ret);
                 } else {
                     term_print("   file not found");
                 }

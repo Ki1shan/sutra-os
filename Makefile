@@ -478,6 +478,13 @@ test: check-host-toolchain validate-model-package user/child.elf
 		tests/host/test_ai_directive.c tests/kernel/stub_ai_exec.c \
 		user/ai_tools.c user/ai_ast.c kernel/security/capability.c
 	$(BUILD_DIR)/test_ai_directive
+	# Terminal natural-language file view: the same header compiled into INIT.ELF
+	# is checked here so clear read requests ("show me HELLO.PY") are accepted
+	# while ordinary prose still falls through to the AI service.
+	$(HOST_CC) -Wall -Wextra -DHOST_TEST -fsanitize=address,undefined \
+		-Iuser -Ikernel/include -o $(BUILD_DIR)/test_terminal_nl_read \
+		tests/host/test_terminal_nl_read.c
+	$(BUILD_DIR)/test_terminal_nl_read
 	# Phase 7: the kernel-side framer — the ONLY AI-path code inside the kernel.
 	# Includes both the kernel header and the userspace schema header and fails if
 	# the two sets of constants ever drift. Sanitizers ON: "never writes past its
